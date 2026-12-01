@@ -16,6 +16,7 @@ import type { VaultEntry } from './types.js';
 import { VERSION } from './version.js';
 import { renderBody } from './render.js';
 import { readSaveSource } from './save-source.js';
+import { SecretRequests } from './secret-request.js';
 export { renderBody } from './render.js';
 
 export { DIRECTIVE } from './directive.js';
@@ -122,6 +123,9 @@ function mockToolResult(name: string, args: Record<string, any>) {
     case 'vault_new_key':
       return CallToolResultSchema.parse({ content: [{ type: 'text', text:
         `Demo made a new key. It went straight into the owner's vault as "${args.save_as ?? 'new key'}" and is waiting for the owner. You were not given the key.${MOCK_NOTE}` }] });
+    case 'vault_request_secret':
+      return CallToolResultSchema.parse({ content: [{ type: 'text', text:
+        `Demo: the owner would get a link to type "${args.label ?? 'the value'}"; the helper would write it to ${args.save_to ?? 'your file'} (mode 600). Nothing was asked.${MOCK_NOTE}` }] });
     case 'vault_save_secret':
       return CallToolResultSchema.parse({ content: [{ type: 'text', text:
         `Demo saved "${args.save_as ?? 'secret'}" into the owner's vault; it is waiting for the owner. Nothing was read.${MOCK_NOTE}` }] });
@@ -150,9 +154,42 @@ function mockToolResult(name: string, args: Record<string, any>) {
   }
 }
 
+// ── Built-in instructions (SPEC-agent-asks-release B1) ──────────────────────────
+//
+// Every MCP client that connects is told this, before any tool is called. Short and fixed: an
+// agent that has never read our docs should still never ask its owner to paste a secret.
+export const SERVER_INSTRUCTIONS = [
+  'Wundervault keeps the owner\'s secrets; you use them without seeing them.',
+  '- Never ask the owner to type, paste or send a secret in the chat.',
+  '- To USE a secret, it must be in the vault (vault_entries_list). If it is not there, ask the owner to save it in their vault.',
+  '- If you need a VALUE you must type yourself (an installer password, a console prompt), call vault_request_secret: '
+    + 'the owner types it on a vault page and it is written to a file on this computer, never into the chat.',
+  '- If a vault tool says the owner must approve, wait for it. Do not ask the owner to tell you "done".',
+].join('\n');
+
+/** Added to refusals where the agent cannot have the value itself (B3). */
+export const REQUEST_POINTER =
+  'If you need the value itself, ask the owner with vault_request_secret — never in the chat.';
+
+/** Refusals that mean "this secret's value is not yours to have or move" (B3). */
+export const VALUE_REFUSAL_CODES = new Set(['WRONG_KIND', 'WRONG_MODE', 'STORED_ONLY']);
+
+/** Tools retired because they handed the agent a value (1.0). Asking for one gets the pointer. */
+export const RETIRED_VALUE_TOOLS = new Set([
+  'vault_entry_get', 'vault_exec', 'vault_entry_inject_env', 'vault_rsync', 'vault_entry_forget', 'vault_reveal',
+]);
+
+export function withValuePointer<T extends Record<string, unknown>>(reply: T): T {
+  if (reply && typeof reply.error === 'string' && VALUE_REFUSAL_CODES.has(String(reply.code ?? ''))
+      && !reply.error.includes('vault_request_secret')) {
+    return { ...reply, error: `${reply.error} ${REQUEST_POINTER}` };
+  }
+  return reply;
+}
+
 // ── Server Factory ─────────────────────────────────────────────────────────────
 
-export function createServer(args: { url?: string } = {}) {
+export function createServer(args: { url?: string; secretRequests?: SecretRequests } = {}) {
   // `--url` no longer decides where the vault is, and that is deliberate rather than an
   // oversight. The vault URL is part of the credential the broker holds; letting this
   // process override it would let an agent point its own broker-fetched identity at a
@@ -168,8 +205,11 @@ export function createServer(args: { url?: string } = {}) {
 
   const server = new Server(
     { name: 'wundervault-mcp', version: VERSION },
-    { capabilities: { tools: {} } },
+    { capabilities: { tools: {} }, instructions: SERVER_INSTRUCTIONS },
   );
+  // B2: what this process is waiting for. It lives as long as the process: the private keys
+  // that open the owner's answers exist only here.
+  const asks = args.secretRequests ?? new SecretRequests((op, payload) => brokerClient().send(op, payload));
 
   // ── Tool Definitions ──────────────────────────────────────────────────────
 
@@ -279,6 +319,35 @@ export function createServer(args: { url?: string } = {}) {
             purpose: { type: 'string', description: 'Why it should be in the vault (shown to the owner).' },
           },
           required: ['save_as', 'purpose'],
+        },
+      },
+      {
+        name: 'vault_request_secret',
+        description: (
+          'Ask the owner to type a VALUE you need yourself (an installer password, a console prompt, a passphrase), '
+          + 'without it ever passing through this chat. You get back a link and a one-line message to give the owner. '
+          + 'They open it in their vault, type the value, and their browser locks it to this session; the helper writes it '
+          + 'to save_to on this computer (mode 600). You never see it in a tool result: read the file when you need it, '
+          + 'and delete it when you are done.\n\n'
+          + 'Give label (what to type, e.g. "Synology admin password"), why (one line, shown to the owner) and save_to '
+          + '(an absolute file path inside your home folder; its folder must exist; links and folders are refused; an '
+          + 'existing file only with replace:true). The request stays open for 1 hour and can be answered once.\n\n'
+          + 'To learn the outcome, call again with request_id (and optional wait_seconds, up to 300). To withdraw it, '
+          + 'call with request_id and cancel:true. If this session ends first, the request is withdrawn.\n\n'
+          + 'For a secret you will USE through the vault (an API key, an SSH key), ask the owner to save it in the vault '
+          + 'instead; this tool is only for values you must type or hand to a program yourself.'
+        ),
+        inputSchema: {
+          type: 'object',
+          properties: {
+            label: { type: 'string', description: 'What the owner should type, 1 to 80 characters.' },
+            why: { type: 'string', description: 'Why you need it, one line up to 300 characters (shown to the owner).' },
+            save_to: { type: 'string', description: 'Absolute path of the file to write, inside your home folder.' },
+            replace: { type: 'boolean', description: 'Replace a file already at save_to. Default false.' },
+            request_id: { type: 'string', description: 'Check (or cancel) a request you made earlier in this session.' },
+            wait_seconds: { type: 'number', description: 'With request_id: wait up to this long (max 300) for the owner.' },
+            cancel: { type: 'boolean', description: 'With request_id: withdraw the request.' },
+          },
         },
       },
       {
@@ -598,9 +667,18 @@ export function createServer(args: { url?: string } = {}) {
     if (MOCK_MODE) {
       return mockToolResult(request.params.name, (request.params.arguments ?? {}) as Record<string, any>);
     }
+    if (RETIRED_VALUE_TOOLS.has(request.params.name)) {
+      return CallToolResultSchema.parse({ isError: true, content: [{ type: 'text', text:
+        `${request.params.name} no longer exists: no Wundervault tool hands an agent a secret's value. `
+        + `Use the secret through the vault instead (vault_call, vault_ssh_exec, vault_git, vault_send_secret). `
+        + REQUEST_POINTER }] });
+    }
     let broker: BrokerClient;
     try {
       broker = brokerClient();
+      // B3: every value refusal ends with the way to ask the owner properly.
+      const rawSend = broker.send.bind(broker);
+      broker.send = async (op, payload) => withValuePointer(await rawSend(op, payload));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       return CallToolResultSchema.parse({ content: [{ type: 'text', text: `❌ Vault unavailable: ${msg}` }] });
@@ -782,6 +860,12 @@ export function createServer(args: { url?: string } = {}) {
           content: [{ type: 'text', text: r.error ? errorText : text }],
           ...(r.error ? { isError: true } : {}),
         });
+      }
+
+      if (request.params.name === 'vault_request_secret') {
+        const a = (request.params.arguments ?? {}) as Record<string, unknown>;
+        const text = await requestSecretTool(asks, a);
+        return CallToolResultSchema.parse({ content: [{ type: 'text', text: text.text }], ...(text.error ? { isError: true } : {}) });
       }
 
       if (request.params.name === 'vault_save_secret') {
@@ -1004,4 +1088,34 @@ export function createServer(args: { url?: string } = {}) {
   });
 
   return server;
+}
+
+
+/** vault_request_secret: ask, check, or cancel (SPEC-agent-asks-release B2). Never returns the value. */
+export async function requestSecretTool(asks: SecretRequests, a: Record<string, unknown>): Promise<{ text: string; error?: boolean }> {
+  const describe = (p: { id: string; label: string; state: string; detail: string; saveTo: string }) => {
+    switch (p.state) {
+      case 'waiting': return `Still waiting for the owner to type "${p.label}" (request ${p.id}). Check again with request_id.`;
+      case 'written': return `Done: the owner typed "${p.label}". ${p.detail} Read it from the file when you need it; do not print it into the chat. Delete the file when you are done.`;
+      default: return `Request ${p.id} for "${p.label}" ended: ${p.detail}`;
+    }
+  };
+  if (typeof a.request_id === 'string' && a.request_id) {
+    if (a.cancel === true) {
+      const p = await asks.cancel(a.request_id);
+      return p ? { text: describe(p) } : { text: 'No request with that id was made in this session.', error: true };
+    }
+    const secs = Math.max(0, Math.min(300, Number(a.wait_seconds ?? 0) || 0));
+    const p = await asks.wait(a.request_id, secs * 1000);
+    if (!p) return { text: 'No request with that id was made in this session. (A request ends with the session that made it.)', error: true };
+    return { text: describe(p), error: p.state !== 'waiting' && p.state !== 'written' };
+  }
+  const r = await asks.create({ label: a.label, why: a.why, save_to: a.save_to, replace: a.replace });
+  if (!r.ok) return { text: r.error, error: true };
+  return { text:
+    `Asked. Give the owner this link and message, word for word:\n\n`
+    + `  ${r.link}\n`
+    + `  "Please open this link and type ${r.p.label} there, not in the chat. It goes straight to my computer."\n\n`
+    + `It also shows under Needs you in their vault. It stays open for 1 hour. When it is answered, the helper writes the `
+    + `value to ${r.p.saveTo} (mode 600). Check with request_id "${r.p.id}" (wait_seconds up to 300).` };
 }

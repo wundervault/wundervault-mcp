@@ -1515,6 +1515,55 @@ export class BrokerOps {
     }
   }
 
+  // ── vault_request_secret (SPEC-agent-asks-release B2) ─────────────────────
+  /**
+   * The broker only relays: the agent's own process made the key pair, and only it can open the
+   * answer. The broker sees a label, a reason, a public key and a sealed blob, never the value.
+   */
+  async secretRequest(action: 'create' | 'check' | 'cancel', args: Record<string, unknown>): Promise<Record<string, unknown> | OpError> {
+    const id = typeof args.id === 'string' && /^[A-Za-z0-9_-]{22,64}$/.test(args.id) ? args.id : '';
+    if (!id) return err('Refused: a request id is 22 to 64 letters, digits, - or _.', 'BAD_REQUEST');
+    const rec: ActivityRecord = {
+      kind: 'save', outcome: 'refused', agent: this.agentName,
+      reason: action === 'create' ? `asked the owner to type: ${String(args.label ?? '').slice(0, 80)}` : `request ${action}`,
+      extra: { secret_request: action },
+    };
+    try {
+      let r: Record<string, unknown> | OpError;
+      try {
+        if (action === 'create') {
+          r = await this.api.createSecretRequest({
+            id, label: String(args.label ?? ''), why: String(args.why ?? ''), public_key: String(args.public_key ?? ''),
+          });
+          r = { ...r, vault_url: this.api.vaultUrl };
+          rec.outcome = 'sent';
+        } else if (action === 'check') {
+          r = await this.api.checkSecretRequest(id);
+          // Only the collect is worth a line; polling is not.
+          if (r.state !== 'answered') return r;
+          rec.outcome = 'sent';
+          rec.reason = 'collected the value the owner typed (sealed; the helper cannot open it)';
+        } else {
+          r = await this.api.cancelSecretRequest(id);
+          rec.outcome = 'sent';
+        }
+      } catch (e) {
+        const st = (e as { status?: number }).status;
+        const body = (e as { body?: { detail?: unknown } }).body;
+        const detail = body && typeof body.detail === 'object' && body.detail
+          ? String((body.detail as { message?: unknown }).message ?? '') : '';
+        if (st === 404) r = err('That request is not known to the vault (it may belong to an older session).', 'NOT_FOUND');
+        else if (st === 409) r = err(detail || 'Refused: too many requests are already waiting for the owner.', 'TOO_MANY_WAITING');
+        else if (st === 422) r = err('Refused: the label or reason is not plain text of the right length.', 'BAD_REQUEST');
+        else r = err('The vault could not be reached. Nothing was asked.', 'VAULT_UNREACHABLE');
+      }
+      finish(rec, r);
+      return r;
+    } finally {
+      this.record(rec);
+    }
+  }
+
   // ── vault_save_secret (SPEC-save-from-agent) ──────────────────────────────
   /**
    * A value the agent's own process read (a file, a command's output, or text it was given)

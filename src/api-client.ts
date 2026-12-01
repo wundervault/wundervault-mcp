@@ -282,6 +282,24 @@ export class AgentVaultAPI {
     return this.sendJson('DELETE', `/agent/vault/incoming/${encodeURIComponent(id)}`);
   }
 
+  /** The vault's own address, for links the owner opens. */
+  get vaultUrl(): string { return this.baseUrl; }
+
+  /** Ask the owner to type a value for this agent's computer (SPEC-agent-asks B2). Only the public key travels. */
+  async createSecretRequest(body: { id: string; label: string; why: string; public_key: string }):
+      Promise<{ id: string; state: string; expires_at: string }> {
+    return this.postJson('/agent/vault/secret-requests', body);
+  }
+
+  /** The request's state; an answer comes back ONCE (the server wipes it as it answers). */
+  async checkSecretRequest(id: string): Promise<{ id: string; state: string; ciphertext?: string; eph_key?: string; nonce?: string }> {
+    return this.fetchJson(`/agent/vault/secret-requests/${encodeURIComponent(id)}`);
+  }
+
+  async cancelSecretRequest(id: string): Promise<{ cancelled: boolean }> {
+    return this.sendJson('DELETE', `/agent/vault/secret-requests/${encodeURIComponent(id)}`);
+  }
+
   /** End this agent's approvals according to the owner's setting. */
   async agentDone(): Promise<{ ended: number; setting: 'end' | 'keep' }> {
     return this.postJson('/agent/vault/done', {});

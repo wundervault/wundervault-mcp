@@ -24,6 +24,7 @@ const ARGS: Record<string, Record<string, unknown>> = {
   vault_job_status: { request_id: 'demo-job-request' },
   vault_jobs: {},
   vault_job_run_now: { job_id: 'demo-job', purpose: 'demo' },
+  vault_request_secret: { label: 'Demo password', why: 'demo', save_to: '/tmp/demo-secret' },
 };
 
 describe('demo mode', () => {

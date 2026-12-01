@@ -1200,6 +1200,14 @@ class AgentDaemon {
         }) as unknown as Record<string, unknown>;
       }
 
+      // SPEC-agent-asks B2: the broker only relays; the agent's process holds the private key.
+      case 'secret_request_create':
+      case 'secret_request_check':
+      case 'secret_request_cancel': {
+        const action = op.slice('secret_request_'.length) as 'create' | 'check' | 'cancel';
+        return await ops.secretRequest(action, msg as unknown as Record<string, unknown>) as unknown as Record<string, unknown>;
+      }
+
       case 'send_secret': {
         if (!purpose()) return { error: 'send_secret needs purpose.' };
         return await ops.sendSecrets({ using: msg.using, account: msg.account, items: msg.items, purpose: purpose() }) as unknown as Record<string, unknown>;

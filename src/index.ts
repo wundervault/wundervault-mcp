@@ -185,7 +185,11 @@ process.on('SIGTERM', () => { releaseCredential(); process.exit(0); });
 // sends in that window (notably the `initialize` handshake) are read and
 // discarded, so the transport never sees them and tools never register.
 // StdioServerTransport manages the stream itself once connected.
-process.stdin.on('end', () => { releaseCredential(); process.exit(0); });
+process.stdin.on('end', () => {
+  releaseCredential();
+  // Requests for the owner to type a value can only be opened by this process: withdraw them.
+  import('./secret-request.js').then((m) => m.withdrawAll()).finally(() => process.exit(0));
+});
 
 // Attach the transport FIRST so the client handshake is never lost. The
 // CIP-024 version self-check runs in the background and only hard-stops on a
