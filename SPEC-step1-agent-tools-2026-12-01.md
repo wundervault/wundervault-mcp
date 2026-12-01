@@ -21,9 +21,11 @@ Decisions come from the 12-01 morning discussion and Astra's critique
 ## Changes in detail
 
 ### Fixes to the overnight build
-- **D1 (Part D).** A call held for a closed admin window is released ONLY by the owner approving that held
-  request. Opening the admin window from the key's page does not release it; the key page shows "1 agent call
-  is waiting — review it" linking to the request. At release time the helper re-checks the request's expiry,
+- **D1 (Part D).** A held call never runs because the owner opened admin access for another reason. Built as:
+  opening admin access from the key's page while that agent has a call waiting asks "Let it run / Decline it"
+  (the server refuses to open without the choice; anything but Let it run declines). The key page shows
+  "<agent> has a call waiting". (Changed from "only approving the request releases it": the window is per
+  agent + key, so a later retry would pass through an open window anyway; an explicit choice is the honest fix.) At release time the helper re-checks the request's expiry,
   agent, key, destination and arguments against what was approved; any change → refused.
 - **C1 (Part C).** The new-server card has two choices: **Connect once** (default, this call only, nothing saved)
   and **Add to this key's servers** (saved, as today). A changed server identity is still refused without asking.

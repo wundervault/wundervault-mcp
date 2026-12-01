@@ -432,6 +432,18 @@ describe('Part C: a server not on the key\'s list asks the owner', () => {
     expect(r.audited_host).toBe('zack@192.168.4.23:22');
   });
 
+  it('connect once (step 1 C1): approved but not saved, so the next call asks again', async () => {
+    vi.mocked(approveStamp).mockResolvedValue(null);
+    const { ops } = broker(undefined, true);       // the owner's answer left the sealed list unchanged
+    const first = await open(ops, NEW_DEST);
+    if ('error' in first) throw new Error(JSON.stringify(first));
+    await ops.closeSsh(String(first.session_id));
+    const second = await open(ops, NEW_DEST);
+    if ('error' in second) throw new Error(JSON.stringify(second));
+    expect(approveStamp).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(approveStamp).mock.calls[0][1].summary).toContain('Connect once, or add it');
+  });
+
   it('remembered: once approved (in the sealed settings) the next call asks nothing', async () => {
     const { ops } = broker([newApproval()], true);
     const r = await open(ops, NEW_DEST);

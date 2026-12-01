@@ -1996,7 +1996,7 @@ export class BrokerOps {
         ? `${s.name ? `"${s.name}"` : 'This key'} is saved for ${listedHosts.slice(0, 20).join(', ')}`
           + `${listedHosts.length > 20 ? ` and ${listedHosts.length - 20} more` : ''}. `
           + `An agent asks to also sign in to ${target.user}@${target.host}${target.port === 22 ? '' : ` (port ${target.port})`}. `
-          + `Server identity ${hostFingerprint(scanned)}. Approve to add it to this key.`
+          + `Server identity ${hostFingerprint(scanned)}. Connect once, or add it to this key's servers.`
         : describeSshHost(target, scanned);
       if (!approved) {
         rec.approval = 'asked';
