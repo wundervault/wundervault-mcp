@@ -490,3 +490,19 @@ describe('Part C: a server not on the key\'s list asks the owner', () => {
     expect(approveStamp).not.toHaveBeenCalled();
   });
 });
+
+describe('Part C review r1: the server ask waits long enough, inside the call budget', () => {
+  it('a fresh call waits up to 5 minutes for the owner', async () => {
+    const { ops } = broker(undefined, true);
+    await open(ops, 'zack@192.168.4.23');
+    expect(vi.mocked(approveStamp).mock.calls[0][1].waitMs).toBe(5 * 60_000);
+  });
+  it('after a long admin hold, it waits only what is left of the budget (never past the socket deadline)', async () => {
+    const { sshAskWaitMs, SSH_ASK } = await import('../src/broker-ops.js');
+    expect(sshAskWaitMs(0)).toBe(5 * 60_000);
+    expect(sshAskWaitMs(4.5 * 60_000)).toBe(SSH_ASK.budgetMs - 4.5 * 60_000);
+    expect(sshAskWaitMs(SSH_ASK.budgetMs + 1)).toBe(SSH_ASK.minMs);
+    // Budget + the 5 s poll + the scan stay under the client's 390 s.
+    expect(SSH_ASK.budgetMs + 20_000).toBeLessThan(390_000);
+  });
+});

@@ -526,14 +526,20 @@ export class AgentVaultAPI {
     const deadline = Date.now() + adminHold.ms;
     while (Date.now() < deadline) {
       await new Promise(r => setTimeout(r, Math.min(adminHold.everyMs, Math.max(0, deadline - Date.now()))));
+      // Every answer is checked against the deadline as it arrives (review C/D r1 F2): a slow
+      // network must not stretch the hold past what the agent was told.
       try {
         const res = await this.fetchJson<{ status: string }>(`/agent/vault/tier2-requests/${requestId}`);
-        if (res.status === 'approved') return 'approved';
         if (res.status === 'denied') return 'declined';
         if (res.status === 'expired') return 'expired';
+        if (Date.now() > deadline) break;
+        if (res.status === 'approved') return 'approved';
       } catch { /* transient: keep holding */ }
+      if (Date.now() > deadline) break;
       try {
-        if ((await this.adminAccessStatus(entryId)).open) return 'approved';
+        const open = (await this.adminAccessStatus(entryId)).open;
+        if (Date.now() > deadline) break;
+        if (open) return 'approved';
       } catch { /* transient: keep holding */ }
     }
     await this.reportUnanswered(requestId);

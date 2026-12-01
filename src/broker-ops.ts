@@ -1882,6 +1882,9 @@ export class BrokerOps {
       );
     }
 
+    // One budget for the whole call (review C/D r1 B1): an admin hold and a server ask in a row must
+    // both fit inside the socket deadlines (client 390 s, broker 420 s).
+    const callStarted = Date.now();
     let s;
     try {
       s = await this.api.getSecret(entryId);
@@ -2002,6 +2005,9 @@ export class BrokerOps {
           entryId, s, vaultKey, origin: `ssh://${auditedHost}`,
           recipe: sshHostRecipe(target, scanned), recipeSha,
           summary, purpose,
+          // Part C / acceptance 7: wait up to 5 minutes for the owner, but never past the call's
+          // budget; what is left over answers WAITING ("call again; it will not ask twice").
+          waitMs: sshAskWaitMs(Date.now() - callStarted),
         });
         if (refused) {
           rec.approval = 'not_approved';
@@ -2291,5 +2297,11 @@ function notListedOnly(op: BrokeredOp, listed: string[]): boolean {
     hosts.push(hostOfDestination(op.destination));
   }
   return hosts.length > 0 && checkSshDestination(op, [...listed, ...hosts]).ok;
+}
+
+/** Part C: how long an SSH server ask may wait, given how much of the call's budget is used. */
+export const SSH_ASK = { maxMs: 5 * 60_000, budgetMs: 360_000, minMs: 15_000 };
+export function sshAskWaitMs(usedMs: number): number {
+  return Math.max(SSH_ASK.minMs, Math.min(SSH_ASK.maxMs, SSH_ASK.budgetMs - usedMs));
 }
 

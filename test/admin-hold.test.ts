@@ -102,3 +102,27 @@ describe('Part D: hold, do not fail, on ADMIN_ACCESS_REQUIRED', () => {
     expect(s.fetches()).toBe(1);
   });
 });
+
+describe('Part D review r1: the deadline holds against a slow network', () => {
+  it('an answer that arrives after the five minutes does not let the call run', async () => {
+    // Each status call costs 29 s of (virtual) time; the window opens at 310 s, while the last check is still on its way.
+    const seen: string[] = [];
+    let fetches = 0;
+    vi.stubGlobal('fetch', async (url: string) => {
+      const p = new URL(String(url)).pathname;
+      seen.push(p);
+      const json = (code: number, body: unknown) => new Response(JSON.stringify(body), { status: code, headers: { 'content-type': 'application/json' } });
+      if (p === '/agent/vault/secrets') return json(200, { entries: [] });
+      if (p.startsWith('/agent/vault/secrets/')) { fetches++; return new Response(GATE, { status: 403 }); }
+      await new Promise((r) => setTimeout(r, 29_000));
+      if (p === '/agent/vault/tier2-requests/r1') return json(200, { status: 'pending' });
+      if (p === '/agent/vault/admin-access/e1') return json(200, { open: elapsedNow() >= 310_000 });
+      return json(200, {});
+    });
+    const elapsedNow = virtualClock();
+    let e: unknown;
+    try { await api().getSecret('e1'); } catch (x) { e = x; }
+    expect((e as { code?: string }).code).toBe(ADMIN_ACCESS_REQUIRED);
+    expect(fetches).toBe(1);
+  });
+});
