@@ -28,6 +28,7 @@
  *      local user. A profile without a token is now refused outright.
  *   2. Anyone may knock, so bad attempts are rate-limited per agent.
  */
+import { toolForOp, toolOffMessage, TOOL_OFF, TOOL_DEFAULTS } from './tool-switches.js';
 import net from 'node:net';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1143,6 +1144,14 @@ class AgentDaemon {
     }
 
     const ops = this.opsFor(profile);
+    // Settings → Tools (SPEC-step1 P3): a switched-off tool is refused here, where the agent can't
+    // reach. Reading, ending and closing are never switched off.
+    const gated = toolForOp(op, msg as Record<string, unknown>);
+    if (gated && !(await ops.toolOn(gated))) return { error: toolOffMessage(gated), code: TOOL_OFF, tool: gated };
+    if (op === 'tools_state') {
+      const t = await Promise.all(Object.keys(TOOL_DEFAULTS).map(async (k) => [k, await ops.toolOn(k)] as const));
+      return { tools: Object.fromEntries(t) };
+    }
     const entry = () => String(msg.entry_id ?? '');
     const purpose = () => String(msg.purpose ?? '');
 

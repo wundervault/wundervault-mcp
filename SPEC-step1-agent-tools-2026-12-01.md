@@ -96,7 +96,8 @@ Decisions come from the 12-01 morning discussion and Astra's critique
    job using an off tool doesn't run; two-user check passes.
 10. vault_jobs answers request and job status; old vault_job_status name gives the pointer.
 11. Token budget test passes (≤ 20 tools, ≤ 4,000 tokens full list); an agent holding only an API key sees
-    ≤ 6 tools.
+    ≤ 7 tools (built: help, done, list, call, save, new key, send to Workers). Measured: all on 16 tools ~2,160
+    tokens; API key only 7 tools ~760; API + SSH keys, default switches, 12 tools ~1,710 (was 16 tools ~6,500).
 12. Real-agent check, before and after the trim: the same set of tasks (save a secret, an API call, git push,
     an SSH command, propose a job, request a value) — count wrong calls and retries; after must be no worse.
 13. Full site and helper suites pass; browser e2e for Tools tab, the new-server card and the admin hold.

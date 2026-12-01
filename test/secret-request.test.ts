@@ -51,7 +51,9 @@ describe('B1: built-in instructions', () => {
     expect(SERVER_INSTRUCTIONS).not.toContain('vault_request_secret');
     expect(SERVER_INSTRUCTIONS).toContain('Do not ask the owner to tell you "done"');
     const { tools } = await client.listTools();
-    expect(tools.map((t) => t.name)).toContain('vault_request_secret');
+    // Step 1: off by default (Settings → Tools), so a fresh client without the switch on does not see it.
+    expect(tools.map((t) => t.name)).not.toContain('vault_request_secret');
+    expect(tools.map((t) => t.name)).toContain('vault_help');
     await client.close();
   });
 });

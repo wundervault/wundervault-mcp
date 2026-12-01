@@ -17,6 +17,9 @@ import { VERSION } from './version.js';
 import { renderBody } from './render.js';
 import { readSaveSource } from './save-source.js';
 import { SecretRequests } from './secret-request.js';
+import { TOOL_DEFAULTS } from './tool-switches.js';
+import { visibleTools, type ListingState } from './tool-defs.js';
+import { TOOL_HELP } from './tool-help.js';
 export { renderBody } from './render.js';
 
 export { DIRECTIVE } from './directive.js';
@@ -188,7 +191,7 @@ export function createServer(args: { url?: string; secretRequests?: SecretReques
 
   const server = new Server(
     { name: 'wundervault-mcp', version: VERSION },
-    { capabilities: { tools: {} }, instructions: SERVER_INSTRUCTIONS },
+    { capabilities: { tools: { listChanged: true } }, instructions: SERVER_INSTRUCTIONS },
   );
   // B2: what this process is waiting for. It lives as long as the process: the private keys
   // that open the owner's answers exist only here.
@@ -196,459 +199,54 @@ export function createServer(args: { url?: string; secretRequests?: SecretReques
 
   // ── Tool Definitions ──────────────────────────────────────────────────────
 
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: [
-      {
-        name: 'vault_done',
-        description: (
-          'Call this when you have finished the task your owner gave you. It tells the vault you are done, '
-          + 'which (by your owner\'s setting) ends the time-limited approvals they gave you, so nothing stays '
-          + 'open after the work, including admin access and any SSH connection it opened. It can only end '
-          + 'approvals, never extend them. Takes no arguments.'
-        ),
-        inputSchema: { type: 'object', properties: {} },
-      },
-      {
-        name: 'vault_entries_list',
-        description: (
-          'List the vault entries this agent may use. For each: its ID, name, tier, what kind of secret '
-          + 'it is — web-service (vault_call), SSH (vault_ssh_exec), wallet (vault_pay) or signing '
-          + 'key (vault_sign) — and any signed operations it offers. Never a secret\'s value — no tool returns one.'
-        ),
-        inputSchema: { type: 'object', properties: {} },
-      },
-      {
-        name: 'vault_call',
-        description: (
-          'Call a web service with a vaulted secret that is never returned to you: the broker '
-          + 'attaches the secret, sends the request and gives you the answer with the secret removed.\n\n'
-          + 'Two ways to call. Describe the request yourself with `request` (origin, method, path, '
-          + 'and optional query, body and your own headers). Or run a named operation the owner '
-          + 'defined, with `operation_id` and typed `args`: the operation fixes the origin and '
-          + 'route, returns only the fields it permits, and is signed with a key derived from the '
-          + 'secret itself, so a definition altered in transit is refused. vault_entries_list '
-          + 'shows which operations an entry offers.\n\n'
-          + 'Either way the entry decides how the secret is attached (a header, a query parameter, a '
-          + 'username and password, or part of the web address), and you never see the secret. '
-          + 'A key the owner saved without saying how it is sent is refused with NEEDS_PLACEMENT the first '
-          + 'time at an address: follow the service\'s own docs and propose it with request.send_as '
-          + '{in:"header"|"query", name, template:"... {secret} ..."} ({secret} exactly once). The owner '
-          + 'approves it once for that address; later calls there go straight through.'
-        ),
-        inputSchema: {
-          type: 'object',
-          properties: {
-            entry_id: { type: 'string', description: 'Vault entry holding the credential.' },
-            operation_id: { type: 'string', description: 'A signed operation on the entry. Use this OR request, not both.' },
-            args: { type: 'object', description: 'Typed arguments for operation_id, checked against its schema.' },
-            request: {
-              type: 'object',
-              description: 'Describe the call yourself: {origin:{scheme,host,port}, method, path, body?, query?, headers?}. '
-                + 'body: an object or array is sent as JSON; a string is sent as written (set content-type in '
-                + 'headers, e.g. application/x-www-form-urlencoded). headers: your own, such as user-agent or an '
-                + 'API version; the header that carries the secret, and framing headers, are refused. '
-                + 'If the entry keeps its secret in the web address (Telegram, webhooks), path is only what comes '
-                + 'AFTER the secret, e.g. /sendMessage, or / for the stored address as is. '
-                + 'Tier 1 secrets proceed and are logged. Tier 2 secrets are refused until the owner approves '
-                + 'this exact origin, method and path; the approval covers whatever headers and body it carries. '
-                + 'STAMPED keys (AWS, X, SnapTrade, exchanges) never travel: add request.stamp describing how the '
-                + 'service signs requests, either {builtin:"aws-sigv4", region, service}, '
-                + '{builtin:"oauth1"} for OAuth 1.0a (X, Tumblr, Flickr; optional signature_method:"HMAC-SHA256" and '
-                + 'realm for NetSuite; nonce, timestamp and the Authorization header are written for you; the owner '
-                + 'stores the four values as {"api_key","api_secret","access_token","access_token_secret"}), or '
-                + '{mac:"hmac-sha256"|"hmac-sha384"|"hmac-sha512", key:"utf8"|"base64"|"hex", message:[parts], '
-                + 'encoding:"hex"|"base64"|"base64url", place:[{in:"header"|"query", name, value:"…{stamp}…"}]}. '
-                + 'Parts: {text}, {var: method|path|query|path_and_query|body|host|key_id|body_json}, {header: name}, '
-                + '{body_field: name}, {sha256:[parts]}, {sha512:[parts]}, {sha256_hex:[parts]}, {json:{name: part}} '
-                + '(sorted keys, no spaces). Parts read the request before the stamp is placed; put timestamps and '
-                + 'nonces in the request yourself. place values may use {stamp} and {key_id}. The owner approves '
-                + 'each recipe once per address; the first call waits for that. '
-                + 'STORED LOGINS (a username and password, e.g. a router or a self-hosted app whose API wants you to '
-                + 'sign in first): add request.sign_in = {login:{method:"POST"|"PUT", path, body_format:"json"|"form", '
-                + 'body (use "{{username}}" and "{{password}}" where they go)}, session_from:{cookie:name}|{json:"a.b"}|'
-                + '{header:name}, send_session_as:{cookie:name}|{header:name, template:"Bearer {{session}}"}, '
-                + 'signed_out_when?:[401], expires_after_seconds?}. The broker signs in, keeps the session, and sends '
-                + 'it on this and later calls; you never see the password or the session. The owner approves each '
-                + 'sign-in once per address. A device on the owner\'s own network with its own (self-signed) '
-                + 'certificate: add request.trust_certificate:true; the owner approves that exact certificate.',
-            },
-            purpose: { type: 'string', description: 'Why this is needed (audit log).' },
-          },
-          required: ['entry_id', 'purpose'],
-        },
-      },
-      {
-        name: 'vault_save_secret',
-        description: (
-          "Save a secret you ALREADY HAVE into the owner's vault, without reading it into this chat: point at the file it is in, "
-          + 'or the command that prints it, and the helper takes the value from there. It waits for the owner, marked "saved by an agent"; '
-          + 'no agent can use it until the owner saves it with their passkey and sets it up, so tell the owner it is waiting under Needs you. '
-          + 'You get back the name, where it came from and its length, never the value.\n\n'
-          + 'Give exactly one of: from_file (an absolute path; read as your own user, up to 64 KB); from_command (a list: the program, '
-          + 'then its arguments; no shell, 30 seconds, only what it prints on standard output; a failing command saves nothing); '
-          + 'value (the text itself, only when it is already in this chat). With a file or command, pick takes one part: '
-          + '{env:"NAME"} for a NAME=value line (.env files), or {json:"a.b"} for a field of JSON. Otherwise the whole text is '
-          + 'the value, less one final newline. Never cat or echo a secret to find it: use this tool.'
-        ),
-        inputSchema: {
-          type: 'object',
-          properties: {
-            save_as: { type: 'string', description: 'Name for the secret in the vault, 1 to 80 characters.' },
-            from_file: { type: 'string', description: 'Absolute path of the file holding the secret.' },
-            from_command: { type: 'array', items: { type: 'string' }, description: 'The program and its arguments, e.g. ["gh","auth","token"]. No shell.' },
-            value: { type: 'string', description: 'The secret itself, only if it is already in this chat.' },
-            pick: { type: 'object', description: 'Optional, with from_file or from_command: {env:"NAME"} or {json:"a.b.c"}.' },
-            service: { type: 'string', description: 'Optional: the service it is for (e.g. "resend"), shown to the owner as a hint.' },
-            purpose: { type: 'string', description: 'Why it should be in the vault (shown to the owner).' },
-          },
-          required: ['save_as', 'purpose'],
-        },
-      },
-      {
-        name: 'vault_request_secret',
-        description: (
-          'Ask the owner to type a VALUE you need yourself (an installer password, a console prompt, a passphrase), '
-          + 'without it ever passing through this chat. You get back a link and a one-line message to give the owner. '
-          + 'They open it in their vault, type the value, and their browser locks it to this session; the helper writes it '
-          + 'to save_to on this computer (mode 600). You never see it in a tool result: read the file when you need it, '
-          + 'and delete it when you are done.\n\n'
-          + 'Give label (what to type, e.g. "Synology admin password"), why (one line, shown to the owner) and save_to '
-          + '(an absolute file path inside your home folder; its folder must exist; links and folders are refused; an '
-          + 'existing file only with replace:true). The request stays open for 1 hour and can be answered once.\n\n'
-          + 'To learn the outcome, call again with request_id (and optional wait_seconds, up to 300). To withdraw it, '
-          + 'call with request_id and cancel:true. If this session ends first, the request is withdrawn.\n\n'
-          + 'For a secret you will USE through the vault (an API key, an SSH key), ask the owner to save it in the vault '
-          + 'instead; this tool is only for values you must type or hand to a program yourself.'
-        ),
-        inputSchema: {
-          type: 'object',
-          properties: {
-            label: { type: 'string', description: 'What the owner should type, 1 to 80 characters.' },
-            why: { type: 'string', description: 'Why you need it, one line up to 300 characters (shown to the owner).' },
-            save_to: { type: 'string', description: 'Absolute path of the file to write, inside your home folder.' },
-            replace: { type: 'boolean', description: 'Replace a file already at save_to. Default false.' },
-            delete_after_minutes: { type: 'integer', minimum: 1, maximum: 1440, description: 'The file is deleted this long after it is written. Default 60.' },
-            request_id: { type: 'string', description: 'Check (or cancel) a request you made earlier in this session.' },
-            wait_seconds: { type: 'number', description: 'With request_id: wait up to this long (max 300) for the owner.' },
-            cancel: { type: 'boolean', description: 'With request_id: withdraw the request.' },
-          },
-        },
-      },
-      {
-        name: 'vault_job_request',
-        description: (
-          'Ask the owner for a SCHEDULED JOB the helper app runs for you on a server, with one of your SSH keys. '
-          + 'Give a name, entry_id, destination user@host[:port], exact argv (program and arguments, no shell), '
-          + 'schedule, and why it is needed. The owner approves it on the Jobs page in their vault, with a passkey '
-          + 'and sees the exact command. Nothing runs until then. The job then runs on its own, with no agent involved. '
-          + 'Jobs use everyday SSH keys that run without asking, never admin or ask-first keys. '
-          + 'Only one job runs per server at a time. Timeout defaults to 300 seconds; ask for more (up to 6 hours) when the job needs it — the owner sees and approves it. '
-          + 'Output stays on the helper; this tool does not return it. Use vault_job_status to check the request. '
-          + 'For a job that brings back a FILE (a backup), give file: {max_bytes, keep}: the command writes the file '
-          + 'to its output, and the helper keeps it in its own folder on its computer (the last `keep` copies), which '
-          + 'agents cannot read. A run that passes max_bytes, or would leave the helper\'s drive too full, fails and '
-          + 'keeps nothing. The request is refused if max_bytes × (keep + 1) would not fit in the free space. '
-          + 'A run must finish within its timeout, so set timeout_s long enough for the file to transfer.'
-        ),
-        inputSchema: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {
-            name: { type: 'string', minLength: 1, maxLength: 80, description: 'Job name, without control characters or surrounding whitespace.' },
-            entry_id: { type: 'string', description: 'An everyday, runs-without-asking SSH key held by this agent.' },
-            destination: { type: 'string', description: 'SSH destination: user@host[:port].' },
-            argv: {
-              type: 'array', minItems: 1, maxItems: 64,
-              items: { type: 'string', minLength: 1, maxLength: 4096 },
-              description: 'Exact program and arguments. No shell; at most 16 KB total in UTF-8, without NUL characters.',
-            },
-            schedule: {
-              description: 'Daily at HH:MM, or every 1 to 24 hours, with an IANA time zone.',
-              oneOf: [
-                {
-                  type: 'object', additionalProperties: false,
-                  properties: {
-                    kind: { type: 'string', enum: ['daily'] },
-                    time: { type: 'string', pattern: '^([01][0-9]|2[0-3]):[0-5][0-9]$' },
-                    tz: { type: 'string', minLength: 1, maxLength: 64 },
-                  },
-                  required: ['kind', 'time', 'tz'],
-                },
-                {
-                  type: 'object', additionalProperties: false,
-                  properties: {
-                    kind: { type: 'string', enum: ['every'] },
-                    hours: { type: 'integer', minimum: 1, maximum: 24 },
-                    tz: { type: 'string', minLength: 1, maxLength: 64 },
-                  },
-                  required: ['kind', 'hours', 'tz'],
-                },
-              ],
-            },
-            timeout_s: { type: 'integer', minimum: 10, maximum: 21600, default: 300, description: 'Maximum run time in seconds (up to 6 hours).' },
-            grace_minutes: { type: 'integer', minimum: 5, maximum: 1440, default: 30, description: 'Extra time before a missed run is reported.' },
-            why: { type: 'string', minLength: 1, maxLength: 300, description: 'Why this job is needed, shown to the owner. No control characters.' },
-            file: {
-              type: 'object', additionalProperties: false,
-              description: 'Only for a job whose output is a file to keep (a backup).',
-              properties: {
-                max_bytes: { type: 'integer', minimum: 1, maximum: 1099511627776, description: 'Largest file allowed, in bytes (up to 1 TB; the helper\'s free disk space must fit it).' },
-                keep: { type: 'integer', minimum: 1, maximum: 14, default: 7, description: 'How many copies to keep (default 7).' },
-              },
-              required: ['max_bytes'],
-            },
-          },
-          required: ['name', 'entry_id', 'destination', 'argv', 'schedule', 'why'],
-        },
-      },
-      {
-        name: 'vault_job_status',
-        description: 'Check a scheduled-job request: pending, approved, declined, or expired, and the job id once approved.',
-        inputSchema: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {
-            request_id: { type: 'string', description: 'The request_id returned by vault_job_request.' },
-          },
-          required: ['request_id'],
-        },
-      },
-      {
-        name: 'vault_jobs',
-        description: 'List this agent\'s jobs: name, schedule in words, state, and whether and when the last run succeeded. Does not return commands, servers, or output.',
-        inputSchema: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {},
-        },
-      },
-      {
-        name: 'vault_job_run_now',
-        description: 'Ask for one run now of an approved job, using only its stored definition. Cannot change its command, server, or key. At most once per 10 minutes per job; output stays on the helper. Check vault_jobs for the result.',
-        inputSchema: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {
-            job_id: { type: 'string', description: 'A job id from vault_jobs.' },
-            purpose: { type: 'string', description: 'Why this run is needed (audit log).' },
-          },
-          required: ['job_id', 'purpose'],
-        },
-      },
-      {
-        name: 'vault_send_secret',
-        description: (
-          "Put secrets from the owner's vault into a Cloudflare Worker's settings (as encrypted Worker secrets), without "
-          + 'you ever seeing them. Use it when a Worker you build or deploy needs keys: a database connection string, a Stripe '
-          + 'key, a webhook secret, another API key. The helper app reads each value and sends it straight to Cloudflare.\n\n'
-          + 'Give: using (the vault entry of a Cloudflare API token allowed to edit Workers), account (the Cloudflare account id), '
-          + 'and items, a list of {secret (vault entry id), worker (the Worker\'s name), name (what its code reads, e.g. '
-          + 'STRIPE_KEY for env.STRIPE_KEY)}. One call can set several secrets in one Worker, or one secret in several Workers. '
-          + 'Find the secrets with vault_entries_list; if one the Worker needs is not there, ask the owner to add it to the '
-          + 'vault (never to paste it here).\n\n'
-          + 'The owner approves the list ONCE (each pairing is shown); sending the same pairing again later asks nothing, '
-          + 'except a secret the owner set to "Ask me first", which asks on every send (all of them on one card). '
-          + 'Only plain text secrets can be sent. Plain settings that are not secret (URLs, '
-          + 'ids, a Stripe publishable key) do not need this: put them in the Worker\'s config yourself. You get back, for '
-          + 'each item, whether it was set.'
-        ),
-        inputSchema: {
-          type: 'object',
-          properties: {
-            using: { type: 'string', description: 'Vault entry id of the Cloudflare API token (permission: Workers Scripts Edit).' },
-            account: { type: 'string', description: 'Cloudflare account id (32 characters).' },
-            items: {
-              type: 'array', maxItems: 20,
-              items: {
-                type: 'object',
-                properties: {
-                  secret: { type: 'string', description: 'Vault entry id of the secret to send.' },
-                  worker: { type: 'string', description: "The Worker's name." },
-                  name: { type: 'string', description: 'The name its code reads, e.g. DATABASE_URL.' },
-                },
-                required: ['secret', 'worker', 'name'],
-              },
-            },
-            purpose: { type: 'string', description: 'Why (shown to the owner on the approval card).' },
-          },
-          required: ['using', 'account', 'items', 'purpose'],
-        },
-      },
-      {
-        name: 'vault_new_key',
-        description: (
-          'Make a NEW key at a service (for example a new API key at Resend or Cloudflare), using a vaulted key that is '
-          + 'allowed to create keys there. The helper sends your request, takes the new key out of the answer and puts it '
-          + "straight into the owner's vault, where it waits for the owner. You never see the new key: you get its id and "
-          + 'name at the service. No agent can use it until the owner saves it with their passkey and sets it up, so tell '
-          + 'the owner it is waiting under Needs you.\n\n'
-          + 'Works only at these exact addresses (POST): '
-          + 'Resend https://api.resend.com/api-keys; '
-          + 'Cloudflare https://api.cloudflare.com/client/v4/user/tokens and /client/v4/accounts/{account_id}/tokens; '
-          + 'SendGrid https://api.sendgrid.com/v3/api_keys; '
-          + 'OpenAI https://api.openai.com/v1/organization/admin_api_keys and /v1/organization/projects/{project_id}/service_accounts; '
-          + 'Twilio https://api.twilio.com/2010-04-01/Accounts/{account_sid}/Keys.json; '
-          + 'OpenRouter https://openrouter.ai/api/v1/keys. '
-          + 'vault_call refuses these addresses. Anywhere else, the owner makes the key and adds it to the vault by hand.\n\n'
-          + 'ROTATING a key: pass replaces_entry_id (the secret the new key replaces). The order is: (0) list the keys at the '
-          + 'service and note the id of the OLD key, the one in use now; (1) vault_new_key, giving the new key the same permissions; '
-          + '(2) tell the owner and wait until they press Replace; (3) make a harmless call with that secret to prove the new '
-          + 'value works; (4) only then delete the OLD key at the service with vault_call (DELETE, by the OLD id you noted, never '
-          + 'the id vault_new_key returned); (5) tell the owner. Never delete the old key before the new one has worked. '
-          + 'Rolling a token in place (Cloudflare PUT .../tokens/{token_id}/value) is refused: it ends the old value at once.'
-        ),
-        inputSchema: {
-          type: 'object',
-          properties: {
-            entry_id: { type: 'string', description: 'Vault entry holding the key that is allowed to create keys at the service.' },
-            request: {
-              type: 'object',
-              description: 'As for vault_call: {origin:{scheme:"https",host,port:443}, method:"POST", path, body?, headers?}. '
-                + 'The body is what the service wants for a new key (its name, permissions).',
-            },
-            save_as: { type: 'string', description: 'Name for the new secret in the vault, 1 to 80 characters.' },
-            replaces_entry_id: { type: 'string', description: 'Optional. The entry id of the secret this new key replaces (one you have). The owner can then replace its value in one step; its name, rules and agents stay as they are.' },
-            purpose: { type: 'string', description: 'Why this is needed (audit log, and shown to the owner).' },
-          },
-          required: ['entry_id', 'request', 'save_as', 'purpose'],
-        },
-      },
-      {
-        name: 'vault_pay',
-        description: (
-          'Pay an x402 "402 Payment Required" from a vaulted wallet whose key is never returned to you. '
-          + 'Pass the 402 reply\'s PAYMENT-REQUIRED header (or the decoded JSON, or a v1 402 body) as '
-          + 'payment_required; you get back the header to send when you retry the same request. USDC only, '
-          + 'on Base, Base Sepolia, Solana and Solana devnet. Payments inside the owner\'s rules (allowed '
-          + 'payees, a daily limit) are signed at once; anything else waits for the owner to approve, and '
-          + 'if they have not answered yet, call again with the same payment to keep waiting.'
-        ),
-        inputSchema: {
-          type: 'object',
-          properties: {
-            entry_id: { type: 'string', description: 'Vault entry holding the wallet.' },
-            payment_required: { description: 'The PAYMENT-REQUIRED header value (base64), or the decoded object.' },
-            accept_index: { type: 'number', description: 'Which offer in accepts[] to pay, when the merchant makes more than one.' },
-            purpose: { type: 'string', description: 'Why this payment is needed. The owner sees it if they are asked.' },
-          },
-          required: ['entry_id', 'payment_required', 'purpose'],
-        },
-      },
-      {
-        name: 'vault_git',
-        description: (
-          'Run git push, pull, fetch, clone or ls-remote over SSH with a vaulted SSH key that never '
-          + 'leaves the broker. Every address git would connect to (including a separate push address '
-          + 'and any rewrite in git config) must be a server approved for the entry, or nothing '
-          + 'connects; for a key saved without servers, the first use of a new server asks the owner. '
-          + 'Only SSH remotes; no submodules, no hooks during the run. Linux and macOS only.'
-        ),
-        inputSchema: {
-          type: 'object',
-          properties: {
-            entry_id: { type: 'string', description: 'Vault entry holding the SSH key.' },
-            purpose: { type: 'string', description: 'Why (activity log).' },
-            subcommand: { type: 'string', enum: ['push', 'pull', 'fetch', 'clone', 'ls-remote'] },
-            repo_dir: { type: 'string', description: 'The local repository (for clone: the folder to clone into).' },
-            remote: { type: 'string', description: 'Named remote, e.g. origin. Required except for clone.' },
-            url: { type: 'string', description: 'clone only: the SSH address, e.g. git@github.com:owner/repo.git.' },
-            target_dir: { type: 'string', description: 'clone only: folder name to create inside repo_dir.' },
-            refspecs: { type: 'array', items: { type: 'string' }, description: 'push/pull/fetch: branches or refspecs, e.g. ["main"].' },
-            flags: { type: 'array', items: { type: 'string' }, description: 'Allowed: push --force-with-lease --tags --set-upstream --dry-run --delete --follow-tags; pull --ff-only --rebase --no-rebase; fetch --tags --prune --dry-run --depth=N; clone --depth=N --branch=NAME --single-branch --no-checkout; ls-remote --heads --tags.' },
-            timeout_seconds: { type: 'number', description: 'Default 120, at most 870.' },
-          },
-          required: ['entry_id', 'purpose', 'subcommand', 'repo_dir'],
-        },
-      },
-      {
-        name: 'vault_2fa_code',
-        description: (
-          'Get the current authenticator-app code (the 6-digit 2FA code) for a vaulted login or Authenticator code secret, to type into a '
-          + 'sign-in that asks for one. You get the 6- or 8-digit code and how many seconds it stays '
-          + 'valid; the seed that makes the codes never leaves the broker. If the code was about to '
-          + 'expire, this waits up to 5 seconds and returns the next one.'
-        ),
-        inputSchema: {
-          type: 'object',
-          properties: {
-            entry_id: { type: 'string', description: 'Vault entry holding the authenticator setup key (an Authenticator code secret, or a login with its Authenticator setup key filled). Only authenticator-app codes: not text-message or email codes, not passkeys.' },
-            purpose: { type: 'string', description: 'What you are signing in to, and why. The owner sees it.' },
-          },
-          required: ['entry_id', 'purpose'],
-        },
-      },
-      {
-        name: 'vault_sign',
-        description: (
-          'Sign data with a vaulted signing key whose value is never returned to you. Every signature '
-          + 'is approved by the owner, who is shown the data (in full when it is text up to 64 KiB) and '
-          + 'its sha256. Returns the signature (base64), the public key and the algorithm. At most 256 KiB.'
-        ),
-        inputSchema: {
-          type: 'object',
-          properties: {
-            entry_id: { type: 'string', description: 'Vault entry holding the signing key.' },
-            data: { type: 'string', description: 'The bytes to sign, as text or encoded.' },
-            encoding: { type: 'string', enum: ['utf8', 'base64', 'hex'], description: 'How data is written. Default utf8.' },
-            purpose: { type: 'string', description: 'What this signature is for. The owner sees it.' },
-          },
-          required: ['entry_id', 'data', 'purpose'],
-        },
-      },
-      {
-        name: 'vault_ssh_exec',
-        description: (
-          'Run a command on a remote host, or rsync files to it, using a vaulted SSH key '
-          + 'that is never written to disk and never returned to you.\n\n'
-          + 'Admin keys: a server can have an everyday key (use it by default: reading code, health, logs) '
-          + 'and an admin key (for changes: deploys, settings, containers). The admin key works only while '
-          + 'your owner has allowed admin access (5, 15 or 60 minutes); without it your owner is asked and '
-          + 'the call WAITS (up to 5 minutes) for them to open it, then runs. Do not ask your owner to tell you "done". '
-          + 'If it is not opened in time you get ADMIN_ACCESS_REQUIRED; calling again waits on the same request. The connection is closed when admin access ends. '
-          + 'Call vault_done when you have finished.\n\n'
-          + 'The key stays inside the broker, which answers signature requests over a private '
-          + 'ssh-agent socket that exists only for the duration of this call. You choose the '
-          + 'remote command; you do not get the key.\n\n'
-          + 'The destination is checked against the servers approved for the entry, and the '
-          + 'ssh command line is constructed here — naming a different host inside remote_argv '
-          + 'does not change where it connects. A key the owner saved without servers asks the owner '
-          + 'the first time it connects to a new user@host[:port] (write it exactly that way; the call '
-          + 'waits for the answer), and that server\'s identity is remembered: a different machine at the '
-          + 'same address is refused.\n\n'
-          + 'Every signature is audited with the key fingerprint and the authorised host.\n\n'
-          + 'ADMIN (sudo) work on a computer: use the owner\'s admin key (an SSH key made on that computer '
-          + 'with its admin-key script) with destination root@localhost and run the command '
-          + 'directly — no sudo, no password. You never get the sudo password; it is not in the vault for you.'
-        ),
-        inputSchema: {
-          type: 'object',
-          properties: {
-            entry_id: { type: 'string', description: 'Vault entry holding the SSH private key (ed25519, unencrypted).' },
-            destination: { type: 'string', description: 'Remote destination, [user@]host. The host part must be in the entry\'s ssh_hosts.' },
-            purpose: { type: 'string', description: 'Why this is needed (audit log).' },
-            remote_argv: {
-              type: 'array', items: { type: 'string' },
-              description: 'Command and arguments to run on the remote host. An array, run without a shell. Omit when using rsync_args.',
-            },
-            rsync_args: {
-              type: 'array', items: { type: 'string' },
-              description: 'rsync arguments instead of a remote command. Every [user@]host:path argument is checked against the same allowlist.',
-            },
-            timeout_seconds: { type: 'number', description: 'Default 120.' },
-            working_dir: { type: 'string', description: 'Local working directory for rsync source paths.' },
-          },
-          required: ['entry_id', 'destination', 'purpose'],
-        },
-      },
-    ],
-  }));
+  // What this agent may see, asked of the broker (which the agent cannot change). Cached 30 s.
+  let listing: { at: number; state: ListingState } | null = null;
+  let listed: string | null = null;
+  const listingState = async (fresh = false): Promise<ListingState> => {
+    if (MOCK_MODE) return { switches: Object.fromEntries(Object.keys(TOOL_DEFAULTS).map((k) => [k, true])), modes: null };
+    if (!fresh && listing && Date.now() - listing.at < 30_000) return listing.state;
+    let state: ListingState = { switches: listing?.state.switches ?? null, modes: listing?.state.modes ?? null };
+    try {
+      const b = brokerClient();
+      const within = <T,>(p: Promise<T>) => Promise.race([p, new Promise<never>((_, no) => setTimeout(() => no(new Error('slow')), 3000).unref?.())]);
+      const [t, e] = await Promise.all([within(b.send('tools_state')), within(b.send('list_entries'))]);
+      state = {
+        switches: t && !t.error && t.tools && typeof t.tools === 'object' ? t.tools as Record<string, boolean> : state.switches,
+        modes: e && !e.error && Array.isArray(e.entries) ? (e.entries as VaultEntry[]).map((x) => String(x.entry_mode ?? '')) : state.modes,
+      };
+    } catch { /* keep what we knew; the broker refuses anything switched off anyway */ }
+    listing = { at: Date.now(), state };
+    return state;
+  };
+  const names = (st: ListingState) => visibleTools(st, TOOL_DEFAULTS).map((t) => t.name).join(',');
+  /** After a call: if what this agent may use changed (a switch, a new kind of key), say so. */
+  const noticeChanges = async () => {
+    if (listed === null) return;
+    const now = names(await listingState());
+    if (now !== listed) { listed = now; await server.sendToolListChanged().catch(() => {}); }
+  };
+
+  // SPEC-step1 L5: list only what this agent can use — switched on in Settings → Tools, and a key
+  // of the right kind held. Unknown (broker unreachable) lists by the default switches only.
+  server.setRequestHandler(ListToolsRequestSchema, async () => {
+    const tools = visibleTools(await listingState(), TOOL_DEFAULTS);
+    listed = tools.map((t) => t.name).join(',');
+    return { tools: tools as unknown as Record<string, unknown>[] };
+  });
 
   // ── Tool Call Handler ─────────────────────────────────────────────────────
 
-  server.setRequestHandler(CallToolRequestSchema, async (
-    request,
+  const handleCall = async (
+    request: { params: { name: string; arguments?: Record<string, unknown> } },
     _extra: RequestHandlerExtra<any, any>,
-  ) => {
+  ): Promise<any> => {
+    if (request.params.name === 'vault_help') {
+      const want = String((request.params.arguments ?? {} as Record<string, unknown>).tool ?? '');
+      const text = TOOL_HELP[want];
+      return CallToolResultSchema.parse(text
+        ? { content: [{ type: 'text', text: `${want}\n\n${text}${MOCK_MODE ? MOCK_NOTE : ''}` }] }
+        : { isError: true, content: [{ type: 'text', text: `No tool named "${want}". Tools: ${Object.keys(TOOL_HELP).join(', ')}.` }] });
+    }
     if (MOCK_MODE) {
       return mockToolResult(request.params.name, (request.params.arguments ?? {}) as Record<string, any>);
     }
@@ -797,14 +395,19 @@ export function createServer(args: { url?: string; secretRequests?: SecretReques
           if (!r.error) {
             text = `Request ${r.request_id}: ${r.state}.\n${r.notice}\nExpires: ${r.expires_at}.`;
           }
-        } else if (request.params.name === 'vault_job_status') {
-          if (typeof a.request_id !== 'string' || !a.request_id.trim()) return fail('vault_job_status needs request_id.');
+        } else if (request.params.name === 'vault_job_status'
+            || (request.params.name === 'vault_jobs' && typeof a.request_id === 'string' && a.request_id.trim())) {
+          // SPEC-step1 L1: vault_jobs with request_id answers what vault_job_status did; the old
+          // name still works for one release and says where it went.
+          if (typeof a.request_id !== 'string' || !a.request_id.trim()) return fail('vault_jobs needs request_id for a request\'s state.');
           r = await broker.send('job_request_status', { request_id: a.request_id });
+          if (!r.error && request.params.name === 'vault_job_status') r.moved = true;
           if (!r.error) {
             text = `Request ${r.id}: ${r.state}.`
               + (r.job_id ? ` Job: ${r.job_id}.` : '')
               + (r.decided_at ? ` Decided: ${r.decided_at}.` : '')
-              + (r.expires_at ? ` Expires: ${r.expires_at}.` : '');
+              + (r.expires_at ? ` Expires: ${r.expires_at}.` : '')
+              + (r.moved ? ' (vault_job_status is now vault_jobs with request_id.)' : '');
           }
         } else if (request.params.name === 'vault_jobs') {
           r = await broker.send('jobs_list', {});
@@ -824,7 +427,11 @@ export function createServer(args: { url?: string; secretRequests?: SecretReques
                 : 'not run yet';
               return `  [${row.id}] ${row.name ?? row.id} — ${schedule}; ${row.state}; last run: ${result}.`;
             });
-            text = rows.length ? `Jobs (${rows.length}):\n${lines.join('\n')}` : 'No jobs for this agent.';
+            const wanted = typeof a.job_id === 'string' && a.job_id.trim() ? a.job_id.trim() : '';
+            const shown = wanted ? lines.filter((_, i) => rows[i].id === wanted) : lines;
+            text = wanted
+              ? (shown.length ? shown.join('\n').trim() : `No job ${wanted} for this agent.`)
+              : rows.length ? `Jobs (${rows.length}):\n${lines.join('\n')}` : 'No jobs for this agent.';
           }
         } else {
           if (typeof a.job_id !== 'string' || !a.job_id.trim() ||
@@ -1066,6 +673,11 @@ export function createServer(args: { url?: string; secretRequests?: SecretReques
       const msg = err instanceof Error ? err.message : String(err);
       return CallToolResultSchema.parse({ content: [{ type: 'text', text: `❌ Error: ${msg}` }] });
     }
+  };
+  server.setRequestHandler(CallToolRequestSchema, async (request, extra: RequestHandlerExtra<any, any>) => {
+    const out = await handleCall(request, extra);
+    void noticeChanges().catch(() => {});
+    return out;
   });
 
   return server;

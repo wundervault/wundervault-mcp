@@ -39,6 +39,7 @@
  * destination log; the server hears it only for a tier-2 web call, on the approval the
  * owner is being asked to make (see `call`).
  */
+import { ToolSwitches } from './tool-switches.js';
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -143,6 +144,7 @@ function coerceCfg(raw: unknown): Record<string, unknown> {
  */
 export class BrokerOps {
   private api: AgentVaultAPI;
+  private switches: ToolSwitches;
   private readonly recipes: NewKeyRecipes;
   private readonly outbox: NewKeyOutbox;
   /** BUILD 2: this machine's payment record, policy versions and used approvals. */
@@ -187,7 +189,13 @@ export class BrokerOps {
    * definition): an everyday, runs-without-asking SSH key only. A 3 AM run cannot wait for a passkey,
    * and an admin key is for owner-approved windows, never a schedule.
    */
+  /** Settings → Tools (SPEC-step1 P3): is this tool switched on for this account? */
+  async toolOn(tool: string): Promise<boolean> {
+    return await this.switches.isOn(tool);
+  }
+
   async jobKeyCheck(entryId: string): Promise<{ ok: true } | { ok: false; reason: string }> {
+    if (!(await this.toolOn('vault_jobs'))) return { ok: false, reason: 'scheduled jobs are turned off in Settings → Tools' };
     let s;
     try { s = await this.api.getSecretMeta(entryId); } catch (e) {
       return { ok: false, reason: `the key could not be read (${firstLine((e as Error).message ?? String(e))})` };
@@ -293,6 +301,7 @@ export class BrokerOps {
     this.outbox = new NewKeyOutbox(opts.outboxDir ?? path.join(systemRoot(), 'new-key-outbox'));
     const pins = SetupPins.shared(opts.pinsPath ?? path.join(systemRoot(), 'setup-pins.json'));
     this.api = new AgentVaultAPI(apiKey, loadEncryptionKey(encKeyB64), vaultUrl, signer, pins);
+    this.switches = new ToolSwitches(() => this.api.toolSettings());
     this.state = state;
     this.keyscan = opts.keyscan ?? scanHostKey;
   }

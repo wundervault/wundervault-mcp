@@ -416,6 +416,11 @@ export class AgentVaultAPI {
   }
 
   /** Read setup and configuration without spending an approval or resolving the value. */
+  /** Settings → Tools: this account's switches (SPEC-step1). Names and on/off only. */
+  async toolSettings(): Promise<{ tools?: unknown }> {
+    return await this.fetchJson(`/agent/vault/tools`);
+  }
+
   /** Is this agent's admin access to one key still on? Never returns a value. */
   async adminAccessStatus(id: string): Promise<{ admin: boolean; open: boolean; until: string | null }> {
     return await this.fetchJson(`/agent/vault/admin-access/${id}`);
