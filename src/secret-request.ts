@@ -15,14 +15,72 @@
 import { createECDH, createDecipheriv, hkdfSync, randomBytes } from 'node:crypto';
 import { constants as FS, promises as fsp, lstatSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
+import { userRoot } from './paths.js';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 
 export const INFO = 'wundervault secret-request v1';
 export const LIFETIME_MS = 60 * 60 * 1000;
 const MAX_VALUE_BYTES = 16 * 1024;
 
-/** Tests only: the folder that stands for the agent's home. */
-export const testHooks: { home: string | null } = { home: null };
+/** Tests only: the folder that stands for the agent's home, and where pending deletions are kept. */
+export const testHooks: { home: string | null; deletesDir: string | null } = { home: null, deletesDir: null };
+
+// ── The written file deletes itself (step 1, B2) ──────────────────────────────
+
+export const DELETE_DEFAULT_MIN = 60;
+export const DELETE_MAX_MIN = 1440;
+
+function deletesDir(): string {
+  return testHooks.deletesDir ?? join(userRoot(), 'pending-deletes');
+}
+
+interface DeleteRecord { path: string; dev: number; ino: number; size: number; mtimeMs: number; at: number }
+
+/**
+ * Remember to delete a file we wrote, and when. One small file per deletion (no shared file to
+ * race on between sessions), holding the path and the file's identity — never the value. If this
+ * process ends first, the next helper session that starts deletes it (sweepDeletes).
+ */
+export async function scheduleDelete(path: string, at: number, now: () => number = Date.now): Promise<void> {
+  const st = lstatSync(path);
+  const rec: DeleteRecord = { path, dev: st.dev, ino: st.ino, size: st.size, mtimeMs: st.mtimeMs, at };
+  await fsp.mkdir(deletesDir(), { recursive: true, mode: 0o700 });
+  const name = join(deletesDir(), `${randomBytes(8).toString('hex')}.json`);
+  await fsp.writeFile(name, JSON.stringify(rec), { mode: 0o600, flag: 'wx' });
+  const t = setTimeout(() => { void sweepDeletes(now()); }, Math.min(2 ** 31 - 1, Math.max(0, at - now()) + 50));
+  t.unref?.();
+}
+
+/**
+ * Delete every file that is due. Only the exact file we wrote is deleted: same device, inode,
+ * size and modification time, a plain file and not a link. Anything else at that path (the agent
+ * moved it, or replaced it with its own file) is left alone and the reminder is dropped.
+ * Returns how many files were deleted.
+ */
+export async function sweepDeletes(nowMs: number = Date.now()): Promise<number> {
+  let names: string[];
+  try { names = await fsp.readdir(deletesDir()); } catch { return 0; }
+  let deleted = 0;
+  for (const n of names) {
+    if (!n.endsWith('.json')) continue;
+    const recPath = join(deletesDir(), n);
+    let rec: DeleteRecord;
+    try { rec = JSON.parse(await fsp.readFile(recPath, 'utf8')) as DeleteRecord; } catch { continue; }
+    if (typeof rec?.at !== 'number' || rec.at > nowMs) continue;
+    try {
+      const st = lstatSync(rec.path);
+      if (st.isFile() && !st.isSymbolicLink() && st.dev === rec.dev && st.ino === rec.ino
+          && st.size === rec.size && st.mtimeMs === rec.mtimeMs) {
+        await fsp.unlink(rec.path);
+        deleted++;
+      }
+    } catch { /* already gone */ }
+    await fsp.unlink(recPath).catch(() => {});
+  }
+  return deleted;
+}
+
+let sweptAtStart = false;
 
 function agentHome(): string {
   return testHooks.home ?? homedir();
@@ -155,6 +213,8 @@ export interface Pending {
   state: RequestState;
   detail: string;
   bytes: number;
+  deleteAfterMin: number;
+  deleteAt: number;               // set once written
   expiresAt: number;
   waiters: Array<() => void>;
 }
@@ -176,9 +236,13 @@ export class SecretRequests {
   private timer: NodeJS.Timeout | null = null;
   private polling = false;
 
-  constructor(private send: Send, private pollMs = 3000, private now: () => number = Date.now) { live.add(this); }
+  constructor(private send: Send, private pollMs = 3000, private now: () => number = Date.now) {
+    live.add(this);
+    // A file a previous session wrote and could not delete in time goes now.
+    if (!sweptAtStart) { sweptAtStart = true; void sweepDeletes(this.now()).catch(() => {}); }
+  }
 
-  async create(args: { label: unknown; why: unknown; save_to: unknown; replace?: unknown }):
+  async create(args: { label: unknown; why: unknown; save_to: unknown; replace?: unknown; delete_after_minutes?: unknown }):
       Promise<{ ok: true; p: Pending; link: string } | { ok: false; error: string }> {
     const label = typeof args.label === 'string' ? args.label.trim() : '';
     const why = typeof args.why === 'string' ? args.why.trim() : '';
@@ -189,6 +253,14 @@ export class SecretRequests {
       return { ok: false, error: 'Not asked: why is one line (up to 300 characters) telling the owner what it is for.' };
     }
     const replace = args.replace === true;
+    let deleteAfterMin = DELETE_DEFAULT_MIN;
+    if (args.delete_after_minutes !== undefined && args.delete_after_minutes !== null) {
+      const m = args.delete_after_minutes;
+      if (typeof m !== 'number' || !Number.isInteger(m) || m < 1 || m > DELETE_MAX_MIN) {
+        return { ok: false, error: `Not asked: delete_after_minutes is a whole number from 1 to ${DELETE_MAX_MIN}.` };
+      }
+      deleteAfterMin = m;
+    }
     const where = checkSaveTo(args.save_to, replace);
     if (!where.ok) return { ok: false, error: `Not asked: ${where.reason}` };
     const open = [...this.pending.values()].filter((p) => p.state === 'waiting');
@@ -201,7 +273,7 @@ export class SecretRequests {
     if (r.error) return { ok: false, error: String(r.error) };
     const p: Pending = {
       id, label, saveTo: where.path, replace, kp, writing: false, busy: null, cancelling: false, state: 'waiting', detail: '', bytes: 0,
-      expiresAt: this.now() + LIFETIME_MS, waiters: [],
+      deleteAfterMin, deleteAt: 0, expiresAt: this.now() + LIFETIME_MS, waiters: [],
     };
     this.pending.set(id, p);
     this.schedule();
@@ -319,7 +391,18 @@ export class SecretRequests {
         try {
           const w = await writeValue(p.saveTo, value, p.replace);
           if (!w.ok) this.end(p, 'failed', `Nothing was written: ${w.reason}`);
-          else { p.bytes = value.length; this.end(p, 'written', `Written to ${w.path} (mode 600).`); }
+          else {
+            p.bytes = value.length;
+            p.deleteAt = this.now() + p.deleteAfterMin * 60_000;
+            let note: string;
+            try {
+              await scheduleDelete(w.path, p.deleteAt, this.now);
+              note = ` The helper deletes it in ${p.deleteAfterMin} minute${p.deleteAfterMin === 1 ? '' : 's'}.`;
+            } catch {
+              note = ' The helper could not set it to delete itself: delete it yourself when you are done.';
+            }
+            this.end(p, 'written', `Written to ${w.path} (mode 600).${note}`);
+          }
         } catch (e) {
           const code = (e as NodeJS.ErrnoException).code ?? 'error';
           this.end(p, 'failed', `Nothing was written (${code}). Ask again.`);

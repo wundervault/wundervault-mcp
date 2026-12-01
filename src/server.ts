@@ -354,6 +354,7 @@ export function createServer(args: { url?: string; secretRequests?: SecretReques
             why: { type: 'string', description: 'Why you need it, one line up to 300 characters (shown to the owner).' },
             save_to: { type: 'string', description: 'Absolute path of the file to write, inside your home folder.' },
             replace: { type: 'boolean', description: 'Replace a file already at save_to. Default false.' },
+            delete_after_minutes: { type: 'integer', minimum: 1, maximum: 1440, description: 'The file is deleted this long after it is written. Default 60.' },
             request_id: { type: 'string', description: 'Check (or cancel) a request you made earlier in this session.' },
             wait_seconds: { type: 'number', description: 'With request_id: wait up to this long (max 300) for the owner.' },
             cancel: { type: 'boolean', description: 'With request_id: withdraw the request.' },
@@ -1107,7 +1108,7 @@ export async function requestSecretTool(asks: SecretRequests, a: Record<string, 
   const describe = (p: { id: string; label: string; state: string; detail: string; saveTo: string }) => {
     switch (p.state) {
       case 'waiting': return `Still waiting for the owner to type "${p.label}" (request ${p.id}). Check again with request_id.`;
-      case 'written': return `Done: the owner typed "${p.label}". ${p.detail} Read it from the file when you need it; do not print it into the chat. Delete the file when you are done.`;
+      case 'written': return `Done: the owner typed "${p.label}". ${p.detail} Read it from the file when you need it; do not print it into the chat.`;
       default: return `Request ${p.id} for "${p.label}" ended: ${p.detail}`;
     }
   };
@@ -1121,12 +1122,12 @@ export async function requestSecretTool(asks: SecretRequests, a: Record<string, 
     if (!p) return { text: 'No request with that id was made in this session. (A request ends with the session that made it.)', error: true };
     return { text: describe(p), error: p.state !== 'waiting' && p.state !== 'written' };
   }
-  const r = await asks.create({ label: a.label, why: a.why, save_to: a.save_to, replace: a.replace });
+  const r = await asks.create({ label: a.label, why: a.why, save_to: a.save_to, replace: a.replace, delete_after_minutes: a.delete_after_minutes });
   if (!r.ok) return { text: r.error, error: true };
   return { text:
     `Asked. Give the owner this link and message, word for word:\n\n`
     + `  ${r.link}\n`
     + `  "Please open this link and type ${r.p.label} there, not in the chat. It goes straight to my computer."\n\n`
     + `It also shows under Needs you in their vault. It stays open for 1 hour. When it is answered, the helper writes the `
-    + `value to ${r.p.saveTo} (mode 600). Check with request_id "${r.p.id}" (wait_seconds up to 300).` };
+    + `value to ${r.p.saveTo} (mode 600) and deletes it ${r.p.deleteAfterMin} minutes later. Check with request_id "${r.p.id}" (wait_seconds up to 300).` };
 }

@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { createECDH } from 'node:crypto';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { SecretRequests, checkSaveTo, openAnswer, testHooks, type KeyPair } from '../src/secret-request.js';
+import { SecretRequests, checkSaveTo, openAnswer, testHooks, sweepDeletes, type KeyPair } from '../src/secret-request.js';
 import {
   createServer, SERVER_INSTRUCTIONS, REQUEST_POINTER, withValuePointer, requestSecretTool, RETIRED_VALUE_TOOLS,
 } from '../src/server.js';
@@ -30,9 +30,11 @@ beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), 'wv-sr-home-'));
   outside = mkdtempSync(join(tmpdir(), 'wv-sr-out-'));
   testHooks.home = home;
+  testHooks.deletesDir = join(home, '.deletes');
 });
 afterEach(() => {
   testHooks.home = null;
+  testHooks.deletesDir = null;
   rmSync(home, { recursive: true, force: true });
   rmSync(outside, { recursive: true, force: true });
 });
@@ -378,3 +380,72 @@ describe('review r2 fixes', () => {
   });
 });
 
+
+
+describe('step 1 B2: the written file deletes itself', () => {
+  const VALUE = 'auto-delete-value-42';
+  async function answered(deleteAfter?: number, clock = { t: 1_000_000 }) {
+    const v = fakeVault();
+    const asks = new SecretRequests(v.send, 10_000, () => clock.t);
+    const target = join(home, 'tok.txt');
+    const r = await requestSecretTool(asks, { label: 'Token', why: 'setup', save_to: target,
+      ...(deleteAfter !== undefined ? { delete_after_minutes: deleteAfter } : {}) });
+    expect(r.error).toBeFalsy();
+    v.state.blob = await sealLikeBrowser(v.state.id!, v.state.pub!, VALUE);
+    v.state.st = 'answered';
+    await asks.poll();
+    return { v, asks, target, clock };
+  }
+
+  it('default 60 minutes: kept before, deleted after; the result says when', async () => {
+    const { v, asks, target, clock } = await answered();
+    const done = await requestSecretTool(asks, { request_id: v.state.id });
+    expect(done.text).toContain('deletes it in 60 minutes');
+    expect(await sweepDeletes(clock.t + 59 * 60_000)).toBe(0);
+    expect(existsSync(target)).toBe(true);
+    expect(await sweepDeletes(clock.t + 60 * 60_000 + 1)).toBe(1);
+    expect(existsSync(target)).toBe(false);
+    expect(readdirSync(testHooks.deletesDir!)).toEqual([]);
+  });
+
+  it('survives the session: a later sweep (next helper start) deletes it', async () => {
+    const { target, clock } = await answered(5);
+    // The reminder is on disk, holding the path and identity, never the value.
+    const recs = readdirSync(testHooks.deletesDir!);
+    expect(recs.length).toBe(1);
+    const rec = readFileSync(join(testHooks.deletesDir!, recs[0]), 'utf8');
+    expect(rec).not.toContain(VALUE);
+    expect(statSync(join(testHooks.deletesDir!, recs[0])).mode & 0o777).toBe(0o600);
+    expect(await sweepDeletes(clock.t + 6 * 60_000)).toBe(1);
+    expect(existsSync(target)).toBe(false);
+  });
+
+  it('a different file put at that path is left alone', async () => {
+    const { target, clock } = await answered(1);
+    rmSync(target);
+    writeFileSync(target, 'the agent\'s own file');
+    expect(await sweepDeletes(clock.t + 2 * 60_000)).toBe(0);
+    expect(readFileSync(target, 'utf8')).toBe('the agent\'s own file');
+    expect(readdirSync(testHooks.deletesDir!)).toEqual([]);      // reminder dropped
+  });
+
+  it('a link put at that path is not followed or deleted through', async () => {
+    const { target, clock } = await answered(1);
+    const victim = join(outside, 'keep.txt');
+    writeFileSync(victim, 'keep');
+    rmSync(target);
+    symlinkSync(victim, target);
+    expect(await sweepDeletes(clock.t + 2 * 60_000)).toBe(0);
+    expect(readFileSync(victim, 'utf8')).toBe('keep');
+  });
+
+  it('refuses a bad delete_after_minutes before asking', async () => {
+    for (const bad of [0, 1441, 2.5, '60']) {
+      const v = fakeVault();
+      const asks = new SecretRequests(v.send, 10_000);
+      const r = await requestSecretTool(asks, { label: 'T', why: 'w', save_to: join(home, 'x.txt'), delete_after_minutes: bad });
+      expect(r.error).toBe(true);
+      expect(v.state.ops).toEqual([]);
+    }
+  });
+});
