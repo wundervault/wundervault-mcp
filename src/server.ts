@@ -1103,6 +1103,7 @@ export async function requestSecretTool(asks: SecretRequests, a: Record<string, 
   if (typeof a.request_id === 'string' && a.request_id) {
     if (a.cancel === true) {
       const p = await asks.cancel(a.request_id);
+      if (p && p.writing) return { text: `The owner's answer for "${p.label}" has arrived and is being written; it is too late to cancel. Check again with request_id.`, error: true };
       return p ? { text: describe(p) } : { text: 'No request with that id was made in this session.', error: true };
     }
     const secs = Math.max(0, Math.min(300, Number(a.wait_seconds ?? 0) || 0));

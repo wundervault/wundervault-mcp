@@ -118,11 +118,23 @@ export async function writeValue(path: string, value: Buffer, replace: boolean):
   try {
     // Last look, as late as possible: the target must still not be a link or a folder.
     const last = checkSaveTo(again.path, replace);
-    if (!last.ok) { await fsp.unlink(tmp).catch(() => {}); return last; }
-    await fsp.rename(tmp, again.path);
-  } catch (e) {
+    if (!last.ok) return last;
+    if (replace) {
+      await fsp.rename(tmp, again.path);
+    } else {
+      // Without replace, link() puts the file in place only if nothing has the name, in one step:
+      // a file made there after the last look is never overwritten (review r1 F4).
+      try {
+        await fsp.link(tmp, again.path);
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === 'EEXIST') {
+          return { ok: false, reason: 'a file appeared at save_to while the answer was on its way; it was left alone.' };
+        }
+        throw e;
+      }
+    }
+  } finally {
     await fsp.unlink(tmp).catch(() => {});
-    throw e;
   }
   return again;
 }
@@ -137,6 +149,7 @@ export interface Pending {
   saveTo: string;
   replace: boolean;
   kp: KeyPair | null;            // dropped as soon as the request ends
+  writing: boolean;              // the answer is open and being written: too late to cancel (review r1 F3)
   state: RequestState;
   detail: string;
   bytes: number;
@@ -185,7 +198,7 @@ export class SecretRequests {
     const r = await this.send('secret_request_create', { id, label, why, public_key: kp.publicKey });
     if (r.error) return { ok: false, error: String(r.error) };
     const p: Pending = {
-      id, label, saveTo: where.path, replace, kp, state: 'waiting', detail: '', bytes: 0,
+      id, label, saveTo: where.path, replace, kp, writing: false, state: 'waiting', detail: '', bytes: 0,
       expiresAt: this.now() + LIFETIME_MS, waiters: [],
     };
     this.pending.set(id, p);
@@ -210,9 +223,14 @@ export class SecretRequests {
   async cancel(id: string): Promise<Pending | null> {
     const p = this.pending.get(id);
     if (!p) return null;
-    if (p.state === 'waiting') {
-      await this.send('secret_request_cancel', { id }).catch(() => ({}));
-      this.end(p, 'cancelled', 'You cancelled it.');
+    if (p.state === 'waiting' && !p.writing) {
+      p.writing = true;          // a poll that starts now must not open an answer either
+      try {
+        await this.send('secret_request_cancel', { id }).catch(() => ({}));
+      } finally {
+        p.writing = false;
+      }
+      if (p.state === 'waiting') this.end(p, 'cancelled', 'You cancelled it.');
     }
     return p;
   }
@@ -246,7 +264,7 @@ export class SecretRequests {
     this.polling = true;
     try {
       for (const p of [...this.pending.values()]) {
-        if (p.state !== 'waiting') continue;
+        if (p.state !== 'waiting' || p.writing) continue;
         if (this.now() > p.expiresAt + 60_000) {
           this.end(p, 'expired', 'The owner did not answer within the hour.');
           continue;
@@ -268,12 +286,14 @@ export class SecretRequests {
           continue;
         }
         if (st !== 'answered' || !p.kp) continue;
+        p.writing = true;
         let value: Buffer | null = null;
         try {
           value = openAnswer(p.kp, p.id, {
             ciphertext: String(r.ciphertext ?? ''), eph_key: String(r.eph_key ?? ''), nonce: String(r.nonce ?? ''),
           });
         } catch {
+          p.writing = false;
           this.end(p, 'failed', 'The answer could not be opened. Nothing was written. Ask again.');
           continue;
         }
@@ -286,6 +306,7 @@ export class SecretRequests {
           this.end(p, 'failed', `Nothing was written (${code}). Ask again.`);
         } finally {
           value.fill(0);
+          p.writing = false;
         }
       }
     } finally {

@@ -261,3 +261,62 @@ describe('B3: value refusals point the way (check 5)', () => {
     await client.close();
   });
 });
+
+describe('review r1 fixes', () => {
+  const VALUE = 'r1-fix-value-123';
+
+  it('F4: without replace, a file that appears at save_to before the write is left alone', async () => {
+    const v = fakeVault();
+    const asks = new SecretRequests(v.send, 10_000);
+    const target = join(home, 'race.txt');
+    await asks.create({ label: 'pw', why: 'x', save_to: target });
+    v.state.blob = await sealLikeBrowser(v.state.id!, v.state.pub!, VALUE);
+    v.state.st = 'answered';
+    // Another process creates the file between our last look and putting ours in place.
+    const fsMod = await import('node:fs');
+    const realLink = fsMod.promises.link;
+    fsMod.promises.link = (async (a: string, b: string) => { writeFileSync(target, 'theirs'); return realLink(a, b); }) as typeof realLink;
+    try { await asks.poll(); } finally { fsMod.promises.link = realLink; }
+    expect(readFileSync(target, 'utf8')).toBe('theirs');
+    expect(asks.pending.get(v.state.id!)!.state).toBe('failed');
+    expect(readdirSync(home).filter((n) => n.startsWith('.wv-secret-'))).toEqual([]);
+  });
+
+  it('F4: with replace, an existing file is replaced', async () => {
+    const v = fakeVault();
+    const asks = new SecretRequests(v.send, 10_000);
+    const target = join(home, 'old.txt');
+    writeFileSync(target, 'old');
+    await asks.create({ label: 'pw', why: 'x', save_to: target, replace: true });
+    v.state.blob = await sealLikeBrowser(v.state.id!, v.state.pub!, VALUE);
+    v.state.st = 'answered';
+    await asks.poll();
+    expect(readFileSync(target, 'utf8')).toBe(VALUE);
+    expect(statSync(target).mode & 0o777).toBe(0o600);
+  });
+
+  it('F3: a cancel while the answer is being written does not claim it was cancelled', async () => {
+    const v = fakeVault();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const asks = new SecretRequests(v.send, 10_000);
+    const target = join(home, 'f3.txt');
+    await asks.create({ label: 'pw', why: 'x', save_to: target });
+    v.state.blob = await sealLikeBrowser(v.state.id!, v.state.pub!, VALUE);
+    v.state.st = 'answered';
+    const fsMod = await import('node:fs');
+    const realLink = fsMod.promises.link;
+    fsMod.promises.link = (async (a: string, b: string) => { await gate; return realLink(a, b); }) as typeof realLink;
+    try {
+      const polling = asks.poll();
+      await new Promise((r) => setTimeout(r, 50));
+      const c = await requestSecretTool(asks, { request_id: v.state.id, cancel: true });
+      expect(c.text).toMatch(/too late to cancel/);
+      release();
+      await polling;
+    } finally { fsMod.promises.link = realLink; }
+    expect(asks.pending.get(v.state.id!)!.state).toBe('written');
+    expect(readFileSync(target, 'utf8')).toBe(VALUE);
+  });
+});
+
