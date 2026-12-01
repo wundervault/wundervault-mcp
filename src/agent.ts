@@ -1357,7 +1357,9 @@ class AgentDaemon {
       // 180s, not 120s: a tier-2 call waits up to 90s for a human, then re-asks the
       // server and performs a request with its own 30s timeout. A 120s ceiling would cut
       // off the one path that exists to survive a human taking their time.
-      const deadline = setTimeout(() => socket.destroy(), 180_000);
+      // 420s since Part D (SPEC-agent-asks-release): an admin-key call is held up to 5 minutes for
+      // the owner to open admin access, then runs. The client gives up at 390s, before this.
+      const deadline = setTimeout(() => socket.destroy(), 420_000);
       (deadline as unknown as { unref?: () => void }).unref?.();
       socket.on('close', () => clearTimeout(deadline));
       socket.on('data', (d) => {
