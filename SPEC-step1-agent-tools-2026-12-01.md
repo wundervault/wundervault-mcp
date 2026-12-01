@@ -38,12 +38,21 @@ Decisions come from the 12-01 morning discussion and Astra's critique
   also on helper restart (pending deletions are persisted). The tool result says when.
 - **B3.** Remove the pointer added to every value refusal. The connect-time instruction keeps "never ask for a
   secret in chat", and names vault_request_secret only when the tool is switched on.
-- **R1 (released bug).** `vault_ssh_exec` `rsync_args`: only allow listed options (archive/recursive/links/times/
-  perms/verbose/compress/checksum/dry-run/delete/delete-after/files-from=/exclude=/include=/itemize/partial/
-  progress/stats/human-readable/relative/no-implied-dirs and their short forms). Refuse everything else, in
-  particular `-e`/`--rsh`, `--rsync-path`, `--server`, `--daemon`, `--config`, `--password-file`, any
-  `--*-path`, and remote-shell-looking arguments. `--files-from=`/`--exclude-from=` paths must be local files.
-  The refusal lists the allowed options. The existing Oracle deploy recipe must still pass unchanged.
+- **R1 (released bug).** `vault_ssh_exec` `rsync_args`: only listed options; everything else is refused before
+  any connection. Exact list as built (review r2 F1 reconciled the spec to it): short letters
+  `avrlptgoDzcnRiuhPHSxqdWOJmkKLAXEyC` (combined freely; none of them takes a value); long flags archive, verbose,
+  quiet, recursive, links, copy-links, safe-links, keep-dirlinks, hard-links, perms, executability, acls, xattrs,
+  owner, group, devices, specials, times, omit-dir-times, compress, checksum, dry-run, list-only, dirs, relative,
+  no-relative, no-implied-dirs, mkpath, update, existing, ignore-existing, size-only, ignore-times, whole-file,
+  partial, sparse, one-file-system, numeric-ids, prune-empty-dirs, cvs-exclude, fuzzy, delete, delete-after,
+  itemize-changes, progress, stats, human-readable, no-perms/owner/group/times/links/recursive/compress, no-motd;
+  valued (= form only) files-from, exclude, include, exclude-from, include-from, chmod, out-format, max-size,
+  min-size, bwlimit, timeout, compress-level, info, modify-window. `--devices`/`--specials` stay because `-a`
+  (archive, used by every real deploy) already means them. Refused include `-e`/`--rsh`, `--rsync-path`, `-M`/
+  `--remote-option`, `--server`, `--daemon`, `--config`, `--password-file`, `--remove-source-files`,
+  `--delete-excluded`, `--inplace`. `--files-from=`/`--exclude-from=` must be local files. The refusal lists the
+  allowed options. Every option our past deploys used still passes (test). Scope: this keeps what the log says
+  true; it is not a wall against an agent running ssh itself with the session's socket (the host pin is).
 - **T1.** `vault_2fa_code` approval card shows the account name/site from the vault entry; the agent's purpose
   text is shown separately, marked as the agent's words.
 - **S1.** `vault_sign` with data that is not valid text: the card says "This can't be shown as text — only
