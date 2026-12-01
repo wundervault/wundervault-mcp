@@ -150,6 +150,8 @@ export interface Pending {
   replace: boolean;
   kp: KeyPair | null;            // dropped as soon as the request ends
   writing: boolean;              // the answer is open and being written: too late to cancel (review r1 F3)
+  busy: Promise<void> | null;    // one check (and any write it leads to) in flight (review r2 F1)
+  cancelling: boolean;           // a cancel is on its way: no new check starts
   state: RequestState;
   detail: string;
   bytes: number;
@@ -198,7 +200,7 @@ export class SecretRequests {
     const r = await this.send('secret_request_create', { id, label, why, public_key: kp.publicKey });
     if (r.error) return { ok: false, error: String(r.error) };
     const p: Pending = {
-      id, label, saveTo: where.path, replace, kp, writing: false, state: 'waiting', detail: '', bytes: 0,
+      id, label, saveTo: where.path, replace, kp, writing: false, busy: null, cancelling: false, state: 'waiting', detail: '', bytes: 0,
       expiresAt: this.now() + LIFETIME_MS, waiters: [],
     };
     this.pending.set(id, p);
@@ -223,14 +225,18 @@ export class SecretRequests {
   async cancel(id: string): Promise<Pending | null> {
     const p = this.pending.get(id);
     if (!p) return null;
-    if (p.state === 'waiting' && !p.writing) {
-      p.writing = true;          // a poll that starts now must not open an answer either
-      try {
+    if (p.state !== 'waiting' || p.cancelling) return p;
+    p.cancelling = true;           // no new check starts from here
+    try {
+      // A check already in flight may be carrying the answer: let it finish (and write) first,
+      // then report what really happened (review r2 F1).
+      if (p.busy) await p.busy.catch(() => {});
+      if (p.state === 'waiting') {
         await this.send('secret_request_cancel', { id }).catch(() => ({}));
-      } finally {
-        p.writing = false;
+        if (p.state === 'waiting') this.end(p, 'cancelled', 'You cancelled it.');
       }
-      if (p.state === 'waiting') this.end(p, 'cancelled', 'You cancelled it.');
+    } finally {
+      p.cancelling = false;
     }
     return p;
   }
@@ -264,28 +270,41 @@ export class SecretRequests {
     this.polling = true;
     try {
       for (const p of [...this.pending.values()]) {
-        if (p.state !== 'waiting' || p.writing) continue;
+        if (p.state !== 'waiting' || p.writing || p.cancelling || p.busy) continue;
+        const step = this.step(p);
+        p.busy = step;
+        try { await step; } finally { p.busy = null; }
+      }
+    } finally {
+      this.polling = false;
+      if ([...this.pending.values()].some((x) => x.state === 'waiting')) this.schedule();
+    }
+  }
+
+  /** One check of one request, and the write if the answer is in. */
+  private async step(p: Pending): Promise<void> {
+      {
         if (this.now() > p.expiresAt + 60_000) {
           this.end(p, 'expired', 'The owner did not answer within the hour.');
-          continue;
+          return;
         }
         let r: Record<string, unknown>;
-        try { r = await this.send('secret_request_check', { id: p.id }); } catch { continue; }
+        try { r = await this.send('secret_request_check', { id: p.id }); } catch { return; }
         if (r.error) {
           if (r.code === 'NOT_FOUND') this.end(p, 'failed', 'The vault no longer knows this request.');
-          continue;            // unreachable: try again next pass
+          return;            // unreachable: try again next pass
         }
         const st = String(r.state ?? '');
-        if (st === 'waiting') continue;
-        if (st === 'declined') { this.end(p, 'declined', 'The owner declined. Nothing was written.'); continue; }
-        if (st === 'expired') { this.end(p, 'expired', 'The owner did not answer within the hour. Nothing was written.'); continue; }
-        if (st === 'cancelled') { this.end(p, 'cancelled', 'The request was cancelled. Nothing was written.'); continue; }
+        if (st === 'waiting') return;
+        if (st === 'declined') { this.end(p, 'declined', 'The owner declined. Nothing was written.'); return; }
+        if (st === 'expired') { this.end(p, 'expired', 'The owner did not answer within the hour. Nothing was written.'); return; }
+        if (st === 'cancelled') { this.end(p, 'cancelled', 'The request was cancelled. Nothing was written.'); return; }
         if (st === 'collected') {
           // Collected, but not by this pass (another copy, or an answer lost on the way).
           this.end(p, 'failed', 'The answer was already collected and could not be opened here. Ask again.');
-          continue;
+          return;
         }
-        if (st !== 'answered' || !p.kp) continue;
+        if (st !== 'answered' || !p.kp) return;
         p.writing = true;
         let value: Buffer | null = null;
         try {
@@ -295,7 +314,7 @@ export class SecretRequests {
         } catch {
           p.writing = false;
           this.end(p, 'failed', 'The answer could not be opened. Nothing was written. Ask again.');
-          continue;
+          return;
         }
         try {
           const w = await writeValue(p.saveTo, value, p.replace);
@@ -309,9 +328,5 @@ export class SecretRequests {
           p.writing = false;
         }
       }
-    } finally {
-      this.polling = false;
-      if ([...this.pending.values()].some((x) => x.state === 'waiting')) this.schedule();
-    }
   }
 }

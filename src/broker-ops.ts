@@ -48,7 +48,7 @@ import { signerFromIdentity, type BrokerSigner } from './broker-sign.js';
 import { decryptSecretContent, loadEncryptionKey } from './crypto.js';
 import {
   modeAllowsSshBroker, modeAllowsHttpBroker, wrongModeMessage,
-  loadOpenSshEd25519, startAgent, checkSshDestination, runSshWithAgent, type AgentHandle, type BrokeredOp,
+  loadOpenSshEd25519, startAgent, checkSshDestination, hostOf as hostOfDestination, runSshWithAgent, type AgentHandle, type BrokeredOp,
 } from './ssh-agent.js';
 import {
   normalizeSshTarget, scanHostKey, isSshHostKey, sshHostRecipe, sshHostSha,
@@ -1911,9 +1911,21 @@ export class BrokerOps {
     let vaultKey: Uint8Array | undefined;
     let pin: { target: NonNullable<ReturnType<typeof normalizeSshTarget>>; hostKey: string } | undefined;
     const setup = s.setup as unknown as { ask?: unknown; delivery?: unknown } | undefined;
+    // SPEC-agent-asks-release Part C: a key saved WITH a server list, asked to connect to a server
+    // that is not on it (ssh or git only), asks the owner instead of refusing: the same pinned,
+    // host-key-checked approval as a key set to ask on first use. Approved servers are kept in the
+    // key's sealed settings, so the next connection goes straight through; a changed identity at
+    // an approved address is refused without asking. The list itself is never widened here.
+    const listedHosts = (() => {
+      const cfg = coerceCfg(s.exec_config) as { ssh_hosts?: unknown };
+      return Array.isArray(cfg.ssh_hosts) ? cfg.ssh_hosts.map(String) : [];
+    })();
+    const offList = !(setup?.ask === true && setup.delivery === 'ssh') && listedHosts.length > 0
+      && (op?.kind === 'ssh' || op?.kind === 'git') && !checkSshDestination(op, listedHosts).ok
+      && notListedOnly(op, listedHosts);
     // This must precede the legacy allowlist check, which refuses an empty ssh_hosts.
-    // Only the sealed setup can opt an entry into first-use approval.
-    if (setup?.ask === true && setup.delivery === 'ssh') {
+    // Only the sealed setup (or Part C, above) can opt an entry into approval.
+    if ((setup?.ask === true && setup.delivery === 'ssh') || offList) {
       if (op?.kind !== 'ssh' && op?.kind !== 'git') {
         return err('Refused: SSH keys set to ask on first use support SSH and git, not rsync.', 'BAD_REQUEST');
       }
@@ -1976,6 +1988,12 @@ export class BrokerOps {
       if (!approved && args.noAsk) {
         return err('Refused: this server is not approved for this key yet. Approve it once (connect with an agent and approve it), then the job can run. No signing session was opened.', 'HOST_NOT_APPROVED');
       }
+      // Part C: what the owner is shown says it is NOT one of the key's servers.
+      const summary = offList
+        ? `${s.name ? `"${s.name}"` : 'This key'} is saved for ${listedHosts.slice(0, 5).join(', ')}${listedHosts.length > 5 ? ', …' : ''}. `
+          + `An agent asks to also sign in to ${target.user}@${target.host}${target.port === 22 ? '' : ` (port ${target.port})`}. `
+          + `Server identity ${hostFingerprint(scanned)}. Approve to add it to this key.`
+        : describeSshHost(target, scanned);
       if (!approved) {
         rec.approval = 'asked';
         // approveStamp's existing lookup is origin-based. SSH approvals are checked above;
@@ -1983,7 +2001,7 @@ export class BrokerOps {
         const refused = await approveStamp(this.deps(), {
           entryId, s, vaultKey, origin: `ssh://${auditedHost}`,
           recipe: sshHostRecipe(target, scanned), recipeSha,
-          summary: describeSshHost(target, scanned), purpose,
+          summary, purpose,
         });
         if (refused) {
           rec.approval = 'not_approved';
@@ -2257,3 +2275,21 @@ function sessionRef(sessionId: string): string {
 function randomId(): string {
   return randomBytes(16).toString('hex');
 }
+
+/**
+ * Part C: true when the ONLY reason checkSshDestination refuses is that a host is not on the list
+ * (so a badly formed request is still refused as before, and never turned into a question).
+ */
+function notListedOnly(op: BrokeredOp, listed: string[]): boolean {
+  const hosts: string[] = [];
+  if (op.kind === 'git') {
+    for (const u of Array.isArray(op.urls) ? op.urls : []) {
+      const p = typeof u === 'string' ? parseGitSshUrl(u) : null;
+      if (p && p.ok) hosts.push(p.host);
+    }
+  } else if (op.kind === 'ssh') {
+    hosts.push(hostOfDestination(op.destination));
+  }
+  return hosts.length > 0 && checkSshDestination(op, [...listed, ...hosts]).ok;
+}
+

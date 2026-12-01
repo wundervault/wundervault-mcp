@@ -310,13 +310,71 @@ describe('review r1 fixes', () => {
     try {
       const polling = asks.poll();
       await new Promise((r) => setTimeout(r, 50));
-      const c = await requestSecretTool(asks, { request_id: v.state.id, cancel: true });
-      expect(c.text).toMatch(/too late to cancel/);
+      const cancelling = requestSecretTool(asks, { request_id: v.state.id, cancel: true });
       release();
       await polling;
+      // The cancel waited for the write and reports what really happened (review r2 F1).
+      const c = await cancelling;
+      expect(c.text).toContain('Done');
     } finally { fsMod.promises.link = realLink; }
     expect(asks.pending.get(v.state.id!)!.state).toBe('written');
     expect(readFileSync(target, 'utf8')).toBe(VALUE);
+  });
+});
+
+describe('review r2 fixes', () => {
+  it('F1: a cancel that arrives while a check is carrying the answer reports the write, not a cancel', async () => {
+    const v = fakeVault();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const send = async (op: string, p: Record<string, unknown> = {}) => {
+      if (op === 'secret_request_check') await gate;   // the check is on its way back with the answer
+      return v.send(op, p);
+    };
+    const asks = new SecretRequests(send, 10_000);
+    const target = join(home, 'r2f1.txt');
+    await asks.create({ label: 'pw', why: 'x', save_to: target });
+    v.state.blob = await sealLikeBrowser(v.state.id!, v.state.pub!, 'r2-value-xyz');
+    v.state.st = 'answered';
+    const polling = asks.poll();
+    const cancelling = requestSecretTool(asks, { request_id: v.state.id, cancel: true });
+    release();
+    await polling;
+    const c = await cancelling;
+    expect(readFileSync(target, 'utf8')).toBe('r2-value-xyz');
+    expect(c.text).toContain('Done');
+    expect(asks.pending.get(v.state.id!)!.state).toBe('written');
+    // No cancel was sent for an answer already collected.
+    expect(v.state.ops.map((o) => o[0])).not.toContain('secret_request_cancel');
+  });
+
+  it('F1: no new check starts while a cancel is on its way', async () => {
+    const v = fakeVault();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const send = async (op: string, p: Record<string, unknown> = {}) => {
+      if (op === 'secret_request_cancel') await gate;
+      return v.send(op, p);
+    };
+    const asks = new SecretRequests(send, 10_000);
+    await asks.create({ label: 'pw', why: 'x', save_to: join(home, 'r2f1b.txt') });
+    const cancelling = asks.cancel(v.state.id!);
+    v.state.st = 'answered';
+    v.state.blob = await sealLikeBrowser(v.state.id!, v.state.pub!, 'nope-value');
+    await asks.poll();
+    expect(v.state.ops.map((o) => o[0])).not.toContain('secret_request_check');
+    release();
+    await cancelling;
+    expect(asks.pending.get(v.state.id!)!.state).toBe('cancelled');
+    expect(existsSync(join(home, 'r2f1b.txt'))).toBe(false);
+  });
+
+  it('F3: the refusal pointer is added once per client, however many calls', async () => {
+    const { addValuePointer } = await import('../src/server.js');
+    const client = { send: async () => ({ error: 'Refused: x.', code: 'WRONG_KIND' }) as Record<string, unknown> };
+    for (let i = 0; i < 1000; i++) addValuePointer(client);
+    const r = await client.send();
+    expect(String(r.error).split('vault_request_secret').length - 1).toBe(1);
   });
 });
 

@@ -179,6 +179,16 @@ export const RETIRED_VALUE_TOOLS = new Set([
   'vault_entry_get', 'vault_exec', 'vault_entry_inject_env', 'vault_rsync', 'vault_entry_forget', 'vault_reveal',
 ]);
 
+const pointed = new WeakSet<object>();
+
+/** Make every refusal this client returns carry the pointer. Idempotent per client. */
+export function addValuePointer(b: { send(op: string, payload?: Record<string, unknown>): Promise<Record<string, unknown>> }): void {
+  if (pointed.has(b)) return;
+  pointed.add(b);
+  const rawSend = b.send.bind(b);
+  b.send = async (op, payload) => withValuePointer(await rawSend(op, payload));
+}
+
 export function withValuePointer<T extends Record<string, unknown>>(reply: T): T {
   if (reply && typeof reply.error === 'string' && VALUE_REFUSAL_CODES.has(String(reply.code ?? ''))
       && !reply.error.includes('vault_request_secret')) {
@@ -676,9 +686,9 @@ export function createServer(args: { url?: string; secretRequests?: SecretReques
     let broker: BrokerClient;
     try {
       broker = brokerClient();
-      // B3: every value refusal ends with the way to ask the owner properly.
-      const rawSend = broker.send.bind(broker);
-      broker.send = async (op, payload) => withValuePointer(await rawSend(op, payload));
+      // B3: every value refusal ends with the way to ask the owner properly. The client is one
+      // shared object for the whole process: wrap it ONCE, never per call (review r2 F3).
+      addValuePointer(broker);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       return CallToolResultSchema.parse({ content: [{ type: 'text', text: `❌ Vault unavailable: ${msg}` }] });
@@ -1103,7 +1113,6 @@ export async function requestSecretTool(asks: SecretRequests, a: Record<string, 
   if (typeof a.request_id === 'string' && a.request_id) {
     if (a.cancel === true) {
       const p = await asks.cancel(a.request_id);
-      if (p && p.writing) return { text: `The owner's answer for "${p.label}" has arrived and is being written; it is too late to cancel. Check again with request_id.`, error: true };
       return p ? { text: describe(p) } : { text: 'No request with that id was made in this session.', error: true };
     }
     const secs = Math.max(0, Math.min(300, Number(a.wait_seconds ?? 0) || 0));
