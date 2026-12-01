@@ -733,6 +733,69 @@ export function hostOf(destination: string): string {
  * An rsync argument that names a remote side looks like `[user@]host:path`. Anything
  * with no colon before the first slash is a local path and needs no check.
  */
+/**
+ * rsync options the tool accepts (spec step 1, R1). Everything else is refused before any
+ * connection: in particular -e/--rsh (replaces the hardened ssh options), --rsync-path and
+ * -M/--remote-option (run something other than rsync on the server), --server/--sender/
+ * --daemon/--config/--password-file. Short letters that take a value are not listed, so a
+ * bundle like -ae can never carry one. Long options with a value must use the = form.
+ *
+ * Scope: this keeps the TOOL honest — what the log says is what the tool ran. The command
+ * runs in the caller's own process (see vault_ssh_exec), so it is not a wall against a
+ * caller that runs ssh itself during the session; the broker's host pin is that wall.
+ */
+export const RSYNC_SHORT_OK = 'avrlptgoDzcnRiuhPHSxqdWOJmkKLAXEyC';
+export const RSYNC_LONG_FLAGS = new Set([
+  'archive', 'verbose', 'quiet', 'recursive', 'links', 'copy-links', 'safe-links', 'keep-dirlinks',
+  'hard-links', 'perms', 'executability', 'acls', 'xattrs', 'owner', 'group', 'devices', 'specials',
+  'times', 'omit-dir-times', 'compress', 'checksum', 'dry-run', 'list-only', 'dirs', 'relative',
+  'no-relative', 'no-implied-dirs', 'mkpath', 'update', 'existing', 'ignore-existing', 'size-only',
+  'ignore-times', 'whole-file', 'inplace', 'append-verify', 'partial', 'sparse', 'one-file-system',
+  'numeric-ids', 'prune-empty-dirs', 'cvs-exclude', 'fuzzy', 'delete', 'delete-before', 'delete-during',
+  'delete-delay', 'delete-after', 'delete-excluded', 'itemize-changes', 'progress', 'stats',
+  'human-readable', 'no-perms', 'no-owner', 'no-group', 'no-times', 'no-links', 'no-recursive',
+  'no-compress', 'no-motd',
+]);
+export const RSYNC_LONG_VALUED = new Set([
+  'files-from', 'exclude', 'include', 'exclude-from', 'include-from', 'chmod', 'out-format',
+  'max-size', 'min-size', 'bwlimit', 'timeout', 'compress-level', 'info', 'modify-window',
+]);
+/** Options whose value names a file rsync reads: must be a local path, never host:path. */
+const RSYNC_LOCAL_FILE_VALUED = new Set(['files-from', 'exclude-from', 'include-from']);
+
+/** null when every option is on the list; otherwise the refusal text. */
+export function checkRsyncOptions(args: string[]): string | null {
+  const allowedText = `Allowed: -${RSYNC_SHORT_OK} (combined as you like), `
+    + [...RSYNC_LONG_FLAGS].map((o) => `--${o}`).join(' ') + ' '
+    + [...RSYNC_LONG_VALUED].map((o) => `--${o}=VALUE`).join(' ') + '.';
+  for (const a of args) {
+    if (a === '--') break;                       // everything after is a path
+    if (!a.startsWith('-') || a === '-') continue;
+    if (a.startsWith('--')) {
+      const eq = a.indexOf('=');
+      const name = (eq === -1 ? a.slice(2) : a.slice(2, eq)).toLowerCase();
+      if (eq === -1 && RSYNC_LONG_FLAGS.has(name)) continue;
+      if (eq !== -1 && RSYNC_LONG_VALUED.has(name)) {
+        const v = a.slice(eq + 1);
+        if (RSYNC_LOCAL_FILE_VALUED.has(name) && rsyncRemoteHost(v) !== null) {
+          return `Refused: --${name} must name a file on this computer, not "${v}". Nothing was run.`;
+        }
+        continue;
+      }
+      if (eq === -1 && RSYNC_LONG_VALUED.has(name)) {
+        return `Refused: write --${name}=VALUE in one argument. Nothing was run.`;
+      }
+      return `Refused: the rsync option "${a.slice(0, 60)}" is not allowed here. ${allowedText} Nothing was run.`;
+    }
+    for (const ch of a.slice(1)) {
+      if (!RSYNC_SHORT_OK.includes(ch)) {
+        return `Refused: the rsync option "-${ch}" (in "${a.slice(0, 40)}") is not allowed here. ${allowedText} Nothing was run.`;
+      }
+    }
+  }
+  return null;
+}
+
 export function rsyncRemoteHost(arg: string): string | null {
   const colon = arg.indexOf(':');
   if (colon <= 0) return null;
@@ -811,6 +874,8 @@ export function checkSshDestination(
     if (!Array.isArray(op.rsyncArgs) || op.rsyncArgs.length === 0) {
       return { ok: false, error: 'Refused: rsyncArgs must be a non-empty array.' };
     }
+    const optErr = checkRsyncOptions(op.rsyncArgs.map(String));
+    if (optErr) return { ok: false, error: optErr };
     // rsync carries its destination inside its path arguments, so every remote-looking
     // argument is checked against the same allowlist rather than trusting one field.
     for (const a of op.rsyncArgs) {
