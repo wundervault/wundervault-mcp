@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { createECDH } from 'node:crypto';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { SecretRequests, checkSaveTo, openAnswer, testHooks, sweepDeletes, type KeyPair } from '../src/secret-request.js';
+import { SecretRequests, checkSaveTo, openAnswer, testHooks, sweepDeletes, startSweeper, stopSweeper, scheduleDelete, type KeyPair } from '../src/secret-request.js';
 import {
   createServer, SERVER_INSTRUCTIONS, requestSecretTool, RETIRED_VALUE_TOOLS,
 } from '../src/server.js';
@@ -411,6 +411,7 @@ describe('step 1 B2: the written file deletes itself', () => {
   it('a different file put at that path is left alone', async () => {
     const { target, clock } = await answered(1);
     rmSync(target);
+    await new Promise((r) => setTimeout(r, 20));        // a new file has its own birth time
     writeFileSync(target, 'the agent\'s own file');
     expect(await sweepDeletes(clock.t + 2 * 60_000)).toBe(0);
     expect(readFileSync(target, 'utf8')).toBe('the agent\'s own file');
@@ -435,5 +436,36 @@ describe('step 1 B2: the written file deletes itself', () => {
       expect(r.error).toBe(true);
       expect(v.state.ops).toEqual([]);
     }
+  });
+
+  it('review r1 F7: touching or editing the file in place does not cancel its deletion', async () => {
+    const { target, clock } = await answered(1);
+    const { utimesSync, appendFileSync } = await import('node:fs');
+    utimesSync(target, new Date(), new Date(Date.now() + 5000));
+    appendFileSync(target, 'more');
+    expect(await sweepDeletes(clock.t + 2 * 60_000)).toBe(1);
+    expect(existsSync(target)).toBe(false);
+  });
+
+  it('review r1 F1: a reminder not yet due when a session starts is still deleted later in that session', async () => {
+    const target = join(home, 'later.txt');
+    writeFileSync(target, 'secret');
+    const clock = { t: 5_000_000 };
+    await scheduleDelete(target, clock.t + 10 * 60_000, () => clock.t);  // as if written by an earlier session
+    stopSweeper();
+    startSweeper(() => clock.t, 20);                                       // the new session starts: not due yet
+    await new Promise((r) => setTimeout(r, 60));
+    expect(existsSync(target)).toBe(true);
+    clock.t += 11 * 60_000;                                                // later in the same session
+    await new Promise((r) => setTimeout(r, 80));
+    expect(existsSync(target)).toBe(false);
+    stopSweeper();
+  });
+
+  it('review r1 B4: the vault is told how long the file lives', async () => {
+    const v = fakeVault();
+    const asks = new SecretRequests(v.send, 10_000);
+    await requestSecretTool(asks, { label: 'T', why: 'w', save_to: join(home, 'y.txt'), delete_after_minutes: 15 });
+    expect(v.state.ops[0][1].delete_after_minutes).toBe(15);
   });
 });

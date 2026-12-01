@@ -31,6 +31,8 @@ describe('rsync option allowlist (step 1 R1)', () => {
     ['bare valued option', ['--files-from', '/tmp/list', '.', 'good.example:/b']],
     ['upper-case trick', ['--RSYNC-PATH=x', './a', 'good.example:/b']],
     ['remove-source-files', ['--remove-source-files', 'good.example:/b', './a']],
+    ['delete-excluded (review r1 F2)', ['-a', '--delete', '--delete-excluded', '--exclude=k', './a', 'good.example:/b']],
+    ['inplace', ['--inplace', './a', 'good.example:/b']],
   ];
   for (const [name, args] of refused) {
     it(`refuses ${name} before any connection`, () => {

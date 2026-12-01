@@ -49,7 +49,8 @@ export class ToolSwitches {
 
   constructor(
     private fetch: () => Promise<{ tools?: unknown }>,
-    private ttlMs = 30_000,
+    // Short: a tool the owner switches off stops within seconds (review r1 F5).
+    private ttlMs = 10_000,
     private now: () => number = Date.now,
   ) {}
 

@@ -292,7 +292,7 @@ export class AgentVaultAPI {
   get vaultUrl(): string { return this.baseUrl; }
 
   /** Ask the owner to type a value for this agent's computer (SPEC-agent-asks B2). Only the public key travels. */
-  async createSecretRequest(body: { id: string; label: string; why: string; public_key: string }):
+  async createSecretRequest(body: { id: string; label: string; why: string; public_key: string; delete_after_minutes?: number }):
       Promise<{ id: string; state: string; expires_at: string }> {
     return this.postJson('/agent/vault/secret-requests', body);
   }

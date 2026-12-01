@@ -1543,6 +1543,7 @@ export class BrokerOps {
         if (action === 'create') {
           r = await this.api.createSecretRequest({
             id, label: String(args.label ?? ''), why: String(args.why ?? ''), public_key: String(args.public_key ?? ''),
+            ...(Number.isInteger(args.delete_after_minutes) ? { delete_after_minutes: args.delete_after_minutes as number } : {}),
           });
           r = { ...r, vault_url: this.api.vaultUrl };
           rec.outcome = 'sent';

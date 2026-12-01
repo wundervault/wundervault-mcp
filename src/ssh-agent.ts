@@ -750,9 +750,8 @@ export const RSYNC_LONG_FLAGS = new Set([
   'hard-links', 'perms', 'executability', 'acls', 'xattrs', 'owner', 'group', 'devices', 'specials',
   'times', 'omit-dir-times', 'compress', 'checksum', 'dry-run', 'list-only', 'dirs', 'relative',
   'no-relative', 'no-implied-dirs', 'mkpath', 'update', 'existing', 'ignore-existing', 'size-only',
-  'ignore-times', 'whole-file', 'inplace', 'append-verify', 'partial', 'sparse', 'one-file-system',
-  'numeric-ids', 'prune-empty-dirs', 'cvs-exclude', 'fuzzy', 'delete', 'delete-before', 'delete-during',
-  'delete-delay', 'delete-after', 'delete-excluded', 'itemize-changes', 'progress', 'stats',
+  'ignore-times', 'whole-file', 'partial', 'sparse', 'one-file-system',
+  'numeric-ids', 'prune-empty-dirs', 'cvs-exclude', 'fuzzy', 'delete', 'delete-after', 'itemize-changes', 'progress', 'stats',
   'human-readable', 'no-perms', 'no-owner', 'no-group', 'no-times', 'no-links', 'no-recursive',
   'no-compress', 'no-motd',
 ]);

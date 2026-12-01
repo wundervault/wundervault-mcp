@@ -34,7 +34,7 @@ function deletesDir(): string {
   return testHooks.deletesDir ?? join(userRoot(), 'pending-deletes');
 }
 
-interface DeleteRecord { path: string; dev: number; ino: number; size: number; mtimeMs: number; at: number }
+interface DeleteRecord { path: string; dev: number; ino: number; birthtimeMs: number; at: number }
 
 /**
  * Remember to delete a file we wrote, and when. One small file per deletion (no shared file to
@@ -43,7 +43,7 @@ interface DeleteRecord { path: string; dev: number; ino: number; size: number; m
  */
 export async function scheduleDelete(path: string, at: number, now: () => number = Date.now): Promise<void> {
   const st = lstatSync(path);
-  const rec: DeleteRecord = { path, dev: st.dev, ino: st.ino, size: st.size, mtimeMs: st.mtimeMs, at };
+  const rec: DeleteRecord = { path, dev: st.dev, ino: st.ino, birthtimeMs: st.birthtimeMs, at };
   await fsp.mkdir(deletesDir(), { recursive: true, mode: 0o700 });
   const name = join(deletesDir(), `${randomBytes(8).toString('hex')}.json`);
   await fsp.writeFile(name, JSON.stringify(rec), { mode: 0o600, flag: 'wx' });
@@ -52,8 +52,8 @@ export async function scheduleDelete(path: string, at: number, now: () => number
 }
 
 /**
- * Delete every file that is due. Only the exact file we wrote is deleted: same device, inode,
- * size and modification time, a plain file and not a link. Anything else at that path (the agent
+ * Delete every file that is due. Only the exact file we wrote is deleted: same device, inode and
+ * birth time, a plain file and not a link. Anything else at that path (the agent
  * moved it, or replaced it with its own file) is left alone and the reminder is dropped.
  * Returns how many files were deleted.
  */
@@ -69,8 +69,10 @@ export async function sweepDeletes(nowMs: number = Date.now()): Promise<number> 
     if (typeof rec?.at !== 'number' || rec.at > nowMs) continue;
     try {
       const st = lstatSync(rec.path);
+      // The same file we wrote: device, inode and birth time. A touch or an edit in place keeps them
+      // (still deleted); a file made anew at the path does not (left alone) — review r1 F7.
       if (st.isFile() && !st.isSymbolicLink() && st.dev === rec.dev && st.ino === rec.ino
-          && st.size === rec.size && st.mtimeMs === rec.mtimeMs) {
+          && st.birthtimeMs === rec.birthtimeMs) {
         await fsp.unlink(rec.path);
         deleted++;
       }
@@ -81,6 +83,17 @@ export async function sweepDeletes(nowMs: number = Date.now()): Promise<number> 
 }
 
 let sweptAtStart = false;
+let sweeper: NodeJS.Timeout | null = null;
+/** Sweep now and then every minute while this process lives: a reminder from an earlier session that
+ *  is not yet due, or a clock that moved back, is still caught (review r1 F1, B3). */
+export function startSweeper(now: () => number = Date.now, everyMs = 60_000): void {
+  if (sweeper) return;
+  void sweepDeletes(now()).catch(() => {});
+  sweeper = setInterval(() => { void sweepDeletes(now()).catch(() => {}); }, everyMs);
+  sweeper.unref?.();
+}
+/** Tests only. */
+export function stopSweeper(): void { if (sweeper) { clearInterval(sweeper); sweeper = null; } }
 
 function agentHome(): string {
   return testHooks.home ?? homedir();
@@ -239,7 +252,7 @@ export class SecretRequests {
   constructor(private send: Send, private pollMs = 3000, private now: () => number = Date.now) {
     live.add(this);
     // A file a previous session wrote and could not delete in time goes now.
-    if (!sweptAtStart) { sweptAtStart = true; void sweepDeletes(this.now()).catch(() => {}); }
+    if (!sweptAtStart) { sweptAtStart = true; startSweeper(this.now); }
   }
 
   async create(args: { label: unknown; why: unknown; save_to: unknown; replace?: unknown; delete_after_minutes?: unknown }):
@@ -269,7 +282,7 @@ export class SecretRequests {
     }
     const kp = newKeyPair();
     const id = randomBytes(18).toString('base64url');
-    const r = await this.send('secret_request_create', { id, label, why, public_key: kp.publicKey });
+    const r = await this.send('secret_request_create', { id, label, why, public_key: kp.publicKey, delete_after_minutes: deleteAfterMin });
     if (r.error) return { ok: false, error: String(r.error) };
     const p: Pending = {
       id, label, saveTo: where.path, replace, kp, writing: false, busy: null, cancelling: false, state: 'waiting', detail: '', bytes: 0,

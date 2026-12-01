@@ -220,11 +220,18 @@ export function createServer(args: { url?: string; secretRequests?: SecretReques
   };
   const names = (st: ListingState) => visibleTools(st, TOOL_DEFAULTS).map((t) => t.name).join(',');
   /** After a call: if what this agent may use changed (a switch, a new kind of key), say so. */
-  const noticeChanges = async () => {
+  const noticeChanges = async (fresh = false) => {
     if (listed === null) return;
-    const now = names(await listingState());
+    const now = names(await listingState(fresh));
     if (now !== listed) { listed = now; await server.sendToolListChanged().catch(() => {}); }
   };
+
+  // An agent that is connected but idle still hears when its list changes (review r1 F3).
+  if (!MOCK_MODE) {
+    const watch = setInterval(() => { void noticeChanges(true).catch(() => {}); }, 60_000);
+    watch.unref?.();
+    server.onclose = () => clearInterval(watch);
+  }
 
   // SPEC-step1 L5: list only what this agent can use — switched on in Settings → Tools, and a key
   // of the right kind held. Unknown (broker unreachable) lists by the default switches only.
