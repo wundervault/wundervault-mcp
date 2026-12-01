@@ -531,7 +531,15 @@ export class AgentVaultAPI {
       try {
         const res = await this.fetchJson<{ status: string }>(`/agent/vault/tier2-requests/${requestId}`);
         if (res.status === 'denied') return 'declined';
-        if (res.status === 'expired') return 'expired';
+        if (res.status === 'expired') {
+          // The request lapsed, but the owner may have opened admin access from the key's page
+          // (review C/D r2 F2): that still counts, within the hold.
+          try {
+            const open = (await this.adminAccessStatus(entryId)).open;
+            if (open && Date.now() <= deadline) return 'approved';
+          } catch { /* fall through */ }
+          return 'expired';
+        }
         if (Date.now() > deadline) break;
         if (res.status === 'approved') return 'approved';
       } catch { /* transient: keep holding */ }

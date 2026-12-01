@@ -1993,7 +1993,8 @@ export class BrokerOps {
       }
       // Part C: what the owner is shown says it is NOT one of the key's servers.
       const summary = offList
-        ? `${s.name ? `"${s.name}"` : 'This key'} is saved for ${listedHosts.slice(0, 5).join(', ')}${listedHosts.length > 5 ? ', …' : ''}. `
+        ? `${s.name ? `"${s.name}"` : 'This key'} is saved for ${listedHosts.slice(0, 20).join(', ')}`
+          + `${listedHosts.length > 20 ? ` and ${listedHosts.length - 20} more` : ''}. `
           + `An agent asks to also sign in to ${target.user}@${target.host}${target.port === 22 ? '' : ` (port ${target.port})`}. `
           + `Server identity ${hostFingerprint(scanned)}. Approve to add it to this key.`
         : describeSshHost(target, scanned);
@@ -2014,6 +2015,10 @@ export class BrokerOps {
           return refused;
         }
         rec.approval = 'approved';
+        // The owner may have spent the admin window on this question (review C/D r2 B2).
+        if (adminUntilMs !== undefined && adminUntilMs <= Date.now() + 5_000) {
+          return err(adminAccessRequiredMessage(s.name ? `"${s.name}"` : undefined), ADMIN_ACCESS_REQUIRED);
+        }
       } else {
         rec.approval = 'none';
       }
@@ -2300,7 +2305,9 @@ function notListedOnly(op: BrokeredOp, listed: string[]): boolean {
 }
 
 /** Part C: how long an SSH server ask may wait, given how much of the call's budget is used. */
-export const SSH_ASK = { maxMs: 5 * 60_000, budgetMs: 360_000, minMs: 15_000 };
+// budgetMs + one 5 s poll + the session set-up stays under the client's 390 s (review C/D r2 F1):
+// no floor may push past it, so a call with nothing left asks and answers WAITING at once.
+export const SSH_ASK = { maxMs: 5 * 60_000, budgetMs: 375_000, minMs: 1 };
 export function sshAskWaitMs(usedMs: number): number {
   return Math.max(SSH_ASK.minMs, Math.min(SSH_ASK.maxMs, SSH_ASK.budgetMs - usedMs));
 }

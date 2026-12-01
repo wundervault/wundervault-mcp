@@ -126,3 +126,26 @@ describe('Part D review r1: the deadline holds against a slow network', () => {
     expect(fetches).toBe(1);
   });
 });
+
+describe('Part D review r2: an expired request with admin access opened from the key page', () => {
+  it('still goes on', async () => {
+    let fetches = 0;
+    vi.stubGlobal('fetch', async (url: string) => {
+      const p = new URL(String(url)).pathname;
+      const json = (code: number, body: unknown) => new Response(JSON.stringify(body), { status: code, headers: { 'content-type': 'application/json' } });
+      if (p === '/agent/vault/secrets') return json(200, { entries: [] });
+      if (p.startsWith('/agent/vault/secrets/')) {
+        fetches++;
+        return fetches === 1 ? new Response(GATE, { status: 403 })
+          : json(200, { name: 'N5 admin', entry_mode: 'BROKER_SSH_AGENT', admin_access: true, admin_until: new Date(Date.now() + 600_000).toISOString() });
+      }
+      if (p === '/agent/vault/tier2-requests/r1') return json(200, { status: 'expired' });
+      if (p === '/agent/vault/admin-access/e1') return json(200, { open: true });
+      return json(200, {});
+    });
+    virtualClock();
+    const r = await api().getSecret('e1');
+    expect(r.admin_access).toBe(true);
+    expect(fetches).toBe(2);
+  });
+});

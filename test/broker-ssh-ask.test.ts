@@ -501,8 +501,23 @@ describe('Part C review r1: the server ask waits long enough, inside the call bu
     const { sshAskWaitMs, SSH_ASK } = await import('../src/broker-ops.js');
     expect(sshAskWaitMs(0)).toBe(5 * 60_000);
     expect(sshAskWaitMs(4.5 * 60_000)).toBe(SSH_ASK.budgetMs - 4.5 * 60_000);
-    expect(sshAskWaitMs(SSH_ASK.budgetMs + 1)).toBe(SSH_ASK.minMs);
-    // Budget + the 5 s poll + the scan stay under the client's 390 s.
-    expect(SSH_ASK.budgetMs + 20_000).toBeLessThan(390_000);
+    // Nothing left: ask, and answer WAITING at once (never past the client's 390 s).
+    expect(sshAskWaitMs(380_000)).toBe(1);
+    for (const used of [0, 100_000, 300_000, 374_000, 380_000]) {
+      expect(used + sshAskWaitMs(used) + 5_000).toBeLessThan(390_000 + 1);
+    }
+  });
+});
+
+describe('Part C review r2', () => {
+  it('a key with many servers lists them (up to 20) in the question', async () => {
+    const { ops, entry } = broker(undefined, true);
+    const hosts = Array.from({ length: 22 }, (_, i) => `h${i}.example`);
+    entry.exec_config = JSON.stringify({ delivery: 'ssh', ssh_hosts: hosts });
+    await open(ops, 'zack@192.168.4.23');
+    const summary = vi.mocked(approveStamp).mock.calls[0][1].summary;
+    expect(summary).toContain('h5.example');
+    expect(summary).toContain('h19.example');
+    expect(summary).toContain('and 2 more');
   });
 });
