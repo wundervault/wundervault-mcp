@@ -11,7 +11,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { SecretRequests, checkSaveTo, openAnswer, testHooks, sweepDeletes, type KeyPair } from '../src/secret-request.js';
 import {
-  createServer, SERVER_INSTRUCTIONS, REQUEST_POINTER, withValuePointer, requestSecretTool, RETIRED_VALUE_TOOLS,
+  createServer, SERVER_INSTRUCTIONS, requestSecretTool, RETIRED_VALUE_TOOLS,
 } from '../src/server.js';
 
 const VECTORS = JSON.parse(readFileSync(join(__dirname, 'fixtures', 'secret-request-vectors.json'), 'utf8')) as Array<{
@@ -47,7 +47,8 @@ describe('B1: built-in instructions', () => {
     await Promise.all([server.connect(s), client.connect(c)]);
     expect(client.getInstructions()).toBe(SERVER_INSTRUCTIONS);
     expect(SERVER_INSTRUCTIONS).toContain('Never ask the owner to type, paste or send a secret in the chat.');
-    expect(SERVER_INSTRUCTIONS).toContain('vault_request_secret');
+    // Step 1 B3: the one-time secret tool is off by default, so the always-on text never names it.
+    expect(SERVER_INSTRUCTIONS).not.toContain('vault_request_secret');
     expect(SERVER_INSTRUCTIONS).toContain('Do not ask the owner to tell you "done"');
     const { tools } = await client.listTools();
     expect(tools.map((t) => t.name)).toContain('vault_request_secret');
@@ -239,17 +240,8 @@ describe('B2: ask, answer, write (checks 2 and 4)', () => {
   });
 });
 
-describe('B3: value refusals point the way (check 5)', () => {
-  it.each([['WRONG_KIND'], ['WRONG_MODE'], ['STORED_ONLY']])('%s ends with the pointer', (code) => {
-    const r = withValuePointer({ error: 'Refused: x. Nothing was sent.', code });
-    expect(r.error.endsWith(REQUEST_POINTER)).toBe(true);
-  });
-  it('other refusals are left alone, and the pointer is never doubled', () => {
-    expect(withValuePointer({ error: 'Refused: x', code: 'BAD_REQUEST' }).error).toBe('Refused: x');
-    const once = withValuePointer({ error: 'Refused: x', code: 'WRONG_KIND' });
-    expect(withValuePointer(once).error).toBe(once.error);
-  });
-  it('every retired value tool answers with the pointer', async () => {
+describe('step 1 B3: no refusal points at the one-time secret tool', () => {
+  it('every retired value tool says it is gone, without sending the agent to ask the owner', async () => {
     const server = createServer({ secretRequests: new SecretRequests(async () => ({})) });
     const [s, c] = InMemoryTransport.createLinkedPair();
     const client = new Client({ name: 't', version: '0' });
@@ -257,7 +249,8 @@ describe('B3: value refusals point the way (check 5)', () => {
     for (const name of RETIRED_VALUE_TOOLS) {
       const r = await client.callTool({ name, arguments: {} });
       const text = (r.content as Array<{ text: string }>)[0].text;
-      expect(text).toContain(REQUEST_POINTER);
+      expect(text).toContain('no longer exists');
+      expect(text).not.toContain('vault_request_secret');
       expect(r.isError).toBe(true);
     }
     await client.close();
@@ -371,13 +364,6 @@ describe('review r2 fixes', () => {
     expect(existsSync(join(home, 'r2f1b.txt'))).toBe(false);
   });
 
-  it('F3: the refusal pointer is added once per client, however many calls', async () => {
-    const { addValuePointer } = await import('../src/server.js');
-    const client = { send: async () => ({ error: 'Refused: x.', code: 'WRONG_KIND' }) as Record<string, unknown> };
-    for (let i = 0; i < 1000; i++) addValuePointer(client);
-    const r = await client.send();
-    expect(String(r.error).split('vault_request_secret').length - 1).toBe(1);
-  });
 });
 
 

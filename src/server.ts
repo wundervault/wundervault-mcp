@@ -162,40 +162,13 @@ export const SERVER_INSTRUCTIONS = [
   'Wundervault keeps the owner\'s secrets; you use them without seeing them.',
   '- Never ask the owner to type, paste or send a secret in the chat.',
   '- To USE a secret, it must be in the vault (vault_entries_list). If it is not there, ask the owner to save it in their vault.',
-  '- If you need a VALUE you must type yourself (an installer password, a console prompt), call vault_request_secret: '
-    + 'the owner types it on a vault page and it is written to a file on this computer, never into the chat.',
   '- If a vault tool says the owner must approve, wait for it. Do not ask the owner to tell you "done".',
 ].join('\n');
 
-/** Added to refusals where the agent cannot have the value itself (B3). */
-export const REQUEST_POINTER =
-  'If you need the value itself, ask the owner with vault_request_secret — never in the chat.';
-
-/** Refusals that mean "this secret's value is not yours to have or move" (B3). */
-export const VALUE_REFUSAL_CODES = new Set(['WRONG_KIND', 'WRONG_MODE', 'STORED_ONLY']);
-
-/** Tools retired because they handed the agent a value (1.0). Asking for one gets the pointer. */
+/** Tools retired because they handed the agent a value (1.0). Asking for one says so. */
 export const RETIRED_VALUE_TOOLS = new Set([
   'vault_entry_get', 'vault_exec', 'vault_entry_inject_env', 'vault_rsync', 'vault_entry_forget', 'vault_reveal',
 ]);
-
-const pointed = new WeakSet<object>();
-
-/** Make every refusal this client returns carry the pointer. Idempotent per client. */
-export function addValuePointer(b: { send(op: string, payload?: Record<string, unknown>): Promise<Record<string, unknown>> }): void {
-  if (pointed.has(b)) return;
-  pointed.add(b);
-  const rawSend = b.send.bind(b);
-  b.send = async (op, payload) => withValuePointer(await rawSend(op, payload));
-}
-
-export function withValuePointer<T extends Record<string, unknown>>(reply: T): T {
-  if (reply && typeof reply.error === 'string' && VALUE_REFUSAL_CODES.has(String(reply.code ?? ''))
-      && !reply.error.includes('vault_request_secret')) {
-    return { ...reply, error: `${reply.error} ${REQUEST_POINTER}` };
-  }
-  return reply;
-}
 
 // ── Server Factory ─────────────────────────────────────────────────────────────
 
@@ -682,15 +655,11 @@ export function createServer(args: { url?: string; secretRequests?: SecretReques
     if (RETIRED_VALUE_TOOLS.has(request.params.name)) {
       return CallToolResultSchema.parse({ isError: true, content: [{ type: 'text', text:
         `${request.params.name} no longer exists: no Wundervault tool hands an agent a secret's value. `
-        + `Use the secret through the vault instead (vault_call, vault_ssh_exec, vault_git, vault_send_secret). `
-        + REQUEST_POINTER }] });
+        + `Use the secret through the vault instead (vault_call, vault_ssh_exec, vault_git, vault_send_secret).` }] });
     }
     let broker: BrokerClient;
     try {
       broker = brokerClient();
-      // B3: every value refusal ends with the way to ask the owner properly. The client is one
-      // shared object for the whole process: wrap it ONCE, never per call (review r2 F3).
-      addValuePointer(broker);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       return CallToolResultSchema.parse({ content: [{ type: 'text', text: `❌ Vault unavailable: ${msg}` }] });
@@ -1127,7 +1096,7 @@ export async function requestSecretTool(asks: SecretRequests, a: Record<string, 
   return { text:
     `Asked. Give the owner this link and message, word for word:\n\n`
     + `  ${r.link}\n`
-    + `  "Please open this link and type ${r.p.label} there, not in the chat. It goes straight to my computer."\n\n`
+    + `  "Please open this one-time secret link and type ${r.p.label} there, not in the chat. It goes straight to my computer."\n\n`
     + `It also shows under Needs you in their vault. It stays open for 1 hour. When it is answered, the helper writes the `
     + `value to ${r.p.saveTo} (mode 600) and deletes it ${r.p.deleteAfterMin} minutes later. Check with request_id "${r.p.id}" (wait_seconds up to 300).` };
 }
