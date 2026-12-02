@@ -4,6 +4,36 @@ Changes to `@wundervault/mcp-server`: the MCP server, the broker (`wundervault-a
 installers. The full history, with the website's changes beside it, is at
 <https://wundervault.com/changelog>.
 
+## [2.8.0] — 2026-12-02
+
+Update from the vault: Computers › Update now. Needs the site's 1.10.0 vault for the new switches.
+
+### New
+
+- **Settings → Agent tools.** The owner switches each tool on or off in the vault. A tool that is off
+  isn't listed to the agent, and the helper app refuses it (jobs that use it don't run); the vault
+  refuses it too where it can tell. Turning a tool on asks for the owner's passkey. Every tool starts
+  on except `vault_2fa_code` (kept on for accounts that already used it) and `vault_request_secret`.
+- **`vault_request_secret`**: the agent asks the owner to type a one-time value it must use itself (an
+  installer's password). The helper writes it to a file in the agent's home and deletes the file after
+  60 minutes by default (1 minute to 24 hours), even across a restart. Off until the owner turns it on.
+- **`vault_help`** gives one tool's full instructions. Tool descriptions are much shorter, and an agent is
+  shown only the tools its secrets can use: a typical agent's tool list went from about 6,500 tokens
+  to about 1,700.
+- **Admin-key calls wait for the owner.** A call with an admin key while admin access is off asks the
+  owner and waits up to 5 minutes for them to open it, then runs. The agent no longer has to be told
+  "done".
+- **A new server for an SSH key asks instead of failing.** The owner can **Connect once** (this call
+  only, nothing saved) or add the server to the key's list.
+
+### Changed
+
+- `vault_jobs` takes `request_id` to follow a job request; `vault_job_status` still works as another
+  name for it.
+- `vault_ssh_exec` accepts only a fixed list of rsync options; `-e`/`--rsh`, `--rsync-path`, `--server`
+  and similar are refused before any connection.
+- No refusal tells an agent to ask for a secret in the chat.
+
 ## [2.7.1] — 2026-11-24
 
 Update from the vault: Computers › Update now.

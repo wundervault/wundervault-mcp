@@ -97,7 +97,7 @@ Decisions come from the 12-01 morning discussion and Astra's critique
    AND by the vault. Turning it on asks for the passkey.
 4. A written value file is gone after delete_after_minutes, including across a helper restart.
 5. No value refusal carries the request pointer; with the tool on, the connect instructions mention it once.
-6. rsync with `-e`, `--rsh=…`, `--rsync-path=…`, `--server` is refused before any connection; the Oracle deploy
+6. rsync with `-e`, `--rsh=…`, `--rsync-path=…`, `--server` is refused before any connection; a real deploy's
    argument list passes; a real rsync with allowed options to a test sshd works.
 7. 2FA card shows the vault entry's account; agent text is in the marked area and cannot change the title.
 8. Signing non-text data shows the warning.

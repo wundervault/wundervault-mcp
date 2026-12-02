@@ -39,11 +39,18 @@ the installer, at [wundervault.com/verify](https://wundervault.com/verify).
 | `vault_pay` | Pays an x402 "402 Payment Required" in USDC on Base or Solana, inside the limits you set. |
 | `vault_sign` | Signs data with a signing key. You approve every signature. |
 | `vault_job_request` | Asks you for a scheduled job (a backup, a sync, a report) that the helper app runs on a server with an everyday SSH key. You approve the exact command on the vault's Jobs page; then it runs on its own, every run logged. |
-| `vault_job_status` | Says whether a job request is waiting, approved, declined or expired. |
-| `vault_jobs` | Lists the agent's jobs: name, schedule, state and how the last run went. Never commands, servers or output. |
+| `vault_jobs` | Lists the agent's jobs: name, schedule, state and how the last run went. Never commands, servers or output. With `request_id`, says whether a job request is waiting, approved, declined or expired (`vault_job_status` still works as another name for this). |
 | `vault_job_run_now` | Asks for one run of an approved job now, exactly as approved. At most once per 10 minutes per job. |
 | `vault_done` | Says the agent has finished, so admin access it was given can end now. |
 | `vault_entries_list` | Lists the secrets this agent may use, and what kind each is. Never their values. |
+| `vault_request_secret` | Asks the owner to type in a one-time value the agent must use itself, such as an installer password. The helper app writes it to a file in the agent's home and deletes it later (after 60 minutes unless asked otherwise, at most 24 hours). Off until the owner turns it on. |
+| `vault_help` | Gives the full instructions for one tool: every input, its limits and examples. |
+
+**The owner chooses which tools an agent has**, in the vault's **Settings → Agent tools**. A tool that is
+switched off is not listed to the agent, and the helper app and the vault both refuse it. Turning a tool on
+asks for the owner's passkey. Every tool starts on except `vault_2fa_code` and `vault_request_secret`;
+`vault_2fa_code` stays on for an account that has already used it. An agent also sees only the tools its
+secrets can use: with only API keys, it isn't shown the SSH tools.
 
 No tool returns a secret's value. Version 1's hand-over tools (`vault_exec`, `vault_entry_get`,
 `vault_entry_inject_env`, `vault_rsync`) are gone; see [Upgrading from version 1](#upgrading-from-version-1).
@@ -309,7 +316,7 @@ folder (agents can't read it), the last `keep` copies; a run that passes `max_by
 or would leave the disk too full keeps nothing new, and the request is refused if the computer hasn't
 room for `keep` + 1 copies. Deleting a job keeps its copies. The site tells the owner when a job fails or misses a run (on the Jobs page, and in at most
 one combined email an hour). Changing a job's command, server, key or schedule is a new request.
-`vault_job_status { request_id }` follows the request; `vault_jobs` lists the agent's jobs;
+`vault_jobs { request_id }` follows the request; `vault_jobs` lists the agent's jobs;
 `vault_job_run_now { job_id, purpose }` asks for one run of the stored definition (at most once per 10
 minutes per job).
 
@@ -370,14 +377,22 @@ working_dir?: string        local folder for rsync sources
 An SSH key can be marked an **admin key**: a key that can change the server, such as running
 commands as administrator, deploying code or managing containers. It always asks the owner
 first. An agent can use it only while the owner allows admin access for that agent, for
-5 minutes, 15 minutes or 1 hour, approved with the owner's passkey. The agent's request returns
-`ADMIN_ACCESS_REQUIRED` with a request id; the agent polls for approval. The owner can also
+5 minutes, 15 minutes or 1 hour, approved with the owner's passkey. A call with an admin key while
+admin access is off asks the owner and waits, up to 5 minutes, for them to open it; then it runs. If the
+owner declines, or doesn't answer in time, the call returns `ADMIN_ACCESS_REQUIRED` and nothing runs;
+calling again waits on the same request rather than asking twice. The owner can also
 start from **Allow admin access…** on the key's page, and can require typing the key's name
 before approving. Admin access ends when time runs out, the owner presses **End now**, or the
 agent calls `vault_done` if its setting says to end admin access then. Agents should call
 `vault_done` when finished. The SSH connections close when admin access ends. On a server set
 up for it, the server closes them too: admin sign-ins use a short-lived certificate that
 allows sign-in only until admin access ends.
+
+When the destination is a server that isn't on the key's list, the owner is asked (the call waits up
+to 5 minutes). They can **Connect once**, which allows this call only and saves nothing, or add the
+server to the key's list. A saved server is pinned to the host key the owner approved: a different
+machine answering at that address is refused. `rsync_args` accepts only a fixed list of options: `-e`/`--rsh`,
+`--rsync-path` and similar options that would choose what runs are refused before any connection.
 
 ### `vault_git`
 
@@ -430,6 +445,25 @@ purpose: string             the owner sees it
 ```
 
 The owner approves every signature and is shown the data in full when it is text up to 64 KB.
+
+### `vault_request_secret`
+
+```
+label: string                  what the value is, shown to the owner
+why: string                    why the agent needs it; shown in a marked box
+save_to: string                a file path in the agent's own home folder
+replace?: boolean              overwrite a file the helper wrote before
+delete_after_minutes?: number  1-1440, default 60
+request_id?: string            follow an earlier request
+wait_seconds?: number          wait up to 300 s for the answer
+cancel?: boolean               withdraw the request
+```
+
+For a value the agent itself must type or pass on, such as an installer's password, and never for a
+secret the helper app could use for it. The owner types the value in the vault; it travels sealed to
+this computer's helper app, which writes it to `save_to` (readable by the agent) and deletes that file
+after `delete_after_minutes`, even across a restart. The agent can read that value, and copies it makes
+are not deleted. Off until the owner turns it on in Settings → Agent tools.
 
 ### `vault_entries_list`
 
