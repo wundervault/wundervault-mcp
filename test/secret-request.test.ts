@@ -3,7 +3,7 @@
  * Acceptance checks 1, 2 (helper half), 3, 4, 5.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, statSync, readFileSync, existsSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, statSync, readFileSync, existsSync, readdirSync, rmSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createECDH } from 'node:crypto';
@@ -61,7 +61,8 @@ describe('B1: built-in instructions', () => {
 describe('B2: where the value may go (check 3)', () => {
   it('accepts a new file in an existing folder inside home', () => {
     mkdirSync(join(home, 'keys'));
-    expect(checkSaveTo(join(home, 'keys', 'pw.txt'))).toEqual({ ok: true, path: join(home, 'keys', 'pw.txt') });
+    // macOS: the temp folder is reached through /var -> /private/var; the check returns the real path.
+    expect(checkSaveTo(join(home, 'keys', 'pw.txt'))).toEqual({ ok: true, path: join(realpathSync(join(home, 'keys')), 'pw.txt') });
   });
   it.each([
     ['relative', () => 'pw.txt', /absolute/],
