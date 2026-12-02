@@ -252,8 +252,12 @@ describe('the agent process stops an admin command when access ends', () => {
         publicKeyPath: '/nonexistent', timeoutMs: 20_000, signal: ac.signal,
       });
       const t0 = Date.now();
-      while (!fs.existsSync(pidFile) && Date.now() - t0 < 5000) await sleep(20);
-      const pid = Number(fs.readFileSync(pidFile, 'utf8'));
+      // The shell creates the file before it writes the number: an empty read gave pid 0, and
+      // kill(0, 0) signals our own group, so "still running" was always true (2.8.0 publish run).
+      const readPid = () => { try { return Number(fs.readFileSync(pidFile, 'utf8').trim()) || 0; } catch { return 0; } };
+      while (readPid() === 0 && Date.now() - t0 < 5000) await sleep(20);
+      const pid = readPid();
+      expect(pid).toBeGreaterThan(1);
       ac.abort(ADMIN_ENDED);
       const r = await run;
       expect(r.exitCode).toBe(125);
