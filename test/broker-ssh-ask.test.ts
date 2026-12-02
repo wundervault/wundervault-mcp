@@ -404,8 +404,8 @@ describe('SSH pin helpers', () => {
 
 // ── SPEC-agent-asks-release Part C: a key saved WITH servers asks for a new one ─────────────
 describe('Part C: a server not on the key\'s list asks the owner', () => {
-  const NEW = { user: 'zack', host: '192.168.4.23', port: 22 };
-  const NEW_DEST = 'zack@192.168.4.23';
+  const NEW = { user: 'deploy', host: '203.0.113.7', port: 22 };
+  const NEW_DEST = 'deploy@203.0.113.7';
   const newApproval = (key = HOST_KEY) => ({ recipe_sha256: sshHostSha(NEW, key), ssh: { ...NEW, host_key: key } });
 
   it('asks (once) with the key name, its servers, the new address and the identity; declined = no session', async () => {
@@ -414,11 +414,11 @@ describe('Part C: a server not on the key\'s list asks the owner', () => {
     expect(keyscan).toHaveBeenCalledWith(NEW);
     expect(approveStamp).toHaveBeenCalledTimes(1);
     const shown = vi.mocked(approveStamp).mock.calls[0][1];
-    expect(shown.origin).toBe('ssh://zack@192.168.4.23:22');
+    expect(shown.origin).toBe('ssh://deploy@203.0.113.7:22');
     expect(shown.recipe).toEqual(sshHostRecipe(NEW, HOST_KEY));
     expect(shown.summary).toContain('"ssh1"');
     expect(shown.summary).toContain('example.com');
-    expect(shown.summary).toContain('zack@192.168.4.23');
+    expect(shown.summary).toContain('deploy@203.0.113.7');
     expect(shown.summary).toContain(fingerprint(HOST_KEY));
     expectNoSession();
   });
@@ -429,7 +429,7 @@ describe('Part C: a server not on the key\'s list asks the owner', () => {
     const r = await open(ops, NEW_DEST);
     if ('error' in r) throw new Error(JSON.stringify(r));
     expect(r.pinned_host_key).toBe(HOST_KEY);
-    expect(r.audited_host).toBe('zack@192.168.4.23:22');
+    expect(r.audited_host).toBe('deploy@203.0.113.7:22');
   });
 
   it('connect once (step 1 C1): approved but not saved, so the next call asks again', async () => {
@@ -506,7 +506,7 @@ describe('Part C: a server not on the key\'s list asks the owner', () => {
 describe('Part C review r1: the server ask waits long enough, inside the call budget', () => {
   it('a fresh call waits up to 5 minutes for the owner', async () => {
     const { ops } = broker(undefined, true);
-    await open(ops, 'zack@192.168.4.23');
+    await open(ops, 'deploy@203.0.113.7');
     expect(vi.mocked(approveStamp).mock.calls[0][1].waitMs).toBe(5 * 60_000);
   });
   it('after a long admin hold, it waits only what is left of the budget (never past the socket deadline)', async () => {
@@ -526,7 +526,7 @@ describe('Part C review r2', () => {
     const { ops, entry } = broker(undefined, true);
     const hosts = Array.from({ length: 22 }, (_, i) => `h${i}.example`);
     entry.exec_config = JSON.stringify({ delivery: 'ssh', ssh_hosts: hosts });
-    await open(ops, 'zack@192.168.4.23');
+    await open(ops, 'deploy@203.0.113.7');
     const summary = vi.mocked(approveStamp).mock.calls[0][1].summary;
     expect(summary).toContain('h5.example');
     expect(summary).toContain('h19.example');

@@ -39,10 +39,10 @@ function stubAdmin(how: 'request' | 'page' | 'never' | 'declined', openAfterMs: 
     seen.push(`${init?.method ?? 'GET'} ${p}`);
     const json = (code: number, body: unknown) => new Response(JSON.stringify(body), { status: code, headers: { 'content-type': 'application/json' } });
     const open = how !== 'never' && how !== 'declined' && elapsed() >= openAfterMs;
-    if (p === '/agent/vault/secrets') return json(200, { entries: [{ id: 'e1', secret_name: 'N5 admin', access_tier: '1' }] });
+    if (p === '/agent/vault/secrets') return json(200, { entries: [{ id: 'e1', secret_name: 'Web admin', access_tier: '1' }] });
     if (p.startsWith('/agent/vault/secrets/')) {
       fetches++;
-      return open ? json(200, { name: 'N5 admin', entry_mode: 'BROKER_SSH_AGENT', admin_access: true, admin_until: new Date(Date.now() + 600_000).toISOString() })
+      return open ? json(200, { name: 'Web admin', entry_mode: 'BROKER_SSH_AGENT', admin_access: true, admin_until: new Date(Date.now() + 600_000).toISOString() })
         : new Response(GATE, { status: 403, headers: { 'content-type': 'application/json' } });
     }
     if (p === '/agent/vault/tier2-requests/r1') {
@@ -85,7 +85,7 @@ describe('Part D: hold, do not fail, on ADMIN_ACCESS_REQUIRED', () => {
     expect(m).toContain('waited 5 minutes');
     expect(m).toContain('(r1)');
     expect(m).toContain('does not ask a second time');
-    expect(m).toContain('"N5 admin"');
+    expect(m).toContain('"Web admin"');
     expect(s.fetches()).toBe(1);
     // One status poll and one window check per 5 seconds, no faster.
     const polls = s.seen.filter((x) => x === 'GET /agent/vault/tier2-requests/r1').length;
@@ -137,7 +137,7 @@ describe('Part D review r2: an expired request with admin access opened from the
       if (p.startsWith('/agent/vault/secrets/')) {
         fetches++;
         return fetches === 1 ? new Response(GATE, { status: 403 })
-          : json(200, { name: 'N5 admin', entry_mode: 'BROKER_SSH_AGENT', admin_access: true, admin_until: new Date(Date.now() + 600_000).toISOString() });
+          : json(200, { name: 'Web admin', entry_mode: 'BROKER_SSH_AGENT', admin_access: true, admin_until: new Date(Date.now() + 600_000).toISOString() });
       }
       if (p === '/agent/vault/tier2-requests/r1') return json(200, { status: 'expired' });
       if (p === '/agent/vault/admin-access/e1') return json(200, { open: true });
