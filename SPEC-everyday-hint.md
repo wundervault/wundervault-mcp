@@ -75,7 +75,7 @@ H4. vault_entries_list: each SSH key whose ssh_hosts has `user@host` entries sho
     separated, max 5 then "and N more"). An admin key additionally names, for each of its hosts, the non-admin SSH keys
     in the same list with a login on that host: `; for reads use "<name>" [<id>] as wv-agent@h`. The login list is
     added to the list entry as `ssh_logins: string[]` (SSH keys only; sealed setups; never sent anywhere — the list
-    is built by the broker from what it already opened). Unsealed legacy entries: from exec_config.ssh_hosts if present.
+    is built by the broker from what it already opened). Sealed setups only: the site's server validator refuses '@' in an unsealed entry's ssh_hosts, so an unsealed entry never has a login (r1 F2).
 H5. A failed ssh/rsync (exit 255, stderr contains `Permission denied (publickey`) gets one more line after the stderr:
     `The server refused the key for <user@host>. Use the destination shown for this key in vault_entries_list; an
     everyday key and an admin key on the same server usually log in as different users.` Never on other failures.

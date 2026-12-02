@@ -1,0 +1,12 @@
+{"round": 28, "decisions": [
+ {"id": "F1", "action": "fixed", "claim": "login hosts not lower-cased: ['h','wv-agent@H'] lets opc@h through",
+  "reason": "Confirmed (my task text told the builder to compare exactly, contradicting H1). Logins now keyed by lower-cased host; lookups and partner matching lower-case too; the host allowlist check stays exact as today. Regression tests added; the old exact-case test rewritten to the new rule."},
+ {"id": "F2", "action": "rejected", "claim": "unsealed entries do not derive ssh_logins from exec_config.ssh_hosts",
+  "reason": "An unsealed entry cannot hold user@host: the site's server-side validator (app/delivery.py validate_ssh_hosts) refuses any '@' in ssh_hosts, and the site part of this spec only writes logins into the browser-sealed setup. Spec H4 wording corrected to say sealed setups only."},
+ {"id": "B1", "action": "deferred", "claim": "login pinned per host spelling, not server identity (alias bypass)",
+  "reason": "Real but by design of an allowlist of names; the site part writes one canonical address per server. Noted for the site spec."},
+ {"id": "B2", "action": "deferred", "claim": "hint names the declared rsync destination, not the remote argument",
+  "reason": "Minor wording; the hint is guidance only. Left as is."},
+ {"id": "B3", "action": "deferred", "claim": "helper alone fixes no existing keys",
+  "reason": "Correct and intended: the site part (backfill on the Servers page) is the next build; release notes say so."}
+]}

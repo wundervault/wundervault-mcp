@@ -48,16 +48,14 @@ describe('parseSshHosts', () => {
     expect(sshLoginsOf(junk)).toEqual([]);
   });
 
-  it('keeps raw bare entries and compares host case exactly', () => {
+  it('keeps bare entries exact for the host check but keys logins by lower-cased host (r1 F1)', () => {
     const parsed = parseSshHosts(['H', 'h:22', 'wv-agent@H', 'deploy@h']);
     expect(parsed.hosts).toEqual(['H', 'h:22', 'h']);
-    expect([...parsed.logins]).toEqual([
-      ['H', ['wv-agent']],
-      ['h', ['deploy']],
-    ]);
-    expect(loginRefusal('h', 'wv-agent', parsed.logins)).toBe(
-      'Refused: this key is set up for deploy@h; you connected as wv-agent@h.',
+    expect([...parsed.logins]).toEqual([['h', ['wv-agent', 'deploy']]]);
+    expect(loginRefusal('h', 'opc', parsed.logins)).toBe(
+      'Refused: this key is set up for wv-agent@h or deploy@h; you connected as opc@h.',
     );
+    expect(loginRefusal('H', 'deploy', parsed.logins)).toBeNull();
   });
 
   it('returns login entries deduped in their original order', () => {
@@ -406,5 +404,13 @@ describe('permissionDeniedHint', () => {
     expect(permissionDeniedHint(255, 'Connection refused', 'opc@h')).toBeNull();
     expect(permissionDeniedHint(255, 'Permission denied (password).', 'opc@h')).toBeNull();
     expect(permissionDeniedHint(255, '', 'opc@h')).toBeNull();
+  });
+});
+
+describe('review r1 F1: a login is enforced whatever the case of its host', () => {
+  it('[h, wv-agent@H] refuses opc@h and allows wv-agent@h', () => {
+    expect(destinationLoginRefusal({ kind: 'ssh', destination: 'opc@h' }, ['h', 'wv-agent@H'])).toContain('you connected as opc@h');
+    expect(destinationLoginRefusal({ kind: 'ssh', destination: 'wv-agent@h' }, ['h', 'wv-agent@H'])).toBeNull();
+    expect(destinationLoginRefusal({ kind: 'rsync', destination: 'wv-agent@h', rsyncArgs: ['a', 'opc@H:/b'] }, ['h', 'wv-agent@h'])).toContain('opc@H');
   });
 });

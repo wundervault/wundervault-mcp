@@ -45,9 +45,12 @@ export function parseSshHosts(
     if (!login) continue;
 
     hosts.add(login.host);
-    const users = logins.get(login.host) ?? [];
+    // Logins are keyed by the LOWER-CASED host (review r1 F1): with ['h', 'wv-agent@H'] the bare 'h'
+    // must not let opc@h past a login written in another case. The host check itself stays exact.
+    const key = login.host.toLowerCase();
+    const users = logins.get(key) ?? [];
     if (!users.includes(login.user)) users.push(login.user);
-    logins.set(login.host, users);
+    logins.set(key, users);
   }
 
   return { hosts: [...hosts], logins };
@@ -59,7 +62,7 @@ export function loginRefusal(
   user: string | undefined,
   logins: Map<string, string[]>,
 ): string | null {
-  const users = logins.get(host);
+  const users = logins.get(host.toLowerCase());
   if (!users || users.length === 0 || (user !== undefined && users.includes(user))) {
     return null;
   }
@@ -111,7 +114,7 @@ export function everydayPartners(
 
       for (const destination of sshLoginsOf(entry.ssh_logins ?? [])) {
         const login = parseLogin(destination);
-        if (login && login.host === host) {
+        if (login && login.host.toLowerCase() === host) {
           partners.push(`"${entry.secret_name}" [${entry.id}] as ${destination}`);
         }
       }
