@@ -121,8 +121,16 @@ by API, the owner rotates by hand.
 
 - Use `vault_entries_list` to identify admin keys, which can change the server; it marks them.
 - Use the everyday key by default to look at code, check health and read logs.
-- Ask for admin access only when you need to make changes.
+- Ask for admin access only when you need to make changes. A call with an admin key while admin
+  access is off asks your owner and waits up to 5 minutes for them to open it, then runs; don't ask
+  them to tell you "done".
 - Call `vault_done` when finished.
+
+## Tools your owner switches on and off
+
+Your owner chooses which tools you have in **Settings → Agent tools**. A tool that is switched off isn't
+listed to you and is refused if you call it. `vault_2fa_code` and `vault_request_secret` start off.
+`vault_help` gives one tool's full instructions.
 
 ## What the server checks
 

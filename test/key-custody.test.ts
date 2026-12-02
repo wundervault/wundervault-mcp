@@ -642,7 +642,11 @@ describe('the raised socket limits', () => {
     // 180s, not the 120s first written: a tier-2 call waits up to 90s for a human, then
     // re-asks the server and performs a request with its own 30s timeout. 120s would cut
     // off the one path that exists to survive a person taking their time.
-    expect(src).toMatch(/setTimeout\(\(\) => socket\.destroy\(\), 180_000\)/);
+    // 420s since Part D: an admin-key call is held up to 5 minutes for the owner, and the client
+    // (broker-client.ts) gives up at 390s, before the broker would.
+    expect(src).toMatch(/setTimeout\(\(\) => socket\.destroy\(\), 420_000\)/);
+    const client = readFileSync(path.join(ROOT, 'src/broker-client.ts'), 'utf8');
+    expect(client).toContain('const RPC_TIMEOUT_MS = 390_000;');
     // And the framing searches the CHUNK for the newline, not the accumulation — the
     // quadratic-copy shape a paced sender could exploit before authenticating.
     expect(src).toContain('if (d.indexOf(0x0a) < 0) return;');

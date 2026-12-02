@@ -28,6 +28,7 @@
  *      local user. A profile without a token is now refused outright.
  *   2. Anyone may knock, so bad attempts are rate-limited per agent.
  */
+import { toolForOp, toolOffMessage, TOOL_OFF, TOOL_DEFAULTS } from './tool-switches.js';
 import net from 'node:net';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1143,6 +1144,14 @@ class AgentDaemon {
     }
 
     const ops = this.opsFor(profile);
+    // Settings → Tools (SPEC-step1 P3): a switched-off tool is refused here, where the agent can't
+    // reach. Reading, ending and closing are never switched off.
+    const gated = toolForOp(op, msg as Record<string, unknown>);
+    if (gated && !(await ops.toolOn(gated))) return { error: toolOffMessage(gated), code: TOOL_OFF, tool: gated };
+    if (op === 'tools_state') {
+      const t = await Promise.all(Object.keys(TOOL_DEFAULTS).map(async (k) => [k, await ops.toolOn(k)] as const));
+      return { tools: Object.fromEntries(t) };
+    }
     const entry = () => String(msg.entry_id ?? '');
     const purpose = () => String(msg.purpose ?? '');
 
@@ -1198,6 +1207,14 @@ class AgentDaemon {
           source: { type: src.type as 'file' | 'command' | 'given', label: typeof src.label === 'string' ? src.label : '' },
           ...(typeof msg.service === 'string' ? { service: msg.service } : {}),
         }) as unknown as Record<string, unknown>;
+      }
+
+      // SPEC-agent-asks B2: the broker only relays; the agent's process holds the private key.
+      case 'secret_request_create':
+      case 'secret_request_check':
+      case 'secret_request_cancel': {
+        const action = op.slice('secret_request_'.length) as 'create' | 'check' | 'cancel';
+        return await ops.secretRequest(action, msg as unknown as Record<string, unknown>) as unknown as Record<string, unknown>;
       }
 
       case 'send_secret': {
@@ -1349,7 +1366,9 @@ class AgentDaemon {
       // 180s, not 120s: a tier-2 call waits up to 90s for a human, then re-asks the
       // server and performs a request with its own 30s timeout. A 120s ceiling would cut
       // off the one path that exists to survive a human taking their time.
-      const deadline = setTimeout(() => socket.destroy(), 180_000);
+      // 420s since Part D (SPEC-agent-asks-release): an admin-key call is held up to 5 minutes for
+      // the owner to open admin access, then runs. The client gives up at 390s, before this.
+      const deadline = setTimeout(() => socket.destroy(), 420_000);
       (deadline as unknown as { unref?: () => void }).unref?.();
       socket.on('close', () => clearTimeout(deadline));
       socket.on('data', (d) => {

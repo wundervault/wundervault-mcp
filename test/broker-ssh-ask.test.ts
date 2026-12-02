@@ -401,3 +401,135 @@ describe('SSH pin helpers', () => {
     expect(await scanHostKey(TARGET, runner)).toBeNull();
   });
 });
+
+// ── SPEC-agent-asks-release Part C: a key saved WITH servers asks for a new one ─────────────
+describe('Part C: a server not on the key\'s list asks the owner', () => {
+  const NEW = { user: 'deploy', host: '203.0.113.7', port: 22 };
+  const NEW_DEST = 'deploy@203.0.113.7';
+  const newApproval = (key = HOST_KEY) => ({ recipe_sha256: sshHostSha(NEW, key), ssh: { ...NEW, host_key: key } });
+
+  it('asks (once) with the key name, its servers, the new address and the identity; declined = no session', async () => {
+    const { ops, keyscan } = broker(undefined, true);
+    expect(await open(ops, NEW_DEST)).toEqual(DENIED);
+    expect(keyscan).toHaveBeenCalledWith(NEW);
+    expect(approveStamp).toHaveBeenCalledTimes(1);
+    const shown = vi.mocked(approveStamp).mock.calls[0][1];
+    expect(shown.origin).toBe('ssh://deploy@203.0.113.7:22');
+    expect(shown.recipe).toEqual(sshHostRecipe(NEW, HOST_KEY));
+    expect(shown.summary).toContain('"ssh1"');
+    expect(shown.summary).toContain('example.com');
+    expect(shown.summary).toContain('deploy@203.0.113.7');
+    expect(shown.summary).toContain(fingerprint(HOST_KEY));
+    expectNoSession();
+  });
+
+  it('approved: connects pinned to the scanned identity', async () => {
+    vi.mocked(approveStamp).mockResolvedValue(null);
+    const { ops } = broker(undefined, true);
+    const r = await open(ops, NEW_DEST);
+    if ('error' in r) throw new Error(JSON.stringify(r));
+    expect(r.pinned_host_key).toBe(HOST_KEY);
+    expect(r.audited_host).toBe('deploy@203.0.113.7:22');
+  });
+
+  it('connect once (step 1 C1): approved but not saved, so the next call asks again', async () => {
+    vi.mocked(approveStamp).mockResolvedValue(null);
+    const { ops } = broker(undefined, true);       // the owner's answer left the sealed list unchanged
+    const first = await open(ops, NEW_DEST);
+    if ('error' in first) throw new Error(JSON.stringify(first));
+    await ops.closeSsh(String(first.session_id));
+    const second = await open(ops, NEW_DEST);
+    if ('error' in second) throw new Error(JSON.stringify(second));
+    expect(approveStamp).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(approveStamp).mock.calls[0][1].summary).toContain('Connect once, or add it');
+  });
+
+  it('remembered: once approved (in the sealed settings) the next call asks nothing', async () => {
+    const { ops } = broker([newApproval()], true);
+    const r = await open(ops, NEW_DEST);
+    if ('error' in r) throw new Error(JSON.stringify(r));
+    expect(approveStamp).not.toHaveBeenCalled();
+    expect(r.pinned_host_key).toBe(HOST_KEY);
+  });
+
+  it('a different identity at an approved new address is refused without asking', async () => {
+    const { ops } = broker([newApproval(OTHER_KEY)], true);
+    const r = await open(ops, NEW_DEST);
+    if (!('error' in r)) throw new Error('a changed identity was accepted');
+    expect(r.code).toBe('HOST_KEY_CHANGED');
+    expect(approveStamp).not.toHaveBeenCalled();
+    expectNoSession();
+  });
+
+  it('the listed server is unchanged: no scan, no ask', async () => {
+    const { ops, keyscan } = broker(undefined, true);
+    const r = await open(ops, 'debian@example.com');
+    if ('error' in r) throw new Error(JSON.stringify(r));
+    expect(keyscan).not.toHaveBeenCalled();
+    expect(approveStamp).not.toHaveBeenCalled();
+  });
+
+  it('a job (no one to answer) is refused at once, not asked', async () => {
+    const { ops } = broker(undefined, true);
+    const r = await ops.sshAgentOpen({ entryId: 'ssh1', purpose: 'job', noAsk: true, op: { kind: 'ssh', destination: NEW_DEST, remoteArgv: ['true'] } });
+    if (!('error' in r)) throw new Error('a job opened an unapproved server');
+    expect(r.code).toBe('HOST_NOT_APPROVED');
+    expect(approveStamp).not.toHaveBeenCalled();
+  });
+
+  it('rsync to a server not on the list is still refused, never asked', async () => {
+    const { ops, keyscan } = broker(undefined, true);
+    const r = await ops.sshAgentOpen({ entryId: 'ssh1', purpose: 'x', op: { kind: 'rsync', destination: NEW_DEST, rsyncArgs: ['a', `${NEW_DEST}:/b`] } as BrokeredOp });
+    if (!('error' in r)) throw new Error('rsync opened');
+    expect(r.code).toBe('HOST_NOT_ALLOWED');
+    expect(approveStamp).not.toHaveBeenCalled();
+    expect(keyscan).not.toHaveBeenCalled();
+  });
+
+  it('a malformed request is refused as before, never turned into a question', async () => {
+    const { ops } = broker(undefined, true);
+    const r = await ops.sshAgentOpen({ entryId: 'ssh1', purpose: 'x', op: { kind: 'ssh', destination: NEW_DEST, remoteArgv: [] } as BrokeredOp });
+    if (!('error' in r)) throw new Error('opened');
+    expect(approveStamp).not.toHaveBeenCalled();
+  });
+
+  it('a key saved with NO servers still refuses (that case is set up in the vault, not asked here)', async () => {
+    const { ops, entry } = broker(undefined, true);
+    entry.exec_config = JSON.stringify({ delivery: 'ssh', ssh_hosts: [] });
+    const r = await open(ops, NEW_DEST);
+    if (!('error' in r)) throw new Error('opened');
+    expect(r.code).toBe('HOST_NOT_ALLOWED');
+    expect(approveStamp).not.toHaveBeenCalled();
+  });
+});
+
+describe('Part C review r1: the server ask waits long enough, inside the call budget', () => {
+  it('a fresh call waits up to 5 minutes for the owner', async () => {
+    const { ops } = broker(undefined, true);
+    await open(ops, 'deploy@203.0.113.7');
+    expect(vi.mocked(approveStamp).mock.calls[0][1].waitMs).toBe(5 * 60_000);
+  });
+  it('after a long admin hold, it waits only what is left of the budget (never past the socket deadline)', async () => {
+    const { sshAskWaitMs, SSH_ASK } = await import('../src/broker-ops.js');
+    expect(sshAskWaitMs(0)).toBe(5 * 60_000);
+    expect(sshAskWaitMs(4.5 * 60_000)).toBe(SSH_ASK.budgetMs - 4.5 * 60_000);
+    // Nothing left: ask, and answer WAITING at once (never past the client's 390 s).
+    expect(sshAskWaitMs(380_000)).toBe(1);
+    for (const used of [0, 100_000, 300_000, 374_000, 380_000]) {
+      expect(used + sshAskWaitMs(used) + 5_000).toBeLessThan(390_000 + 1);
+    }
+  });
+});
+
+describe('Part C review r2', () => {
+  it('a key with many servers lists them (up to 20) in the question', async () => {
+    const { ops, entry } = broker(undefined, true);
+    const hosts = Array.from({ length: 22 }, (_, i) => `h${i}.example`);
+    entry.exec_config = JSON.stringify({ delivery: 'ssh', ssh_hosts: hosts });
+    await open(ops, 'deploy@203.0.113.7');
+    const summary = vi.mocked(approveStamp).mock.calls[0][1].summary;
+    expect(summary).toContain('h5.example');
+    expect(summary).toContain('h19.example');
+    expect(summary).toContain('and 2 more');
+  });
+});

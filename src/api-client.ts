@@ -10,6 +10,12 @@ const TIMEOUT = 30_000;
 
 /** How long a tool call waits for the owner to answer an approval. */
 export const APPROVAL_WAIT_MS = 90_000;
+/**
+ * SPEC-agent-asks-release Part D: an admin-key call is HELD until the owner opens admin access
+ * (by approving the request, or from the key's page), then runs, instead of failing and needing
+ * the owner to tell the agent "done". Bounded; tests shorten it.
+ */
+export const adminHold = { ms: 5 * 60_000, everyMs: 5_000 };
 
 export type ApprovalOutcome = 'approved' | 'declined' | 'expired' | 'unanswered';
 
@@ -282,6 +288,24 @@ export class AgentVaultAPI {
     return this.sendJson('DELETE', `/agent/vault/incoming/${encodeURIComponent(id)}`);
   }
 
+  /** The vault's own address, for links the owner opens. */
+  get vaultUrl(): string { return this.baseUrl; }
+
+  /** Ask the owner to type a value for this agent's computer (SPEC-agent-asks B2). Only the public key travels. */
+  async createSecretRequest(body: { id: string; label: string; why: string; public_key: string; delete_after_minutes?: number }):
+      Promise<{ id: string; state: string; expires_at: string }> {
+    return this.postJson('/agent/vault/secret-requests', body);
+  }
+
+  /** The request's state; an answer comes back ONCE (the server wipes it as it answers). */
+  async checkSecretRequest(id: string): Promise<{ id: string; state: string; ciphertext?: string; eph_key?: string; nonce?: string }> {
+    return this.fetchJson(`/agent/vault/secret-requests/${encodeURIComponent(id)}`);
+  }
+
+  async cancelSecretRequest(id: string): Promise<{ cancelled: boolean }> {
+    return this.sendJson('DELETE', `/agent/vault/secret-requests/${encodeURIComponent(id)}`);
+  }
+
   /** End this agent's approvals according to the owner's setting. */
   async agentDone(): Promise<{ ended: number; setting: 'end' | 'keep' }> {
     return this.postJson('/agent/vault/done', {});
@@ -392,6 +416,11 @@ export class AgentVaultAPI {
   }
 
   /** Read setup and configuration without spending an approval or resolving the value. */
+  /** Settings → Tools: this account's switches (SPEC-step1). Names and on/off only. */
+  async toolSettings(): Promise<{ tools?: unknown }> {
+    return await this.fetchJson(`/agent/vault/tools`);
+  }
+
   /** Is this agent's admin access to one key still on? Never returns a value. */
   async adminAccessStatus(id: string): Promise<{ admin: boolean; open: boolean; until: string | null }> {
     return await this.fetchJson(`/agent/vault/admin-access/${id}`);
@@ -443,9 +472,18 @@ export class AgentVaultAPI {
         : undefined;
       if (!requestId) throw err;
       const adminKey = String(err?.message ?? '').includes(ADMIN_ACCESS_REQUIRED);
-      const outcome = await this.waitForTier2Outcome(requestId);
+      const outcome = adminKey ? await this.holdForAdminWindow(requestId, id) : await this.waitForTier2Outcome(requestId);
       if (outcome !== 'approved' && adminKey) {
-        throw Object.assign(new Error(adminAccessRequiredMessage(await this.quotedNameOf(id), requestId)), {
+        const name = await this.quotedNameOf(id);
+        const text = outcome === 'declined'
+          ? `${ADMIN_ACCESS_REQUIRED}: your owner declined admin access${name ? ` for ${name}` : ''}. Nothing was run. `
+            + 'Use the everyday key, or ask your owner before trying again.'
+          : outcome === 'unanswered'
+            ? `${ADMIN_ACCESS_REQUIRED}: this call waited ${Math.round(adminHold.ms / 60_000)} minutes for your owner to open `
+              + `admin access${name ? ` for ${name}` : ''}, and it was not opened. Nothing was run. Your request (${requestId}) `
+              + 'is still waiting in their vault; calling again waits on that same request and does not ask a second time.'
+            : adminAccessRequiredMessage(name, requestId);
+        throw Object.assign(new Error(text), {
           code: ADMIN_ACCESS_REQUIRED, request_id: requestId,
         });
       }
@@ -482,6 +520,43 @@ export class AgentVaultAPI {
     } catch {
       return undefined;
     }
+  }
+
+  /**
+   * Part D: wait for admin access to open, by EITHER path: the owner approves this request, or
+   * opens admin access for this key from the vault (another approval row; the request itself then
+   * stays pending). One poll every few seconds, no new request: the server reuses the pending one.
+   */
+  async holdForAdminWindow(requestId: string, entryId: string): Promise<ApprovalOutcome> {
+    const deadline = Date.now() + adminHold.ms;
+    while (Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, Math.min(adminHold.everyMs, Math.max(0, deadline - Date.now()))));
+      // Every answer is checked against the deadline as it arrives (review C/D r1 F2): a slow
+      // network must not stretch the hold past what the agent was told.
+      try {
+        const res = await this.fetchJson<{ status: string }>(`/agent/vault/tier2-requests/${requestId}`);
+        if (res.status === 'denied') return 'declined';
+        if (res.status === 'expired') {
+          // The request lapsed, but the owner may have opened admin access from the key's page
+          // (review C/D r2 F2): that still counts, within the hold.
+          try {
+            const open = (await this.adminAccessStatus(entryId)).open;
+            if (open && Date.now() <= deadline) return 'approved';
+          } catch { /* fall through */ }
+          return 'expired';
+        }
+        if (Date.now() > deadline) break;
+        if (res.status === 'approved') return 'approved';
+      } catch { /* transient: keep holding */ }
+      if (Date.now() > deadline) break;
+      try {
+        const open = (await this.adminAccessStatus(entryId)).open;
+        if (Date.now() > deadline) break;
+        if (open) return 'approved';
+      } catch { /* transient: keep holding */ }
+    }
+    await this.reportUnanswered(requestId);
+    return 'unanswered';
   }
 
   async waitForTier2Approval(requestId: string): Promise<boolean> {

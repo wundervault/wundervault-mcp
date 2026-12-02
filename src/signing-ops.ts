@@ -72,6 +72,8 @@ async function ownerApproval(d: Deps, a: {
   pendingKey?: string;
   /** R11: sent with the ask, outside the sealed detail, so the server can open one read per value. */
   bundle?: string[];
+  /** How long THIS ask waits for the owner (Part C: a new SSH server waits longer). */
+  waitMs?: number;
 }): Promise<{ ok: true; addPayee: boolean; requestId: string } | OpError> {
   const pendingKey = a.pendingKey ?? a.commit;
   // One ask at a time for the same operation (review r3 F1): two calls that both found no note
@@ -131,7 +133,7 @@ async function ownerApproval(d: Deps, a: {
   });
   if (typeof asked !== 'string') return asked;
   const requestId = asked;
-  const res = await d.api.waitForOwnerApproval(requestId, d.approvalWaitMs ?? 90_000);
+  const res = await d.api.waitForOwnerApproval(requestId, a.waitMs ?? d.approvalWaitMs ?? 90_000);
   if (res.status === 'pending') {
     return err('The owner has been asked and has not answered yet. Nothing was signed. Call again with '
       + 'the same request to keep waiting — it will not ask the owner a second time.', 'WAITING');
@@ -428,6 +430,8 @@ export async function approveStamp(d: Deps, args: {
   bundle?: string[];
   /** Told the approved request's id once it is spent, so the caller can spend the bundle's reads. */
   onApproved?: (requestId: string) => void;
+  /** Part C: wait this long for the owner instead of the default. */
+  waitMs?: number;
 }): Promise<OpError | null> {
   const pol = readPolicy({ ciphertext: args.s.policy_ciphertext, nonce: args.s.policy_nonce, vaultKey: args.vaultKey, entryId: args.entryId, kind: 'stamped' });
   if (!pol.ok) return err(`Refused: this secret's settings could not be used (${pol.reason}). Nothing was sent.`, 'BAD_POLICY');
@@ -445,6 +449,7 @@ export async function approveStamp(d: Deps, args: {
       sealed: args.s.vault_locked === true ? { agentId: args.s.agent_id!, name: args.s.name! } : undefined,
       detail: { ...fields, recipe: args.recipe, summary: args.summary, purpose: args.purpose.slice(0, 200) },
       bundle: args.bundle,
+      ...(args.waitMs !== undefined ? { waitMs: args.waitMs } : {}),
     });
     if ('error' in approval) return approval;
     args.onApproved?.(approval.requestId);

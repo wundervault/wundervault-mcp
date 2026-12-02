@@ -39,6 +39,7 @@
  * destination log; the server hears it only for a tier-2 web call, on the approval the
  * owner is being asked to make (see `call`).
  */
+import { ToolSwitches } from './tool-switches.js';
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -48,7 +49,7 @@ import { signerFromIdentity, type BrokerSigner } from './broker-sign.js';
 import { decryptSecretContent, loadEncryptionKey } from './crypto.js';
 import {
   modeAllowsSshBroker, modeAllowsHttpBroker, wrongModeMessage,
-  loadOpenSshEd25519, startAgent, checkSshDestination, runSshWithAgent, type AgentHandle, type BrokeredOp,
+  loadOpenSshEd25519, startAgent, checkSshDestination, hostOf as hostOfDestination, runSshWithAgent, type AgentHandle, type BrokeredOp,
 } from './ssh-agent.js';
 import {
   normalizeSshTarget, scanHostKey, isSshHostKey, sshHostRecipe, sshHostSha,
@@ -143,6 +144,7 @@ function coerceCfg(raw: unknown): Record<string, unknown> {
  */
 export class BrokerOps {
   private api: AgentVaultAPI;
+  private switches: ToolSwitches;
   private readonly recipes: NewKeyRecipes;
   private readonly outbox: NewKeyOutbox;
   /** BUILD 2: this machine's payment record, policy versions and used approvals. */
@@ -187,7 +189,13 @@ export class BrokerOps {
    * definition): an everyday, runs-without-asking SSH key only. A 3 AM run cannot wait for a passkey,
    * and an admin key is for owner-approved windows, never a schedule.
    */
+  /** Settings → Tools (SPEC-step1 P3): is this tool switched on for this account? */
+  async toolOn(tool: string): Promise<boolean> {
+    return await this.switches.isOn(tool);
+  }
+
   async jobKeyCheck(entryId: string): Promise<{ ok: true } | { ok: false; reason: string }> {
+    if (!(await this.toolOn('vault_jobs'))) return { ok: false, reason: 'scheduled jobs are turned off in Settings → Tools' };
     let s;
     try { s = await this.api.getSecretMeta(entryId); } catch (e) {
       return { ok: false, reason: `the key could not be read (${firstLine((e as Error).message ?? String(e))})` };
@@ -293,6 +301,7 @@ export class BrokerOps {
     this.outbox = new NewKeyOutbox(opts.outboxDir ?? path.join(systemRoot(), 'new-key-outbox'));
     const pins = SetupPins.shared(opts.pinsPath ?? path.join(systemRoot(), 'setup-pins.json'));
     this.api = new AgentVaultAPI(apiKey, loadEncryptionKey(encKeyB64), vaultUrl, signer, pins);
+    this.switches = new ToolSwitches(() => this.api.toolSettings());
     this.state = state;
     this.keyscan = opts.keyscan ?? scanHostKey;
   }
@@ -1515,6 +1524,56 @@ export class BrokerOps {
     }
   }
 
+  // ── vault_request_secret (SPEC-agent-asks-release B2) ─────────────────────
+  /**
+   * The broker only relays: the agent's own process made the key pair, and only it can open the
+   * answer. The broker sees a label, a reason, a public key and a sealed blob, never the value.
+   */
+  async secretRequest(action: 'create' | 'check' | 'cancel', args: Record<string, unknown>): Promise<Record<string, unknown> | OpError> {
+    const id = typeof args.id === 'string' && /^[A-Za-z0-9_-]{22,64}$/.test(args.id) ? args.id : '';
+    if (!id) return err('Refused: a request id is 22 to 64 letters, digits, - or _.', 'BAD_REQUEST');
+    const rec: ActivityRecord = {
+      kind: 'save', outcome: 'refused', agent: this.agentName,
+      reason: action === 'create' ? `asked the owner to type: ${String(args.label ?? '').slice(0, 80)}` : `request ${action}`,
+      extra: { secret_request: action },
+    };
+    try {
+      let r: Record<string, unknown> | OpError;
+      try {
+        if (action === 'create') {
+          r = await this.api.createSecretRequest({
+            id, label: String(args.label ?? ''), why: String(args.why ?? ''), public_key: String(args.public_key ?? ''),
+            ...(Number.isInteger(args.delete_after_minutes) ? { delete_after_minutes: args.delete_after_minutes as number } : {}),
+          });
+          r = { ...r, vault_url: this.api.vaultUrl };
+          rec.outcome = 'sent';
+        } else if (action === 'check') {
+          r = await this.api.checkSecretRequest(id);
+          // Only the collect is worth a line; polling is not.
+          if (r.state !== 'answered') return r;
+          rec.outcome = 'sent';
+          rec.reason = 'collected the value the owner typed (sealed; the helper cannot open it)';
+        } else {
+          r = await this.api.cancelSecretRequest(id);
+          rec.outcome = 'sent';
+        }
+      } catch (e) {
+        const st = (e as { status?: number }).status;
+        const body = (e as { body?: { detail?: unknown } }).body;
+        const detail = body && typeof body.detail === 'object' && body.detail
+          ? String((body.detail as { message?: unknown }).message ?? '') : '';
+        if (st === 404) r = err('That request is not known to the vault (it may belong to an older session).', 'NOT_FOUND');
+        else if (st === 409) r = err(detail || 'Refused: too many requests are already waiting for the owner.', 'TOO_MANY_WAITING');
+        else if (st === 422) r = err('Refused: the label or reason is not plain text of the right length.', 'BAD_REQUEST');
+        else r = err('The vault could not be reached. Nothing was asked.', 'VAULT_UNREACHABLE');
+      }
+      finish(rec, r);
+      return r;
+    } finally {
+      this.record(rec);
+    }
+  }
+
   // ── vault_save_secret (SPEC-save-from-agent) ──────────────────────────────
   /**
    * A value the agent's own process read (a file, a command's output, or text it was given)
@@ -1833,6 +1892,9 @@ export class BrokerOps {
       );
     }
 
+    // One budget for the whole call (review C/D r1 B1): an admin hold and a server ask in a row must
+    // both fit inside the socket deadlines (client 390 s, broker 420 s).
+    const callStarted = Date.now();
     let s;
     try {
       s = await this.api.getSecret(entryId);
@@ -1862,9 +1924,21 @@ export class BrokerOps {
     let vaultKey: Uint8Array | undefined;
     let pin: { target: NonNullable<ReturnType<typeof normalizeSshTarget>>; hostKey: string } | undefined;
     const setup = s.setup as unknown as { ask?: unknown; delivery?: unknown } | undefined;
+    // SPEC-agent-asks-release Part C: a key saved WITH a server list, asked to connect to a server
+    // that is not on it (ssh or git only), asks the owner instead of refusing: the same pinned,
+    // host-key-checked approval as a key set to ask on first use. Approved servers are kept in the
+    // key's sealed settings, so the next connection goes straight through; a changed identity at
+    // an approved address is refused without asking. The list itself is never widened here.
+    const listedHosts = (() => {
+      const cfg = coerceCfg(s.exec_config) as { ssh_hosts?: unknown };
+      return Array.isArray(cfg.ssh_hosts) ? cfg.ssh_hosts.map(String) : [];
+    })();
+    const offList = !(setup?.ask === true && setup.delivery === 'ssh') && listedHosts.length > 0
+      && (op?.kind === 'ssh' || op?.kind === 'git') && !checkSshDestination(op, listedHosts).ok
+      && notListedOnly(op, listedHosts);
     // This must precede the legacy allowlist check, which refuses an empty ssh_hosts.
-    // Only the sealed setup can opt an entry into first-use approval.
-    if (setup?.ask === true && setup.delivery === 'ssh') {
+    // Only the sealed setup (or Part C, above) can opt an entry into approval.
+    if ((setup?.ask === true && setup.delivery === 'ssh') || offList) {
       if (op?.kind !== 'ssh' && op?.kind !== 'git') {
         return err('Refused: SSH keys set to ask on first use support SSH and git, not rsync.', 'BAD_REQUEST');
       }
@@ -1927,6 +2001,13 @@ export class BrokerOps {
       if (!approved && args.noAsk) {
         return err('Refused: this server is not approved for this key yet. Approve it once (connect with an agent and approve it), then the job can run. No signing session was opened.', 'HOST_NOT_APPROVED');
       }
+      // Part C: what the owner is shown says it is NOT one of the key's servers.
+      const summary = offList
+        ? `${s.name ? `"${s.name}"` : 'This key'} is saved for ${listedHosts.slice(0, 20).join(', ')}`
+          + `${listedHosts.length > 20 ? ` and ${listedHosts.length - 20} more` : ''}. `
+          + `An agent asks to also sign in to ${target.user}@${target.host}${target.port === 22 ? '' : ` (port ${target.port})`}. `
+          + `Server identity ${hostFingerprint(scanned)}. Connect once, or add it to this key's servers.`
+        : describeSshHost(target, scanned);
       if (!approved) {
         rec.approval = 'asked';
         // approveStamp's existing lookup is origin-based. SSH approvals are checked above;
@@ -1934,13 +2015,20 @@ export class BrokerOps {
         const refused = await approveStamp(this.deps(), {
           entryId, s, vaultKey, origin: `ssh://${auditedHost}`,
           recipe: sshHostRecipe(target, scanned), recipeSha,
-          summary: describeSshHost(target, scanned), purpose,
+          summary, purpose,
+          // Part C / acceptance 7: wait up to 5 minutes for the owner, but never past the call's
+          // budget; what is left over answers WAITING ("call again; it will not ask twice").
+          waitMs: sshAskWaitMs(Date.now() - callStarted),
         });
         if (refused) {
           rec.approval = 'not_approved';
           return refused;
         }
         rec.approval = 'approved';
+        // The owner may have spent the admin window on this question (review C/D r2 B2).
+        if (adminUntilMs !== undefined && adminUntilMs <= Date.now() + 5_000) {
+          return err(adminAccessRequiredMessage(s.name ? `"${s.name}"` : undefined), ADMIN_ACCESS_REQUIRED);
+        }
       } else {
         rec.approval = 'none';
       }
@@ -2208,3 +2296,29 @@ function sessionRef(sessionId: string): string {
 function randomId(): string {
   return randomBytes(16).toString('hex');
 }
+
+/**
+ * Part C: true when the ONLY reason checkSshDestination refuses is that a host is not on the list
+ * (so a badly formed request is still refused as before, and never turned into a question).
+ */
+function notListedOnly(op: BrokeredOp, listed: string[]): boolean {
+  const hosts: string[] = [];
+  if (op.kind === 'git') {
+    for (const u of Array.isArray(op.urls) ? op.urls : []) {
+      const p = typeof u === 'string' ? parseGitSshUrl(u) : null;
+      if (p && p.ok) hosts.push(p.host);
+    }
+  } else if (op.kind === 'ssh') {
+    hosts.push(hostOfDestination(op.destination));
+  }
+  return hosts.length > 0 && checkSshDestination(op, [...listed, ...hosts]).ok;
+}
+
+/** Part C: how long an SSH server ask may wait, given how much of the call's budget is used. */
+// budgetMs + one 5 s poll + the session set-up stays under the client's 390 s (review C/D r2 F1):
+// no floor may push past it, so a call with nothing left asks and answers WAITING at once.
+export const SSH_ASK = { maxMs: 5 * 60_000, budgetMs: 375_000, minMs: 1 };
+export function sshAskWaitMs(usedMs: number): number {
+  return Math.max(SSH_ASK.minMs, Math.min(SSH_ASK.maxMs, SSH_ASK.budgetMs - usedMs));
+}
+

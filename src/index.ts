@@ -176,8 +176,14 @@ if (!claim.ok) {
 async function serveVault(): Promise<void> {
 
 process.on('exit', releaseCredential);
-process.on('SIGINT', () => { releaseCredential(); process.exit(0); });
-process.on('SIGTERM', () => { releaseCredential(); process.exit(0); });
+// Requests for the owner to type a value can only be opened by this process: withdraw them on the
+// way out (bounded), so the owner is not left a request nobody can receive (review r1 blind spot B1).
+const leave = () => {
+  releaseCredential();
+  import('./secret-request.js').then((m) => m.withdrawAll()).finally(() => process.exit(0));
+};
+process.on('SIGINT', leave);
+process.on('SIGTERM', leave);
 
 // Exit when the host closes stdin (MCP client disconnected / session ended).
 // NOTE: do NOT call process.stdin.resume() here. Resuming puts stdin in
@@ -185,7 +191,7 @@ process.on('SIGTERM', () => { releaseCredential(); process.exit(0); });
 // sends in that window (notably the `initialize` handshake) are read and
 // discarded, so the transport never sees them and tools never register.
 // StdioServerTransport manages the stream itself once connected.
-process.stdin.on('end', () => { releaseCredential(); process.exit(0); });
+process.stdin.on('end', leave);
 
 // Attach the transport FIRST so the client handshake is never lost. The
 // CIP-024 version self-check runs in the background and only hard-stops on a

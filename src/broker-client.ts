@@ -20,8 +20,13 @@ import {
   BrokerNotAuthentic, type Endpoint,
 } from './endpoint.js';
 
-/** Long enough for a brokered HTTP call (30s upstream) and a tier-2 wait (~90s). */
-const RPC_TIMEOUT_MS = 150_000;
+/**
+ * Long enough for a brokered HTTP call (30s upstream), a tier-2 wait (~90s), and an admin-key call
+ * HELD until the owner opens admin access (5 min, Part D of SPEC-agent-asks-release), plus margin.
+ * Shorter than the broker's own absolute deadline (agent.ts), so the broker never works on for a
+ * caller that already gave up.
+ */
+const RPC_TIMEOUT_MS = 390_000;
 const MAX_REPLY_BYTES = 8 * 1024 * 1024;
 
 export class BrokerUnavailable extends Error {}

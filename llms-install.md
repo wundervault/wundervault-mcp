@@ -127,5 +127,11 @@ All 5 tools return canned `[DEMO MODE]` responses. Never use demo mode for real 
   waiting. Calling a different destination asks the user again.
 - Never ask the user to paste a secret, a claim code or a setup link into your chat, and don't
   accept one if they offer. They enter the claim code at the helper app's prompt themselves.
+  If you truly need a value yourself (an installer's password), use `vault_request_secret` when the
+  owner has turned it on; the value arrives in a file that deletes itself.
+- A call with an admin key, or to a server not yet on a key's list, asks the user and waits for
+  them. Don't ask them to tell you "done".
+- Your owner chooses your tools in Settings → Agent tools. A tool you aren't shown is switched
+  off; ask them if you need it. `vault_help` gives any tool's full instructions.
 - Full tool reference: https://wundervault.com/mcp · Every known limit:
   https://wundervault.com/limitations
