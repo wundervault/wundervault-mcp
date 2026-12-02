@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { checkValueCommitment, openSetup } from './setup-seal.js';
 import { setupProblem } from './parts.js';
+import { sshLoginsOf } from './ssh-logins.js';
 import type { SetupPins } from './setup-seal.js';
 import type { SecretResponse, SecretsResponse, VaultEntry } from './types.js';
 
@@ -158,6 +159,12 @@ export async function resolveEntry<T extends EntryResponse>(
         ...(resp.admin_access === true ? { admin_access: true } : {}),
       };
       if (nonEmptyObject(setup.operations)) listed.operations = Object.keys(setup.operations);
+      // Everyday hint (2.9.0): the logins this key is set up for, from its own sealed setup, so the
+      // agent's list can say `as wv-agent@host`. Built here, on the owner's side; never sent anywhere.
+      if (setup.delivery === 'ssh' && Array.isArray(setup.ssh_hosts)) {
+        const logins = sshLoginsOf(setup.ssh_hosts.map(String));
+        if (logins.length) listed.ssh_logins = logins;
+      }
       return { ok: true, entry: listed as unknown as T };
     }
     return { ok: true, entry: view as unknown as T };

@@ -4,6 +4,19 @@ Changes to `@wundervault/mcp-server`: the MCP server, the broker (`wundervault-a
 installers. The full history, with the website's changes beside it, is at
 <https://wundervault.com/changelog>.
 
+## [2.9.0] — unreleased
+
+Agents use the right login for each SSH key.
+
+### New
+
+- **`vault_entries_list` shows each SSH key's login** (`as wv-agent@203.0.113.7`) when the key's servers are
+  saved with one, and for an admin key, which everyday key to use for reading on the same server.
+- **A key set up for a login refuses any other before connecting**, and says which login to use. Keys whose
+  servers are saved without a login behave exactly as before.
+- **A refused sign-in explains itself**: "Permission denied (publickey)" adds a line saying to use the
+  destination shown in the list, since the everyday and admin keys usually log in as different users.
+
 ## [2.8.0] — 2026-12-02
 
 Update from the vault: Computers › Update now. Needs the site's 1.10.0 vault for the new switches.

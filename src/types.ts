@@ -8,6 +8,8 @@ export interface VaultEntry {
   entry_mode?: string;
   /** Ids of the signed operations the entry offers. */
   operations?: string[];
+  /** SSH keys (2.9.0): the user@host logins in the key's sealed setup, added by the broker for the list. */
+  ssh_logins?: string[];
   agent_id?: string;
   rev?: number;
   setup_ciphertext?: string;
