@@ -533,3 +533,38 @@ describe('Part C review r2', () => {
     expect(summary).toContain('and 2 more');
   });
 });
+
+// ── 2.9.0 everyday hint (SPEC-everyday-hint v3, A5): a key set up for a login ────────────────
+describe('A5: a wrong login on one of the key\'s own servers is refused, never asked', () => {
+  const pinned = (entry: { exec_config?: unknown }) => {
+    entry.exec_config = JSON.stringify({ delivery: 'ssh', ssh_hosts: ['example.com', 'debian@example.com'] });
+  };
+
+  it('opc@ on a server set up for debian@ is refused before any scan or question', async () => {
+    const { ops, keyscan, entry } = broker(undefined, true);
+    pinned(entry);
+    const r = await open(ops, 'opc@example.com');
+    if (!('error' in r)) throw new Error('a wrong login opened a session');
+    expect(r.code).toBe('HOST_NOT_ALLOWED');
+    expect(r.error).toBe('Refused: this key is set up for debian@example.com; you connected as opc@example.com.');
+    expect(approveStamp).not.toHaveBeenCalled();
+    expect(keyscan).not.toHaveBeenCalled();
+    expectNoSession();
+  });
+
+  it('the right login connects as before (no scan, no ask)', async () => {
+    const { ops, keyscan, entry } = broker(undefined, true);
+    pinned(entry);
+    const r = await open(ops, 'debian@example.com');
+    if ('error' in r) throw new Error(JSON.stringify(r));
+    expect(keyscan).not.toHaveBeenCalled();
+    expect(approveStamp).not.toHaveBeenCalled();
+  });
+
+  it('a server NOT on the list still asks the owner (Part C unchanged)', async () => {
+    const { ops, entry } = broker(undefined, true);
+    pinned(entry);
+    expect(await open(ops, 'deploy@203.0.113.7')).toEqual(DENIED);
+    expect(approveStamp).toHaveBeenCalledTimes(1);
+  });
+});
