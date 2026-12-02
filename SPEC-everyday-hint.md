@@ -99,3 +99,9 @@ A8. Nothing new reaches the site: assert the fake server received no request bod
     value during list/exec (two-user: a second agent's entries never appear in the first's partner line).
 A9. Docs/version: help text contains the destination sentence; CHANGELOG 2.9.0 entry; version 2.9.0 everywhere the
     release check looks.
+
+### Clarifications after review round 2 (2026-12-02)
+- H1: the SITE writes hosts lower-cased. The helper's host allowlist check stays exact (as in 2.8.0, fails closed on
+  case); only the login lookup ignores case, so case can never get past a login.
+- Site part requirement (from r2 B1): write `user@host` ONLY for the admin key and its everyday key(s). Emergency and
+  job keys keep host-only entries, so the list never offers them "for reads".
