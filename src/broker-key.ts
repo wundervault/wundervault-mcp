@@ -22,6 +22,7 @@
  * new credentials TO THAT PUBLIC KEY, and what the owner carries from the browser to the
  * terminal is a claim code — which names a blob and decrypts nothing. An agent reading
  * the whole screen and the whole command line learns a public key and a claim code.
+ * Hybrid v2 adds an ML-KEM-768 key, bound to that P-256 identity by its signature.
  *
  * WHY P-256 AND NOT X25519
  *
@@ -42,12 +43,17 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { ml_kem768 } from '@noble/post-quantum/ml-kem.js';
 import { systemRoot, ensureSystemRoot } from './paths.js';
 
 const CURVE = 'prime256v1';
 
 export function brokerKeyPath(): string {
   return process.env.WUNDERVAULT_BROKER_KEY || path.join(systemRoot(), 'broker-key.pem');
+}
+
+export function brokerKemSeedPath(): string {
+  return process.env.WUNDERVAULT_BROKER_KEM_SEED || path.join(path.dirname(brokerKeyPath()), 'broker-kem.seed');
 }
 
 export interface BrokerIdentity {
@@ -142,6 +148,82 @@ export function loadOrCreateIdentity(): BrokerIdentity {
   return { privateKeyPem, publicKeyB64, fingerprint: fingerprintOf(publicKeyB64) };
 }
 
+/** Read the ML-KEM seed, or make one. Only the seed is stored; the public half is derived. */
+export function loadOrCreateKem(opts: { create?: boolean } = {}): { seed: Uint8Array; publicKey: Uint8Array } {
+  const create = opts.create ?? true;
+  ensureSystemRoot();
+  const p = brokerKemSeedPath();
+  let st: fs.Stats;
+  try {
+    // lstat also finds dangling links: they must not be mistaken for a missing seed.
+    st = fs.lstatSync(p);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+    // Opening a blob never makes a new seed (review r1 B1): a fresh seed cannot open what was
+    // sealed to the old one, and would quietly differ from the key the vault holds.
+    if (!create) {
+      throw new Error(`${p} is missing, so this computer cannot open keys sealed to it. `
+        + `Restart the helper app (it makes and publishes a new key), then repair the agent.`);
+    }
+    const seed = crypto.randomBytes(64);
+    // Written whole to a private temp name, then hard-linked into place (review r2 F1): another
+    // process can never see the seed file half-written, and link() fails EEXIST if someone else
+    // got there first, in which case theirs is used.
+    const tmp = `${p}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+    try {
+      fs.writeFileSync(tmp, seed.toString('base64'), { mode: 0o600, flag: 'wx' });
+      fs.chmodSync(tmp, 0o600);
+      fs.linkSync(tmp, p);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+    } finally {
+      seed.fill(0);
+      try { fs.unlinkSync(tmp); } catch { /* not created, or already gone */ }
+    }
+    return loadOrCreateKem(opts);
+  }
+  if (st.isSymbolicLink()) {
+    throw new Error(
+      `${p} is a symlink. The broker's private KEM seed must be a real file in a directory `
+      + `only the broker can open; a link can be repointed by whoever can write the link.`);
+  }
+  if (!st.isFile()) {
+    throw new Error(`${p} is not a regular file.`);
+  }
+  // As with the PEM, Windows relies on the state directory's ACL rather than POSIX modes.
+  if (process.platform !== 'win32' && (st.mode & 0o077) !== 0) {
+    throw new Error(
+      `${p} is mode ${(st.mode & 0o777).toString(8)}, which is readable beyond its owner. `
+      + `That seed is what every hybrid sealed credential on this machine depends on. `
+      + `Fix it with: chmod 600 ${p}`);
+  }
+  const text = fs.readFileSync(p, 'utf8').trim();
+  const seed = Buffer.from(text, 'base64');
+  if (seed.length !== 64 || seed.toString('base64') !== text) {
+    seed.fill(0);
+    throw new Error(`${p} must contain base64 of exactly 64 seed bytes.`);
+  }
+  const { publicKey, secretKey } = ml_kem768.keygen(seed);
+  secretKey.fill(0);
+  return { seed, publicKey };
+}
+
+/** Bind the ML-KEM public half to the P-256 identity the owner paired. */
+export function kemBinding(): { kem_public_key: string; kem_sig: string } {
+  const identity = loadOrCreateIdentity();
+  const { seed, publicKey } = loadOrCreateKem();
+  try {
+    const message = Buffer.concat([Buffer.from('wundervault-broker-kem-v1\0', 'utf8'), Buffer.from(publicKey)]);
+    const sig = crypto.sign('sha256', message, {
+      key: identity.privateKeyPem,
+      dsaEncoding: 'ieee-p1363',
+    });
+    return { kem_public_key: Buffer.from(publicKey).toString('base64'), kem_sig: sig.toString('base64') };
+  } finally {
+    seed.fill(0);
+  }
+}
+
 /** True when this machine has an identity. Does not create one. */
 export function hasIdentity(): boolean {
   try { return fs.existsSync(brokerKeyPath()); } catch { return false; }
@@ -152,16 +234,66 @@ export function hasIdentity(): boolean {
  *
  * Layout, fixed and checked rather than inferred from lengths at use time:
  *
- *   ephemeral SPKI (91 bytes, DER) || nonce (12) || ciphertext || GCM tag (16)
+ *   v2: WVB2 || u16be SPKI length || ephemeral SPKI || kem_ct (1088) ||
+ *       nonce (12) || ciphertext || GCM tag (16)
+ *   v1: ephemeral SPKI (91 bytes, DER) || nonce (12) || ciphertext || GCM tag (16)
  *
- * The SPKI length is not hardcoded — it is read from the DER header — because a
+ * The v1 SPKI length is not hardcoded — it is read from the DER header — because a
  * hardcoded 91 would break silently the day a browser emits a different-but-valid
  * encoding, and "silently" here means an enrolment that cannot complete with no useful
  * error.
  */
-export function openBrokerBlob(privateKeyPem: string, blobB64: string): Buffer {
+export function openBrokerBlob(privateKeyPem: string, blobB64: string, kemSeed?: Uint8Array): Buffer {
   const blob = Buffer.from(blobB64, 'base64');
   if (blob.length < 4) throw new Error('The broker blob is truncated.');
+  if (blob.subarray(0, 4).equals(Buffer.from('WVB2', 'ascii'))) {
+    if (blob.length < 6) throw new Error('The broker blob is truncated.');
+    const spkiLen = blob.readUInt16BE(4);
+    if (spkiLen === 0 || blob.length < 6 + spkiLen + 1088 + 12 + 16) {
+      throw new Error('The broker blob is truncated.');
+    }
+    const ephemeralSpki = blob.subarray(6, 6 + spkiLen);
+    const kemCt = blob.subarray(6 + spkiLen, 6 + spkiLen + 1088);
+    const nonce = blob.subarray(6 + spkiLen + 1088, 6 + spkiLen + 1088 + 12);
+    const body = blob.subarray(6 + spkiLen + 1088 + 12);
+    const ephemeral = crypto.createPublicKey({ key: ephemeralSpki, format: 'der', type: 'spki' });
+    const privateKey = crypto.createPrivateKey(privateKeyPem);
+    if (ephemeral.asymmetricKeyType !== 'ec' || ephemeral.asymmetricKeyDetails?.namedCurve !== CURVE
+        || privateKey.asymmetricKeyType !== 'ec' || privateKey.asymmetricKeyDetails?.namedCurve !== CURVE
+        || !ephemeral.export({ type: 'spki', format: 'der' }).equals(ephemeralSpki)) {
+      throw new Error('The broker blob has an invalid P-256 public key.');
+    }
+    const brokerSpki = crypto.createPublicKey(privateKey).export({ type: 'spki', format: 'der' });
+    const seed = kemSeed ?? loadOrCreateKem({ create: false }).seed;
+    let secretKey: Uint8Array | undefined;
+    let ssKem: Uint8Array | undefined;
+    let ssEc: Buffer | undefined;
+    let ikm: Buffer | undefined;
+    let key: Buffer | undefined;
+    try {
+      if (seed.length !== 64) throw new Error('The broker KEM seed must be exactly 64 bytes.');
+      const kem = ml_kem768.keygen(seed);
+      secretKey = kem.secretKey;
+      ssKem = ml_kem768.decapsulate(kemCt, secretKey);
+      ssEc = crypto.diffieHellman({ privateKey, publicKey: ephemeral });
+      const th = crypto.createHash('sha256')
+        .update(kemCt).update(ephemeralSpki).update(kem.publicKey).update(brokerSpki).digest();
+      const info = Buffer.from('wundervault-broker-blob-v2', 'utf8');
+      ikm = Buffer.concat([Buffer.from(ssKem), ssEc]);
+      key = Buffer.from(crypto.hkdfSync('sha256', ikm, Buffer.alloc(0), Buffer.concat([info, th]), 32));
+      const d = crypto.createDecipheriv('aes-256-gcm', key, nonce);
+      d.setAAD(info);
+      d.setAuthTag(body.subarray(body.length - 16));
+      return Buffer.concat([d.update(body.subarray(0, body.length - 16)), d.final()]);
+    } finally {
+      secretKey?.fill(0);
+      ssKem?.fill(0);
+      ssEc?.fill(0);
+      ikm?.fill(0);
+      key?.fill(0);
+      if (kemSeed === undefined) seed.fill(0);
+    }
+  }
   // DER SEQUENCE: 0x30, then a length that is either short-form or 0x81/0x82 + N bytes.
   if (blob[0] !== 0x30) throw new Error('The broker blob does not start with a public key.');
   let spkiLen: number;

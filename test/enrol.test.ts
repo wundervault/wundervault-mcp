@@ -216,7 +216,8 @@ describe('one enrolment per connection', () => {
     const blob = makeBlob({ api_key: 'k', encryption_key: 'e' });
     let gets = 0;
     await startServer({ tok1: { name: 'Byte', blob } });
-    server.on('request', (req) => { if (!/burn/.test(String(req.url))) gets++; });
+    // The daemon also publishes its ML-KEM key at start (SPEC-post-quantum A): not an enrol request.
+    server.on('request', (req) => { if (!/burn|\/api\/broker\/kem-key/.test(String(req.url))) gets++; });
     daemon = await freshDaemon();
 
     const c = net.createConnection(mgmt());

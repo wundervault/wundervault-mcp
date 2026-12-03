@@ -1,0 +1,5 @@
+{"round": 32, "decisions": [
+ {"id": "F1", "action": "fixed", "claim": "concurrent seed creation can expose an empty file", "reason": "Confirmed. The seed is now written whole to a private temp file, then hard-linked into place (link fails EEXIST if another process won; theirs is used). The temp file is always removed. Hard links work on Windows NTFS too."},
+ {"id": "B1", "action": "rejected", "claim": "old site pair-request may 422 on the new kem fields", "reason": "Verified: the old /api/broker/pair-request takes `payload: dict` and reads named keys, so extra keys are ignored. Pairing works helper-first."},
+ {"id": "B2", "action": "rejected", "claim": "publication may hang without a timeout", "reason": "Verified: pair.ts postJson uses AbortSignal.timeout(TIMEOUT)."}
+]}

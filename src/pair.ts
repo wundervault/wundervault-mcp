@@ -19,7 +19,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { loadOrCreateIdentity, fingerprintOf, type BrokerIdentity } from './broker-key.js';
+import { loadOrCreateIdentity, kemBinding, fingerprintOf, type BrokerIdentity } from './broker-key.js';
 import { allowedOrigins } from './enrol.js';
 import { systemRoot, ensureSystemRoot } from './paths.js';
 import { VERSION } from './version.js';
@@ -109,6 +109,23 @@ async function getJson(url: string): Promise<any> {
   return parsed;
 }
 
+/** Publish the signed ML-KEM key. A failure must never stop pairing or the daemon. */
+export async function publishKemKey(): Promise<boolean> {
+  try {
+    const identity = loadOrCreateIdentity();
+    await postJson(`${origin()}/api/broker/kem-key`, {
+      public_key: identity.publicKeyB64,
+      ...kemBinding(),
+    });
+    return true;
+  } catch (e) {
+    // Say why (review r1 F1): a seed file with the wrong mode or a link must be visible, not
+    // hidden behind "could not publish". The message names a file, never a key.
+    console.error(`[wundervault-agent] Publishing the hybrid encryption key failed: ${(e as Error).message}`);
+    return false;
+  }
+}
+
 /**
  * What `--pair` prints after the code and fingerprint: where in the vault to enter it, in the 1.0
  * vault's own words (Your computers, then Pair a computer). Kept here so a test can read it without
@@ -138,6 +155,7 @@ export async function startPairing(): Promise<PairStart> {
   const identity = loadOrCreateIdentity();
   const res = await postJson(`${origin()}/api/broker/pair-request`, {
     public_key: identity.publicKeyB64,
+    ...kemBinding(),
     hostname: process.env.HOSTNAME || '',
   });
   const code = String(res.code ?? '');
@@ -235,6 +253,9 @@ export async function awaitConfirmation(
         paired_at: new Date().toISOString(),
       };
       writePaired(rec);
+      if (!(await publishKemKey())) {
+        console.error('[wundervault-agent] Paired, but the hybrid encryption key could not be published. The daemon will retry.');
+      }
       return rec;
     }
     if (res?.status === 'rejected') {

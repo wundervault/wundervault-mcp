@@ -4,7 +4,25 @@ Changes to `@wundervault/mcp-server`: the MCP server, the broker (`wundervault-a
 installers. The full history, with the website's changes beside it, is at
 <https://wundervault.com/changelog>.
 
-## [2.9.0] — unreleased
+## [2.10.0] — unreleased
+
+Post-quantum sealing. Needed for vault 1.12.0.
+
+### Security
+
+- **A post-quantum key beside the pairing key.** The helper app makes an ML-KEM-768 key (FIPS 203,
+  `@noble/post-quantum` 0.7.1), stored as a 64-byte seed in `broker-kem.seed` beside `broker-key.pem`
+  with the same checks (owner-only, no links). Its public half is signed by the P-256 pairing key and
+  published to the vault after `--pair` and whenever the helper starts (retried every 30 minutes).
+- **Hybrid opening.** A key the vault sends for an agent (claim blob `WVB2`) and a value the owner types
+  for an agent are opened with both keys: P-256 ECDH and ML-KEM-768, combined through HKDF-SHA256 bound
+  to the whole exchange, then AES-256-GCM. Breaking one of the two is not enough. Older P-256-only
+  claim blobs still open.
+- **Typed values** use a one-off ML-KEM-768 key pair per request, in memory only, beside the P-256 one.
+- Opening a claim never makes a new seed: a missing seed says so and how to recover (restart, then
+  repair the agent). Seed creation is atomic.
+
+## [2.9.0] — 2026-12-02
 
 Agents use the right login for each SSH key.
 
