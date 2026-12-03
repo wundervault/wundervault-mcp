@@ -1,28 +1,18 @@
 /**
  * SPEC-agent-asks-release-2026-11-30 Part B (B1 instructions, B2 vault_request_secret, B3 pointers).
- * Acceptance checks 1, 2 (helper half), 3, 4, 5.
+ * Acceptance checks 1, 2 (helper half), 3, 4, 5; hybrid v2 checks 9 and 10 (helper half).
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, statSync, readFileSync, existsSync, readdirSync, rmSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createECDH } from 'node:crypto';
+import { ml_kem768 } from '@noble/post-quantum/ml-kem.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { SecretRequests, checkSaveTo, openAnswer, testHooks, sweepDeletes, startSweeper, stopSweeper, scheduleDelete, type KeyPair } from '../src/secret-request.js';
+import { SecretRequests, checkSaveTo, newKeyPair, openAnswer, testHooks, sweepDeletes, startSweeper, stopSweeper, scheduleDelete } from '../src/secret-request.js';
 import {
   createServer, SERVER_INSTRUCTIONS, requestSecretTool, RETIRED_VALUE_TOOLS,
 } from '../src/server.js';
-
-const VECTORS = JSON.parse(readFileSync(join(__dirname, 'fixtures', 'secret-request-vectors.json'), 'utf8')) as Array<{
-  id: string; private_key: string; value: string; ciphertext: string; eph_key: string; nonce: string;
-}>;
-
-function kpFrom(priv: string): KeyPair {
-  const ecdh = createECDH('prime256v1');
-  ecdh.setPrivateKey(Buffer.from(priv, 'base64'));
-  return { ecdh, publicKey: ecdh.getPublicKey().toString('base64') };
-}
 
 let home: string;
 let outside: string;
@@ -89,29 +79,79 @@ describe('B2: where the value may go (check 3)', () => {
   });
 });
 
-describe('B2: opening what the owner\'s browser sealed', () => {
-  it('opens vectors sealed by the site\'s own vault-secret-request.js', () => {
-    for (const v of VECTORS) {
-      const got = openAnswer(kpFrom(v.private_key), v.id, v);
-      expect(got.toString('utf8')).toBe(v.value);
+describe('B2: opening what the owner\'s browser sealed (hybrid v2)', () => {
+  it('opens independently sealed v2 values, including Unicode and padding boundaries', async () => {
+    const kp = newKeyPair();
+    const pub = Buffer.from(kp.kemPublicKey).toString('base64');
+    for (const value of ['installer-password', '秘密 🔑 café', 'x'.repeat(1020), 'y'.repeat(1021), 'z'.repeat(16 * 1024)]) {
+      const answer = await sealLikeBrowser('v2-request', kp.publicKey, pub, value);
+      expect(Buffer.from(answer.kem_ct, 'base64').length).toBe(1088);
+      const got = openAnswer(kp, 'v2-request', answer);
+      expect(got.toString('utf8')).toBe(value);
+      got.fill(0);
     }
   });
-  it('refuses a blob bound to another request id, or tampered', () => {
-    const v = VECTORS[0];
-    expect(() => openAnswer(kpFrom(v.private_key), v.id + 'x', v)).toThrow();
-    const ct = Buffer.from(v.ciphertext, 'base64'); ct[3] ^= 1;
-    expect(() => openAnswer(kpFrom(v.private_key), v.id, { ...v, ciphertext: ct.toString('base64') })).toThrow();
-    const other = createECDH('prime256v1'); other.generateKeys();
-    expect(() => openAnswer({ ecdh: other, publicKey: '' }, v.id, v)).toThrow();
+
+  it('refuses another request id and tampering with every answer field', async () => {
+    const kp = newKeyPair();
+    const answer = await sealLikeBrowser('bound-request', kp.publicKey, Buffer.from(kp.kemPublicKey).toString('base64'), 'value');
+    expect(() => openAnswer(kp, 'bound-request-x', answer)).toThrow();
+    for (const field of ['ciphertext', 'eph_key', 'nonce', 'kem_ct'] as const) {
+      const changed = Buffer.from(answer[field], 'base64');
+      changed[changed.length - 1] ^= 1;
+      expect(() => openAnswer(kp, 'bound-request', { ...answer, [field]: changed.toString('base64') })).toThrow();
+    }
+  });
+
+  it('requires the ML-KEM private half even when the P-256 half is correct (check 9)', async () => {
+    const kp = newKeyPair();
+    const other = newKeyPair();
+    const answer = await sealLikeBrowser('kem-required', kp.publicKey, Buffer.from(kp.kemPublicKey).toString('base64'), 'value');
+    expect(() => openAnswer({ ...kp, kemSecretKey: other.kemSecretKey }, 'kem-required', answer)).toThrow();
+    expect(openAnswer(kp, 'kem-required', answer).toString('utf8')).toBe('value');
+  });
+
+  it('requires the P-256 private half even when the ML-KEM half is correct', async () => {
+    const kp = newKeyPair();
+    const other = newKeyPair();
+    const answer = await sealLikeBrowser('ec-required', kp.publicKey, Buffer.from(kp.kemPublicKey).toString('base64'), 'value');
+    expect(() => openAnswer({ ...kp, ecdh: other.ecdh, publicKey: other.publicKey }, 'ec-required', answer)).toThrow();
+    expect(openAnswer(kp, 'ec-required', answer).toString('utf8')).toBe('value');
+  });
+
+  it('refuses missing, short and long ML-KEM ciphertexts rather than falling back to v1', async () => {
+    const kp = newKeyPair();
+    const answer = await sealLikeBrowser('kem-length', kp.publicKey, Buffer.from(kp.kemPublicKey).toString('base64'), 'value');
+    const { kem_ct: _kemCt, ...withoutKem } = answer;
+    expect(() => openAnswer(kp, 'kem-length', withoutKem)).toThrow(/ML-KEM ciphertext/);
+    for (const n of [0, 1087, 1089]) {
+      expect(() => openAnswer(kp, 'kem-length', { ...answer, kem_ct: Buffer.alloc(n).toString('base64') }))
+        .toThrow(/ML-KEM ciphertext/);
+    }
+  });
+
+  it('refuses malformed ephemeral keys, nonces and truncated ciphertexts', async () => {
+    const kp = newKeyPair();
+    const answer = await sealLikeBrowser('bad-fields', kp.publicKey, Buffer.from(kp.kemPublicKey).toString('base64'), 'value');
+    for (const n of [0, 33, 64, 66]) {
+      expect(() => openAnswer(kp, 'bad-fields', { ...answer, eph_key: Buffer.alloc(n).toString('base64') })).toThrow();
+    }
+    for (const n of [0, 11, 13]) {
+      expect(() => openAnswer(kp, 'bad-fields', { ...answer, nonce: Buffer.alloc(n).toString('base64') })).toThrow();
+    }
+    expect(() => openAnswer(kp, 'bad-fields', { ...answer, ciphertext: Buffer.alloc(19).toString('base64') })).toThrow();
   });
 });
 
-/** A fake broker+vault: holds one request and answers it with a vector sealed by the site's code. */
+/** A fake broker+vault: holds one request and returns its sealed answer once. */
 function fakeVault() {
-  const state: { id?: string; pub?: string; st: string; blob?: Record<string, string>; ops: Array<[string, Record<string, unknown>]> } = { st: 'none', ops: [] };
+  const state: { id?: string; pub?: string; kemPub?: string; st: string; blob?: Record<string, string>; ops: Array<[string, Record<string, unknown>]> } = { st: 'none', ops: [] };
   const send = async (op: string, p: Record<string, unknown> = {}) => {
     state.ops.push([op, p]);
-    if (op === 'secret_request_create') { state.id = String(p.id); state.pub = String(p.public_key); state.st = 'waiting'; return { id: p.id, state: 'waiting', vault_url: 'https://vault.test' }; }
+    if (op === 'secret_request_create') {
+      state.id = String(p.id); state.pub = String(p.public_key); state.kemPub = String(p.kem_public_key);
+      state.st = 'waiting'; return { id: p.id, state: 'waiting', vault_url: 'https://vault.test' };
+    }
     if (op === 'secret_request_check') {
       if (state.st === 'answered') { state.st = 'collected'; const b = state.blob!; state.blob = undefined; return { id: p.id, state: 'answered', ...b }; }
       return { id: p.id, state: state.st };
@@ -122,25 +162,36 @@ function fakeVault() {
   return { state, send };
 }
 
-/** Seal like the browser does, to the request's real public key (Node WebCrypto, same steps). */
-async function sealLikeBrowser(id: string, pubB64: string, value: string) {
+/** Seal v2 like the browser does: noble ML-KEM, with everything else in WebCrypto. */
+async function sealLikeBrowser(id: string, pubB64: string, kemPubB64: string, value: string) {
   const { webcrypto } = await import('node:crypto');
   const subtle = webcrypto.subtle;
   const enc = new TextEncoder();
-  const agentPub = await subtle.importKey('raw', Buffer.from(pubB64, 'base64'), { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+  const agentRaw = Buffer.from(pubB64, 'base64');
+  const kemPub = Buffer.from(kemPubB64, 'base64');
+  const agentPub = await subtle.importKey('raw', agentRaw, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
   const eph = await subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
-  const shared = await subtle.deriveBits({ name: 'ECDH', public: agentPub }, eph.privateKey, 256);
-  const hk = await subtle.importKey('raw', shared, 'HKDF', false, ['deriveKey']);
-  const key = await subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: enc.encode(id), info: enc.encode('wundervault secret-request v1') }, hk, { name: 'AES-GCM', length: 256 }, false, ['encrypt']);
+  const ephRaw = new Uint8Array(await subtle.exportKey('raw', eph.publicKey));
+  const ssEc = new Uint8Array(await subtle.deriveBits({ name: 'ECDH', public: agentPub }, eph.privateKey, 256));
+  const { cipherText, sharedSecret } = ml_kem768.encapsulate(kemPub);
+  const th = new Uint8Array(await subtle.digest('SHA-256', Buffer.concat([cipherText, ephRaw, kemPub, agentRaw])));
+  const hk = await subtle.importKey('raw', Buffer.concat([sharedSecret, ssEc]), 'HKDF', false, ['deriveKey']);
+  const key = await subtle.deriveKey({
+    name: 'HKDF', hash: 'SHA-256', salt: enc.encode(id),
+    info: Buffer.concat([enc.encode('wundervault secret-request v2'), th]),
+  }, hk, { name: 'AES-GCM', length: 256 }, false, ['encrypt']);
   const bytes = enc.encode(value);
   const plain = new Uint8Array(Math.ceil((4 + bytes.length) / 1024) * 1024);
   new DataView(plain.buffer).setUint32(0, bytes.length); plain.set(bytes, 4);
   const nonce = webcrypto.getRandomValues(new Uint8Array(12));
   const ct = await subtle.encrypt({ name: 'AES-GCM', iv: nonce, additionalData: enc.encode('wv-secret-request:' + id) }, key, plain);
-  return { ciphertext: Buffer.from(ct).toString('base64'), eph_key: Buffer.from(await subtle.exportKey('raw', eph.publicKey)).toString('base64'), nonce: Buffer.from(nonce).toString('base64') };
+  return {
+    ciphertext: Buffer.from(ct).toString('base64'), eph_key: Buffer.from(ephRaw).toString('base64'),
+    nonce: Buffer.from(nonce).toString('base64'), kem_ct: Buffer.from(cipherText).toString('base64'),
+  };
 }
 
-describe('B2: ask, answer, write (checks 2 and 4)', () => {
+describe('B2: ask, answer, write (checks 2 and 4, hybrid check 9)', () => {
   const VALUE = 'S3cret-installer-pw!';
 
   it('writes the file with mode 600 and the value appears in no tool result', async () => {
@@ -151,7 +202,9 @@ describe('B2: ask, answer, write (checks 2 and 4)', () => {
     expect(first.error).toBeFalsy();
     expect(first.text).toContain(`https://vault.test/dashboard#ask/${v.state.id}`);
     expect(first.text).toContain('not in the chat');
-    v.state.blob = await sealLikeBrowser(v.state.id!, v.state.pub!, VALUE);
+    expect(Buffer.from(v.state.kemPub!, 'base64').length).toBe(1184);
+    const privateKem = asks.pending.get(v.state.id!)!.kp!.kemSecretKey;
+    v.state.blob = await sealLikeBrowser(v.state.id!, v.state.pub!, v.state.kemPub!, VALUE);
     v.state.st = 'answered';
     await asks.poll();
     expect(readFileSync(target, 'utf8')).toBe(VALUE);
@@ -160,10 +213,80 @@ describe('B2: ask, answer, write (checks 2 and 4)', () => {
     expect(done.text).toContain('Done');
     // The value is nowhere in what the tool said, nor in what crossed to the broker.
     for (const t of [first.text, done.text, JSON.stringify(v.state.ops)]) expect(t).not.toContain(VALUE);
-    // The private key is gone once the request ended.
+    // The private keys are gone once the request ended; the ML-KEM buffer is wiped too.
     expect(asks.pending.get(v.state.id!)!.kp).toBeNull();
+    expect(privateKem.every((b) => b === 0)).toBe(true);
     // No temp file left behind.
     expect(readdirSync(home).filter((n) => n.startsWith('.wv-secret-'))).toEqual([]);
+  });
+
+  it('creates fresh public keys per request and sends no private half', async () => {
+    const v = fakeVault();
+    const asks = new SecretRequests(v.send, 10_000);
+    await asks.create({ label: 'pw', why: 'x', save_to: join(home, 'one.txt') });
+    await asks.create({ label: 'pw', why: 'x', save_to: join(home, 'two.txt') });
+    const creates = v.state.ops.filter(([op]) => op === 'secret_request_create').map(([, p]) => p);
+    expect(creates).toHaveLength(2);
+    expect(creates[0].public_key).not.toBe(creates[1].public_key);
+    expect(creates[0].kem_public_key).not.toBe(creates[1].kem_public_key);
+    for (const p of creates) {
+      expect(Buffer.from(String(p.public_key), 'base64').length).toBe(65);
+      expect(Buffer.from(String(p.kem_public_key), 'base64').length).toBe(1184);
+      expect(Object.keys(p).sort()).toEqual(['delete_after_minutes', 'id', 'kem_public_key', 'label', 'public_key', 'why']);
+    }
+    await asks.cancelAll();
+  });
+
+  it.each([undefined, 1087, 1089])('a collected answer with kem_ct length %s writes nothing', async (length) => {
+    const v = fakeVault();
+    const asks = new SecretRequests(v.send, 10_000);
+    const target = join(home, 'bad-kem.txt');
+    await asks.create({ label: 'pw', why: 'x', save_to: target });
+    const answer: Record<string, string> = await sealLikeBrowser(v.state.id!, v.state.pub!, v.state.kemPub!, VALUE);
+    if (length === undefined) delete answer.kem_ct;
+    else answer.kem_ct = Buffer.alloc(length).toString('base64');
+    v.state.blob = answer;
+    v.state.st = 'answered';
+    await asks.poll();
+    const p = asks.pending.get(v.state.id!)!;
+    expect(p.state).toBe('failed');
+    expect(p.detail).toContain('Nothing was written');
+    expect(p.kp).toBeNull();
+    expect(existsSync(target)).toBe(false);
+  });
+
+  it('a collected answer cannot be opened with the wrong ML-KEM private half', async () => {
+    const v = fakeVault();
+    const asks = new SecretRequests(v.send, 10_000);
+    const target = join(home, 'wrong-kem.txt');
+    await asks.create({ label: 'pw', why: 'x', save_to: target });
+    v.state.blob = await sealLikeBrowser(v.state.id!, v.state.pub!, v.state.kemPub!, VALUE);
+    const p = asks.pending.get(v.state.id!)!;
+    p.kp!.kemSecretKey.fill(0);
+    p.kp!.kemSecretKey = newKeyPair().kemSecretKey;
+    v.state.st = 'answered';
+    await asks.poll();
+    expect(p.state).toBe('failed');
+    expect(p.kp).toBeNull();
+    expect(existsSync(target)).toBe(false);
+  });
+
+  it.each([
+    { error: 'UPDATE_HELPER' },
+    { error: 'Conflict', code: 'UPDATE_HELPER' },
+  ])('surfaces the server UPDATE_HELPER message without creating a pending request (check 10)', async (error) => {
+    const message = 'This helper app is too old to receive a typed value safely. Update it, then ask again.';
+    const sent: string[] = [];
+    const asks = new SecretRequests(async (op) => {
+      sent.push(op);
+      return { ...error, message, status: 409 };
+    }, 10_000);
+    const result = await requestSecretTool(asks, { label: 'pw', why: 'x', save_to: join(home, 'update.txt') });
+    expect(result.error).toBe(true);
+    expect(result.text).toContain(message);
+    expect(asks.pending.size).toBe(0);
+    expect(sent).toEqual(['secret_request_create']);
+    expect(existsSync(join(home, 'update.txt'))).toBe(false);
   });
 
   it('a second collect (answer already taken) writes nothing and says so', async () => {
@@ -205,7 +328,7 @@ describe('B2: ask, answer, write (checks 2 and 4)', () => {
     await asks.create({ label: 'pw', why: 'x', save_to: target });
     writeFileSync(join(outside, 'victim'), 'keep');
     symlinkSync(join(outside, 'victim'), target);
-    v.state.blob = await sealLikeBrowser(v.state.id!, v.state.pub!, VALUE);
+    v.state.blob = await sealLikeBrowser(v.state.id!, v.state.pub!, v.state.kemPub!, VALUE);
     v.state.st = 'answered';
     await asks.poll();
     expect(readFileSync(join(outside, 'victim'), 'utf8')).toBe('keep');
@@ -216,7 +339,7 @@ describe('B2: ask, answer, write (checks 2 and 4)', () => {
     const v = fakeVault();
     const asks = new SecretRequests(v.send, 20);
     await asks.create({ label: 'pw', why: 'x', save_to: join(home, 'e.txt') });
-    setTimeout(async () => { v.state.blob = await sealLikeBrowser(v.state.id!, v.state.pub!, VALUE); v.state.st = 'answered'; }, 30);
+    setTimeout(async () => { v.state.blob = await sealLikeBrowser(v.state.id!, v.state.pub!, v.state.kemPub!, VALUE); v.state.st = 'answered'; }, 30);
     const t0 = Date.now();
     const r = await requestSecretTool(asks, { request_id: v.state.id, wait_seconds: 10 });
     expect(r.text).toContain('Done');
@@ -268,7 +391,7 @@ describe('review r1 fixes', () => {
     const asks = new SecretRequests(v.send, 10_000);
     const target = join(home, 'race.txt');
     await asks.create({ label: 'pw', why: 'x', save_to: target });
-    v.state.blob = await sealLikeBrowser(v.state.id!, v.state.pub!, VALUE);
+    v.state.blob = await sealLikeBrowser(v.state.id!, v.state.pub!, v.state.kemPub!, VALUE);
     v.state.st = 'answered';
     // Another process creates the file between our last look and putting ours in place.
     const fsMod = await import('node:fs');
@@ -286,7 +409,7 @@ describe('review r1 fixes', () => {
     const target = join(home, 'old.txt');
     writeFileSync(target, 'old');
     await asks.create({ label: 'pw', why: 'x', save_to: target, replace: true });
-    v.state.blob = await sealLikeBrowser(v.state.id!, v.state.pub!, VALUE);
+    v.state.blob = await sealLikeBrowser(v.state.id!, v.state.pub!, v.state.kemPub!, VALUE);
     v.state.st = 'answered';
     await asks.poll();
     expect(readFileSync(target, 'utf8')).toBe(VALUE);
@@ -300,7 +423,7 @@ describe('review r1 fixes', () => {
     const asks = new SecretRequests(v.send, 10_000);
     const target = join(home, 'f3.txt');
     await asks.create({ label: 'pw', why: 'x', save_to: target });
-    v.state.blob = await sealLikeBrowser(v.state.id!, v.state.pub!, VALUE);
+    v.state.blob = await sealLikeBrowser(v.state.id!, v.state.pub!, v.state.kemPub!, VALUE);
     v.state.st = 'answered';
     const fsMod = await import('node:fs');
     const realLink = fsMod.promises.link;
@@ -332,7 +455,7 @@ describe('review r2 fixes', () => {
     const asks = new SecretRequests(send, 10_000);
     const target = join(home, 'r2f1.txt');
     await asks.create({ label: 'pw', why: 'x', save_to: target });
-    v.state.blob = await sealLikeBrowser(v.state.id!, v.state.pub!, 'r2-value-xyz');
+    v.state.blob = await sealLikeBrowser(v.state.id!, v.state.pub!, v.state.kemPub!, 'r2-value-xyz');
     v.state.st = 'answered';
     const polling = asks.poll();
     const cancelling = requestSecretTool(asks, { request_id: v.state.id, cancel: true });
@@ -358,7 +481,7 @@ describe('review r2 fixes', () => {
     await asks.create({ label: 'pw', why: 'x', save_to: join(home, 'r2f1b.txt') });
     const cancelling = asks.cancel(v.state.id!);
     v.state.st = 'answered';
-    v.state.blob = await sealLikeBrowser(v.state.id!, v.state.pub!, 'nope-value');
+    v.state.blob = await sealLikeBrowser(v.state.id!, v.state.pub!, v.state.kemPub!, 'nope-value');
     await asks.poll();
     expect(v.state.ops.map((o) => o[0])).not.toContain('secret_request_check');
     release();
@@ -380,7 +503,7 @@ describe('step 1 B2: the written file deletes itself', () => {
     const r = await requestSecretTool(asks, { label: 'Token', why: 'setup', save_to: target,
       ...(deleteAfter !== undefined ? { delete_after_minutes: deleteAfter } : {}) });
     expect(r.error).toBeFalsy();
-    v.state.blob = await sealLikeBrowser(v.state.id!, v.state.pub!, VALUE);
+    v.state.blob = await sealLikeBrowser(v.state.id!, v.state.pub!, v.state.kemPub!, VALUE);
     v.state.st = 'answered';
     await asks.poll();
     return { v, asks, target, clock };

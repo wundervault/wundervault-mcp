@@ -1,7 +1,7 @@
 {
   "name": "@wundervault/mcp-server",
   "mcpName": "io.github.wundervault/wundervault-mcp",
-  "version": "2.9.0",
+  "version": "2.10.0",
   "description": "AI agents use your API keys, SSH keys and wallets through a local helper app, never holding them",
   "files": [
     "dist",
@@ -45,7 +45,8 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@noble/curves": "^2.4.0",
-    "@noble/hashes": "^2.4.0"
+    "@noble/hashes": "^2.4.0",
+    "@noble/post-quantum": "0.7.1"
   },
   "devDependencies": {
     "@types/node": "^20.19.39",

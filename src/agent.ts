@@ -758,6 +758,17 @@ class AgentDaemon {
     const spool = updateSpoolDir() ?? path.join(systemRoot(), 'no-update-spool');
     let fingerprint: string;
     try { fingerprint = loadOrCreateIdentity().fingerprint; } catch { return; }
+    // SPEC-post-quantum A: publish this computer's ML-KEM key (signed by the paired key) so the
+    // vault can seal to it. Now, then every 30 minutes until it lands (an unpaired computer keeps getting 404, so this must stay cheap); a failure never stops
+    // the daemon. Without it the vault refuses to send this computer keys, and says why.
+    void (async () => {
+      const { publishKemKey } = await import('./pair.js');
+      for (let attempt = 1; ; attempt++) {
+        if (await publishKemKey()) return;
+        if (attempt === 1) console.error('[wundervault-agent] Could not publish the hybrid encryption key yet; retrying every 30 minutes.');
+        await new Promise<void>((r) => { const t = setTimeout(r, 30 * 60_000); t.unref?.(); });
+      }
+    })();
     type Route = ReturnType<BrokerOps['orderRoute']>;
     const routes = (): Route[] => this.profiles
       .filter((p) => !!p.socket_token)

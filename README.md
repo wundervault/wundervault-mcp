@@ -203,6 +203,10 @@ If something on Windows or macOS fails, tell us what it printed:
 - **Signed requests.** The helper app is paired to your account with a P-256 key whose fingerprint
   you confirm. The server serves a secret's ciphertext only to requests that helper app signed, so a
   copied credential alone gets nothing.
+- **Post-quantum sealing.** The helper app also holds an ML-KEM-768 key, signed by that P-256 key.
+  What your vault sends this computer (an agent's key when you add or repair it, a value you type for
+  an agent) is sealed to both keys, so a copy recorded today stays closed even to a future quantum
+  computer. Your browser checks the signature before it seals anything.
 - **Approvals with your passkey.** An "ask me first" web call waits until you approve that
   exact destination, method and path, once or for a short window. Every payment outside your
   rules and every signature is sealed by your browser to exactly what you saw, so a server
@@ -465,7 +469,8 @@ cancel?: boolean               withdraw the request
 ```
 
 For a value the agent itself must type or pass on, such as an installer's password, and never for a
-secret the helper app could use for it. The owner types the value in the vault; it travels sealed to
+secret the helper app could use for it. The owner types the value in the vault; it travels sealed (hybrid
+P-256 + ML-KEM-768, to a one-off key pair held only in memory) to
 this computer's helper app, which writes it to `save_to` (readable by the agent) and deletes that file
 after `delete_after_minutes`, even across a restart. The agent can read that value, and copies it makes
 are not deleted. Off until the owner turns it on in Settings → Agent tools.

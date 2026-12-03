@@ -1,31 +1,41 @@
 /**
  * The broker's identity, and the blob only it can open.
  *
- * The sealing side of this lives in the browser (`wundervault-crypto.js`), so the tests
- * here seal with WebCrypto — the same API the page uses, via Node's implementation of it
- * — rather than with node:crypto. Sealing with the same library that unseals would prove
- * the two halves of one implementation agree and say nothing about whether a browser can
- * talk to a broker.
+ * The browser-shaped sealer uses WebCrypto for ECDH, HKDF and AES-GCM, and noble for
+ * ML-KEM, as the page does. A second, independent v2 sealer uses node:crypto and noble.
+ * These are protocol cross-checks, not a substitute for running the page in Chromium.
+ * The old WebCrypto v1 sealer remains here to check that old blobs can still be read.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import nodeCrypto from 'node:crypto';
-import { loadOrCreateIdentity, openBrokerBlob, fingerprintOf, brokerKeyPath, hasIdentity } from '../src/broker-key.js';
+import { ml_kem768 } from '@noble/post-quantum/ml-kem.js';
+import {
+  loadOrCreateIdentity, loadOrCreateKem, kemBinding, openBrokerBlob, fingerprintOf,
+  brokerKeyPath, brokerKemSeedPath, hasIdentity,
+} from '../src/broker-key.js';
 
 const webcrypto = nodeCrypto.webcrypto as unknown as Crypto;
 
 let dir: string;
+let savedEnv: Array<[string, string | undefined]>;
 
 beforeEach(() => {
+  savedEnv = ['WUNDERVAULT_SYSTEM_ROOT', 'WUNDERVAULT_BROKER_KEY', 'WUNDERVAULT_BROKER_KEM_SEED']
+    .map((name) => [name, process.env[name]]);
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wv-bkey-'));
   process.env.WUNDERVAULT_SYSTEM_ROOT = dir;
   delete process.env.WUNDERVAULT_BROKER_KEY;
+  delete process.env.WUNDERVAULT_BROKER_KEM_SEED;
 });
 afterEach(() => {
   fs.rmSync(dir, { recursive: true, force: true });
-  delete process.env.WUNDERVAULT_SYSTEM_ROOT;
+  for (const [name, value] of savedEnv) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
 });
 
 /**
@@ -33,10 +43,12 @@ afterEach(() => {
  *
  * Kept here in full rather than imported, because it IS the other implementation: if the
  * page's version drifts, this test must keep describing what a browser actually sends.
+ * Omitting the KEM public key selects the legacy v1 format for compatibility tests only.
  */
-async function sealLikeTheBrowser(brokerPubB64: string, payload: unknown): Promise<string> {
+async function sealLikeTheBrowser(brokerPubB64: string, payload: unknown, kemPub?: Uint8Array): Promise<string> {
+  const brokerSpki = Buffer.from(brokerPubB64, 'base64');
   const brokerPub = await webcrypto.subtle.importKey(
-    'spki', Buffer.from(brokerPubB64, 'base64'),
+    'spki', brokerSpki,
     { name: 'ECDH', namedCurve: 'P-256' }, false, [],
   );
   const eph = await webcrypto.subtle.generateKey(
@@ -45,25 +57,57 @@ async function sealLikeTheBrowser(brokerPubB64: string, payload: unknown): Promi
   const shared = new Uint8Array(await webcrypto.subtle.deriveBits(
     { name: 'ECDH', public: brokerPub }, eph.privateKey, 256,
   ));
-  const hkdfKey = await webcrypto.subtle.importKey('raw', shared, 'HKDF', false, ['deriveKey']);
+  const ephSpki = new Uint8Array(await webcrypto.subtle.exportKey('spki', eph.publicKey));
+  const kem = kemPub ? ml_kem768.encapsulate(kemPub) : undefined;
+  const info = new TextEncoder().encode(kem ? 'wundervault-broker-blob-v2' : 'wundervault-broker-blob-v1');
+  let hkdfInfo: Uint8Array = info;
+  let ikm: Uint8Array = shared;
+  if (kem && kemPub) {
+    const transcript = Buffer.concat([kem.cipherText, ephSpki, kemPub, brokerSpki]);
+    const th = new Uint8Array(await webcrypto.subtle.digest('SHA-256', transcript));
+    hkdfInfo = Buffer.concat([info, th]);
+    ikm = Buffer.concat([kem.sharedSecret, shared]);
+  }
+  const hkdfKey = await webcrypto.subtle.importKey('raw', ikm, 'HKDF', false, ['deriveKey']);
   const aesKey = await webcrypto.subtle.deriveKey(
-    {
-      name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0),
-      info: new TextEncoder().encode('wundervault-broker-blob-v1'),
-    },
+    { name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: hkdfInfo },
     hkdfKey, { name: 'AES-GCM', length: 256 }, false, ['encrypt'],
   );
   const nonce = webcrypto.getRandomValues(new Uint8Array(12));
   const ct = new Uint8Array(await webcrypto.subtle.encrypt(
-    { name: 'AES-GCM', iv: nonce }, aesKey,
+    { name: 'AES-GCM', iv: nonce, ...(kem ? { additionalData: info } : {}) }, aesKey,
     new TextEncoder().encode(JSON.stringify(payload)),
   ));
-  const ephSpki = new Uint8Array(await webcrypto.subtle.exportKey('spki', eph.publicKey));
-  const out = new Uint8Array(ephSpki.length + nonce.length + ct.length);
-  out.set(ephSpki, 0);
-  out.set(nonce, ephSpki.length);
-  out.set(ct, ephSpki.length + nonce.length);
-  return Buffer.from(out).toString('base64');
+  if (kem) {
+    const header = Buffer.alloc(6);
+    header.write('WVB2', 0, 'ascii');
+    header.writeUInt16BE(ephSpki.length, 4);
+    return Buffer.concat([header, ephSpki, kem.cipherText, nonce, ct]).toString('base64');
+  }
+  return Buffer.concat([ephSpki, nonce, ct]).toString('base64');
+}
+
+/** An independent v2 sender: no production sealing or derivation helpers. */
+function sealWithNode(brokerPubB64: string, kemPub: Uint8Array, payload: unknown): string {
+  const recipientSpki = Buffer.from(brokerPubB64, 'base64');
+  const recipient = nodeCrypto.createPublicKey({ key: recipientSpki, format: 'der', type: 'spki' });
+  const eph = nodeCrypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const ephSpki = eph.publicKey.export({ type: 'spki', format: 'der' });
+  const { cipherText, sharedSecret } = ml_kem768.encapsulate(kemPub);
+  const ssEc = nodeCrypto.diffieHellman({ privateKey: eph.privateKey, publicKey: recipient });
+  const th = nodeCrypto.createHash('sha256')
+    .update(cipherText).update(ephSpki).update(kemPub).update(recipientSpki).digest();
+  const info = Buffer.from('wundervault-broker-blob-v2', 'utf8');
+  const key = Buffer.from(nodeCrypto.hkdfSync('sha256', Buffer.concat([sharedSecret, ssEc]),
+    Buffer.alloc(0), Buffer.concat([info, th]), 32));
+  const nonce = nodeCrypto.randomBytes(12);
+  const c = nodeCrypto.createCipheriv('aes-256-gcm', key, nonce);
+  c.setAAD(info);
+  const body = Buffer.concat([c.update(JSON.stringify(payload), 'utf8'), c.final(), c.getAuthTag()]);
+  const header = Buffer.alloc(6);
+  header.write('WVB2', 0, 'ascii');
+  header.writeUInt16BE(ephSpki.length, 4);
+  return Buffer.concat([header, ephSpki, cipherText, nonce, body]).toString('base64');
 }
 
 describe('the broker identity', () => {
@@ -71,8 +115,10 @@ describe('the broker identity', () => {
     expect(hasIdentity()).toBe(false);
     const id = loadOrCreateIdentity();
     expect(hasIdentity()).toBe(true);
-    const mode = fs.statSync(brokerKeyPath()).mode & 0o777;
-    expect(mode).toBe(0o600);
+    if (process.platform !== 'win32') {
+      const mode = fs.statSync(brokerKeyPath()).mode & 0o777;
+      expect(mode).toBe(0o600);
+    }
     expect(id.privateKeyPem).toContain('BEGIN PRIVATE KEY');
     expect(id.publicKeyB64.length).toBeGreaterThan(80);
   });
@@ -111,14 +157,173 @@ describe('the broker identity', () => {
   });
 });
 
-describe('the sealed blob', () => {
+describe('the broker KEM seed (check 6)', () => {
+  it('stores only a stable 64-byte seed and derives the public half', () => {
+    const a = loadOrCreateKem();
+    const seedPath = brokerKemSeedPath();
+    expect(seedPath).toBe(path.join(path.dirname(brokerKeyPath()), 'broker-kem.seed'));
+    if (process.platform !== 'win32') expect(fs.statSync(seedPath).mode & 0o777).toBe(0o600);
+    const text = fs.readFileSync(seedPath, 'utf8');
+    expect(Buffer.from(text, 'base64').length).toBe(64);
+    expect(Buffer.from(text, 'base64').toString('base64')).toBe(text);
+    expect(a.publicKey.length).toBe(1184);
+    const derived = ml_kem768.keygen(a.seed);
+    expect(a.publicKey).toEqual(derived.publicKey);
+    derived.secretKey.fill(0);
+    const b = loadOrCreateKem();
+    expect(b.seed).toEqual(a.seed);
+    expect(b.publicKey).toEqual(a.publicKey);
+    expect(fs.readdirSync(path.dirname(seedPath))).toEqual(['broker-kem.seed']);
+  });
+
+  it('follows the PEM directory and supports a seed path override', () => {
+    const keys = path.join(dir, 'keys');
+    fs.mkdirSync(keys);
+    process.env.WUNDERVAULT_BROKER_KEY = path.join(keys, 'identity.pem');
+    expect(brokerKemSeedPath()).toBe(path.join(keys, 'broker-kem.seed'));
+    process.env.WUNDERVAULT_BROKER_KEM_SEED = path.join(dir, 'override.seed');
+    loadOrCreateKem();
+    expect(fs.existsSync(process.env.WUNDERVAULT_BROKER_KEM_SEED)).toBe(true);
+    expect(fs.existsSync(path.join(keys, 'broker-kem.seed'))).toBe(false);
+  });
+
+  it('refuses a non-regular file and names it', () => {
+    const p = brokerKemSeedPath();
+    fs.mkdirSync(p, { recursive: true });
+    expect(() => loadOrCreateKem()).toThrow(p);
+    expect(() => loadOrCreateKem()).toThrow(/not a regular file/);
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses both live and dangling symlinks and names them', () => {
+    const p = brokerKemSeedPath();
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    const target = path.join(dir, 'target.seed');
+    fs.writeFileSync(target, nodeCrypto.randomBytes(64).toString('base64'), { mode: 0o600 });
+    fs.symlinkSync(target, p);
+    expect(() => loadOrCreateKem()).toThrow(p);
+    expect(() => loadOrCreateKem()).toThrow(/symlink/);
+    fs.rmSync(target);
+    expect(() => loadOrCreateKem()).toThrow(p);
+    expect(() => loadOrCreateKem()).toThrow(/symlink/);
+  });
+
+  it.skipIf(process.platform === 'win32').each([0o640, 0o604])('refuses mode %s and names the seed file', (mode) => {
+    loadOrCreateKem();
+    const p = brokerKemSeedPath();
+    fs.chmodSync(p, mode);
+    expect(() => loadOrCreateKem()).toThrow(p);
+    expect(() => loadOrCreateKem()).toThrow(/readable beyond its owner/);
+  });
+
+  it('refuses malformed or wrong-length seed contents and names the file', () => {
+    loadOrCreateKem();
+    const p = brokerKemSeedPath();
+    for (const text of ['not base64', nodeCrypto.randomBytes(63).toString('base64'), nodeCrypto.randomBytes(65).toString('base64')]) {
+      fs.writeFileSync(p, text);
+      expect(() => loadOrCreateKem()).toThrow(p);
+      expect(() => loadOrCreateKem()).toThrow(/exactly 64 seed bytes/);
+    }
+  });
+
+  it('binds the public half to the paired P-256 key with a P1363 signature', async () => {
+    const id = loadOrCreateIdentity();
+    const binding = kemBinding();
+    const pub = Buffer.from(binding.kem_public_key, 'base64');
+    const sig = Buffer.from(binding.kem_sig, 'base64');
+    expect(pub).toEqual(Buffer.from(loadOrCreateKem().publicKey));
+    expect(sig.length).toBe(64);
+    const key = await webcrypto.subtle.importKey('spki', Buffer.from(id.publicKeyB64, 'base64'),
+      { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+    const message = Buffer.concat([Buffer.from('wundervault-broker-kem-v1\0', 'utf8'), pub]);
+    expect(await webcrypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, sig, message)).toBe(true);
+    message[message.length - 1] ^= 1;
+    expect(await webcrypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, sig, message)).toBe(false);
+  });
+});
+
+describe('the hybrid v2 sealed blob', () => {
   const PAYLOAD = { api_key: 'wv_agent_A|k', api_key_hmac: 'h', encryption_key: 'e' };
 
-  it('round-trips from a WebCrypto seal to the broker', async () => {
+  it('round-trips from a WebCrypto and noble seal to the broker', async () => {
+    const id = loadOrCreateIdentity();
+    const kem = loadOrCreateKem();
+    const blob = await sealLikeTheBrowser(id.publicKeyB64, PAYLOAD, kem.publicKey);
+    const raw = Buffer.from(blob, 'base64');
+    expect(raw.subarray(0, 4).toString('ascii')).toBe('WVB2');
+    const spkiLen = raw.readUInt16BE(4);
+    expect(spkiLen).toBe(91);
+    expect(raw.length).toBe(6 + spkiLen + 1088 + 12 + Buffer.byteLength(JSON.stringify(PAYLOAD)) + 16);
+    expect(JSON.parse(openBrokerBlob(id.privateKeyPem, blob, kem.seed).toString('utf8'))).toEqual(PAYLOAD);
+    // Normal callers load the seed from disk rather than supplying it.
+    expect(JSON.parse(openBrokerBlob(id.privateKeyPem, blob).toString('utf8'))).toEqual(PAYLOAD);
+  });
+
+  it('opens a v2 blob built by an independent node:crypto and noble sealer', () => {
+    const id = loadOrCreateIdentity();
+    const kem = loadOrCreateKem();
+    const blob = sealWithNode(id.publicKeyB64, kem.publicKey, PAYLOAD);
+    expect(JSON.parse(openBrokerBlob(id.privateKeyPem, blob, kem.seed).toString('utf8'))).toEqual(PAYLOAD);
+  });
+
+  it('refuses a change at every byte position, including the header (check 2)', () => {
+    const id = loadOrCreateIdentity();
+    const kem = loadOrCreateKem();
+    const raw = Buffer.from(sealWithNode(id.publicKeyB64, kem.publicKey, PAYLOAD), 'base64');
+    for (let i = 0; i < raw.length; i++) {
+      const changed = Buffer.from(raw);
+      changed[i] ^= 1;
+      expect(() => openBrokerBlob(id.privateKeyPem, changed.toString('base64'), kem.seed)).toThrow();
+    }
+  }, 60_000);
+
+  it('needs the correct ML-KEM seed even with the correct P-256 key (check 3)', () => {
+    const id = loadOrCreateIdentity();
+    const kem = loadOrCreateKem();
+    const blob = sealWithNode(id.publicKeyB64, kem.publicKey, PAYLOAD);
+    expect(() => openBrokerBlob(id.privateKeyPem, blob, nodeCrypto.randomBytes(64))).toThrow();
+    expect(() => openBrokerBlob(id.privateKeyPem, blob, kem.seed)).not.toThrow();
+  });
+
+  it('does not make a new seed when opening a blob and the seed file is gone (review r1 B1)', () => {
+    const id = loadOrCreateIdentity();
+    const kem = loadOrCreateKem();
+    const blob = sealWithNode(id.publicKeyB64, kem.publicKey, PAYLOAD);
+    fs.unlinkSync(brokerKemSeedPath());
+    expect(() => openBrokerBlob(id.privateKeyPem, blob)).toThrow(/missing/);
+    expect(fs.existsSync(brokerKemSeedPath())).toBe(false);
+  });
+
+  it('needs the correct P-256 key even with the correct ML-KEM seed (check 3)', () => {
+    const mine = loadOrCreateIdentity();
+    const kem = loadOrCreateKem();
+    const blob = sealWithNode(mine.publicKeyB64, kem.publicKey, PAYLOAD);
+    fs.rmSync(brokerKeyPath());
+    const theirs = loadOrCreateIdentity();
+    expect(() => openBrokerBlob(theirs.privateKeyPem, blob, kem.seed)).toThrow();
+    expect(() => openBrokerBlob(mine.privateKeyPem, blob, kem.seed)).not.toThrow();
+  });
+
+  it('refuses truncations throughout the v2 layout', () => {
+    const id = loadOrCreateIdentity();
+    const kem = loadOrCreateKem();
+    const raw = Buffer.from(sealWithNode(id.publicKeyB64, kem.publicKey, PAYLOAD), 'base64');
+    const endSpki = 6 + raw.readUInt16BE(4);
+    for (const cut of [0, 1, 4, 5, 6, endSpki - 1, endSpki, endSpki + 1087, endSpki + 1088,
+      endSpki + 1088 + 11, raw.length - 16, raw.length - 1]) {
+      expect(() => openBrokerBlob(id.privateKeyPem, raw.subarray(0, cut).toString('base64'), kem.seed)).toThrow();
+    }
+  });
+});
+
+describe('legacy v1 sealed blobs remain readable', () => {
+  const PAYLOAD = { api_key: 'wv_agent_A|k', api_key_hmac: 'h', encryption_key: 'e' };
+
+  it('round-trips from a WebCrypto seal to the broker without a KEM seed', async () => {
     const id = loadOrCreateIdentity();
     const blob = await sealLikeTheBrowser(id.publicKeyB64, PAYLOAD);
     const opened = JSON.parse(openBrokerBlob(id.privateKeyPem, blob).toString('utf8'));
     expect(opened).toEqual(PAYLOAD);
+    expect(fs.existsSync(brokerKemSeedPath())).toBe(false);
   });
 
   it('cannot be opened by a different broker', async () => {

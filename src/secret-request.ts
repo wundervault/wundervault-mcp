@@ -1,24 +1,27 @@
 /**
  * vault_request_secret, the agent's side (SPEC-agent-asks-release-2026-11-30 B2).
  *
- * This runs in the agent's own MCP process, as the agent's user. It makes a one-off P-256 key
- * pair, keeps the private half in memory only, and asks the vault (through the broker, which
- * only relays) for the owner to type a value. The owner's browser seals the value to our public
- * key; we collect the sealed answer once, open it here and write it to `save_to` with mode 600.
+ * This runs in the agent's own MCP process, as the agent's user. It makes one-off P-256 and
+ * ML-KEM-768 key pairs, keeps the private halves in memory only, and asks the vault (through
+ * the broker, which only relays) for the owner to type a value. The owner's browser seals the
+ * value to our public keys; we collect the sealed answer once, open it here and write it to
+ * `save_to` with mode 600.
  * The value never enters a tool result, the broker, a log line or the activity log.
  *
- * Wire format v1 matches the site's app/static/js/vault-secret-request.js exactly:
- *   key   = HKDF-SHA256(ikm = ECDH, salt = utf8(id), info = utf8(INFO)), 256 bits
+ * Wire format v2 matches the site's app/static/js/vault-secret-request.js exactly:
+ *   th    = SHA-256(kem_ct || eph_raw65 || kem_pub || agent_raw65)
+ *   key   = HKDF-SHA256(ikm = ss_kem || ss_ec, salt = utf8(id), info = utf8(INFO) || th), 256 bits
  *   plain = u32be length || utf8(value) || zero padding (multiple of 1024)
  *   seal  = AES-GCM(key, 12-byte nonce, aad = utf8("wv-secret-request:" + id))
  */
-import { createECDH, createDecipheriv, hkdfSync, randomBytes } from 'node:crypto';
+import { createECDH, createDecipheriv, createHash, hkdfSync, randomBytes } from 'node:crypto';
 import { constants as FS, promises as fsp, lstatSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
+import { ml_kem768 } from '@noble/post-quantum/ml-kem.js';
 import { userRoot } from './paths.js';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 
-export const INFO = 'wundervault secret-request v1';
+export const INFO = 'wundervault secret-request v2';
 export const LIFETIME_MS = 60 * 60 * 1000;
 const MAX_VALUE_BYTES = 16 * 1024;
 
@@ -136,34 +139,63 @@ export function checkSaveTo(saveTo: unknown, replace = false): PathCheck {
   return { ok: true, path };
 }
 
-export interface KeyPair { publicKey: string; ecdh: ReturnType<typeof createECDH> }
+export interface KeyPair {
+  publicKey: string;
+  ecdh: ReturnType<typeof createECDH>;
+  kemPublicKey: Uint8Array;
+  kemSecretKey: Uint8Array;
+}
 
 export function newKeyPair(): KeyPair {
   const ecdh = createECDH('prime256v1');
   ecdh.generateKeys();
-  return { publicKey: ecdh.getPublicKey().toString('base64'), ecdh };
+  const seed = randomBytes(64);
+  try {
+    const { publicKey, secretKey } = ml_kem768.keygen(seed);
+    return { publicKey: ecdh.getPublicKey().toString('base64'), ecdh, kemPublicKey: publicKey, kemSecretKey: secretKey };
+  } finally {
+    seed.fill(0);
+  }
 }
 
 /** Opens the owner's sealed answer. Returns the value's bytes (the caller wipes them). */
-export function openAnswer(kp: KeyPair, id: string, a: { ciphertext: string; eph_key: string; nonce: string }): Buffer {
-  const shared = kp.ecdh.computeSecret(Buffer.from(a.eph_key, 'base64'));
-  const key = Buffer.from(hkdfSync('sha256', shared, Buffer.from(id, 'utf8'), Buffer.from(INFO, 'utf8'), 32));
-  shared.fill(0);
+export function openAnswer(kp: KeyPair, id: string, a: { ciphertext: string; eph_key: string; nonce: string; kem_ct?: string }): Buffer {
+  const kemCt = Buffer.from(a.kem_ct ?? '', 'base64');
+  if (kemCt.length !== 1088) throw new Error('bad ML-KEM ciphertext');
+  const eph = Buffer.from(a.eph_key, 'base64');
+  if (eph.length !== 65 || eph[0] !== 0x04) throw new Error('bad ephemeral key');
   const raw = Buffer.from(a.ciphertext, 'base64');
   if (raw.length < 16 + 4) throw new Error('sealed answer too short');
   const nonce = Buffer.from(a.nonce, 'base64');
   if (nonce.length !== 12) throw new Error('bad nonce');
-  const d = createDecipheriv('aes-256-gcm', key, nonce);
-  d.setAAD(Buffer.from(`wv-secret-request:${id}`, 'utf8'));
-  d.setAuthTag(raw.subarray(raw.length - 16));
-  const plain = Buffer.concat([d.update(raw.subarray(0, raw.length - 16)), d.final()]);
-  key.fill(0);
+  let ssKem: Uint8Array | undefined;
+  let shared: Buffer | undefined;
+  let ikm: Buffer | undefined;
+  let key: Buffer | undefined;
   try {
-    const n = plain.readUInt32BE(0);
-    if (n < 1 || n > MAX_VALUE_BYTES || 4 + n > plain.length) throw new Error('bad length');
-    return Buffer.from(plain.subarray(4, 4 + n));
+    ssKem = ml_kem768.decapsulate(kemCt, kp.kemSecretKey);
+    shared = kp.ecdh.computeSecret(eph);
+    const th = createHash('sha256')
+      .update(kemCt).update(eph).update(kp.kemPublicKey).update(kp.ecdh.getPublicKey()).digest();
+    ikm = Buffer.concat([ssKem, shared]);
+    key = Buffer.from(hkdfSync('sha256', ikm, Buffer.from(id, 'utf8'),
+      Buffer.concat([Buffer.from(INFO, 'utf8'), th]), 32));
+    const d = createDecipheriv('aes-256-gcm', key, nonce);
+    d.setAAD(Buffer.from(`wv-secret-request:${id}`, 'utf8'));
+    d.setAuthTag(raw.subarray(raw.length - 16));
+    const plain = Buffer.concat([d.update(raw.subarray(0, raw.length - 16)), d.final()]);
+    try {
+      const n = plain.readUInt32BE(0);
+      if (n < 1 || n > MAX_VALUE_BYTES || 4 + n > plain.length) throw new Error('bad length');
+      return Buffer.from(plain.subarray(4, 4 + n));
+    } finally {
+      plain.fill(0);
+    }
   } finally {
-    plain.fill(0);
+    ssKem?.fill(0);
+    shared?.fill(0);
+    ikm?.fill(0);
+    key?.fill(0);
   }
 }
 
@@ -282,8 +314,15 @@ export class SecretRequests {
     }
     const kp = newKeyPair();
     const id = randomBytes(18).toString('base64url');
-    const r = await this.send('secret_request_create', { id, label, why, public_key: kp.publicKey, delete_after_minutes: deleteAfterMin });
-    if (r.error) return { ok: false, error: String(r.error) };
+    const r = await this.send('secret_request_create', {
+      id, label, why, public_key: kp.publicKey, kem_public_key: Buffer.from(kp.kemPublicKey).toString('base64'),
+      delete_after_minutes: deleteAfterMin,
+    });
+    if (r.error) {
+      kp.kemSecretKey.fill(0);
+      const update = r.error === 'UPDATE_HELPER' || r.code === 'UPDATE_HELPER';
+      return { ok: false, error: update && typeof r.message === 'string' ? r.message : String(r.error) };
+    }
     const p: Pending = {
       id, label, saveTo: where.path, replace, kp, writing: false, busy: null, cancelling: false, state: 'waiting', detail: '', bytes: 0,
       deleteAfterMin, deleteAt: 0, expiresAt: this.now() + LIFETIME_MS, waiters: [],
@@ -334,6 +373,7 @@ export class SecretRequests {
   private end(p: Pending, state: RequestState, detail: string): void {
     p.state = state;
     p.detail = detail;
+    p.kp?.kemSecretKey.fill(0);
     p.kp = null;
     const w = p.waiters.splice(0);
     w.forEach((f) => f());
@@ -395,6 +435,7 @@ export class SecretRequests {
         try {
           value = openAnswer(p.kp, p.id, {
             ciphertext: String(r.ciphertext ?? ''), eph_key: String(r.eph_key ?? ''), nonce: String(r.nonce ?? ''),
+            kem_ct: String(r.kem_ct ?? ''),
           });
         } catch {
           p.writing = false;

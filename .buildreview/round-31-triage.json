@@ -1,0 +1,7 @@
+{"round": 31, "decisions": [
+ {"id": "F1", "action": "fixed", "claim": "publishKemKey hides the seed-file refusal message", "reason": "Confirmed. It now logs the error message (it names a file, never key material) to stderr before returning false."},
+ {"id": "B1", "action": "fixed", "claim": "a missing seed is silently replaced, even when opening a blob", "reason": "openBrokerBlob now loads the seed with create:false and throws 'missing… restart the helper app, then repair the agent'. Test added. kemBinding still creates one on a fresh install, which is correct; the daemon publishes it at start. Replay of an old binding = denial of service only; deferred, noted for the owner."},
+ {"id": "B2", "action": "rejected", "claim": "31+ unpaired helpers behind one NAT exhaust the 60/hour limit", "reason": "Each helper retries every 30 minutes (2/hour), so it takes more than 30 unpaired helpers on one address. Not a realistic customer. The limit only delays publication, it does not break anything."},
+ {"id": "B3", "action": "fixed", "claim": "pre-release requests without a KEM key", "reason": "Fixed on the site: the sweep ends them."},
+ {"id": "B4", "action": "rejected", "claim": "an empty value seals in the browser but the helper refuses it", "reason": "The page refuses an empty value before sealing: vault-secret-request.js 'Type the value first.' (unchanged)."}
+]}

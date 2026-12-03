@@ -1563,7 +1563,12 @@ export class BrokerOps {
         const detail = body && typeof body.detail === 'object' && body.detail
           ? String((body.detail as { message?: unknown }).message ?? '') : '';
         if (st === 404) r = err('That request is not known to the vault (it may belong to an older session).', 'NOT_FOUND');
-        else if (st === 409) r = err(detail || 'Refused: too many requests are already waiting for the owner.', 'TOO_MANY_WAITING');
+        else if (st === 409) {
+          // SPEC-post-quantum B: an old helper is told to update; otherwise it is the waiting limit.
+          const code = body && typeof body.detail === 'object' && body.detail
+            && (body.detail as { error?: unknown }).error === 'UPDATE_HELPER' ? 'UPDATE_HELPER' : 'TOO_MANY_WAITING';
+          r = err(detail || 'Refused: too many requests are already waiting for the owner.', code);
+        }
         else if (st === 422) r = err('Refused: the label or reason is not plain text of the right length.', 'BAD_REQUEST');
         else r = err('The vault could not be reached. Nothing was asked.', 'VAULT_UNREACHABLE');
       }
