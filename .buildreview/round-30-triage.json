@@ -1,0 +1,6 @@
+{"round": 30, "decisions": [
+ {"id": "B1", "action": "deferred", "claim": "guided setup without an admin-key server identity seals no everyday approval, so no login is known",
+  "reason": "Real. Small site follow-up: seal an address-only approval {user: everyday_user, host, port} (the helper already accepts these and pins the identity on first use). Not in this release; offered to the owner."},
+ {"id": "B2", "action": "deferred", "claim": "list reads the policy without the rollback (acceptPolicy) check",
+  "reason": "Display only; every connection still reads and accepts the policy with the rollback check. Worst case the list shows an older login until the server serves the current one."}
+]}
