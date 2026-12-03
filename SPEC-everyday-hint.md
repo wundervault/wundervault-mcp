@@ -105,3 +105,23 @@ A9. Docs/version: help text contains the destination sentence; CHANGELOG 2.9.0 e
   case); only the login lookup ignores case, so case can never get past a login.
 - Site part requirement (from r2 B1): write `user@host` ONLY for the admin key and its everyday key(s). Emergency and
   job keys keep host-only entries, so the list never offers them "for reads".
+
+## v4 (2026-12-02 ~17:30 PT) — the real keys keep their login in the sealed APPROVALS, not ssh_hosts
+Found: guided server setup (site vault-server.js runSetup) saves the everyday key with ssh_hosts [] + ask on first use,
+and seals an approval {ssh:{user: everyday_user, host, port, host_key}} into the key's policy. So on 12-02, opc@ on the
+everyday key was NOT a host mismatch: it was "a new user@host" and asked the owner. v3 (ssh_hosts user@host) stays as
+built but is not the main path; the SITE part of v3 (writing user@host, backfill) is DROPPED — nothing to backfill.
+V1. Site: GET /agent/vault/secrets includes policy_ciphertext/policy_nonce for each SEALED entry that has them (opaque;
+    the same blob each entry's own fetch already serves). Only the calling agent's entries (existing filter).
+V2. Helper list: for an SSH key, logins = ssh_hosts user@host entries + every approved item's ssh user@host[:port]
+    from the sealed policy (readPolicy, kind stamped, bound to the entry id). Unreadable policy = no logins shown,
+    entry still listed. Display only.
+V3. Helper connect (ask / Part C branch) — OWNER DECISION 12-02 "refuse, it seems like we should know the login":
+    when NO approval matches user+host+port but an approval exists for the same host+port with another user, refuse
+    before scanning or asking: `Refused: this key is set up for wv-agent@h; you connected as opc@h. If this key really
+    should sign in as opc, your owner can add that server on the key's page. No signing session was opened.`
+    (HOST_NOT_ALLOWED). Another host or port: asked as before. No approvals yet: asked as before.
+Checks: V-A1 list shows `as wv-agent@203.0.113.7` from a sealed approval; another entry's policy (wrong entry_id) shows
+nothing; junk policy shows nothing and the entry stays. V-A2 approved debian@example.com: opc@example.com refused, no
+keyscan, no approveStamp; debian@ connects; :2222 and another host still ask; empty approvals ask. V-A3 site list
+two-user test: own sealed entry carries its policy; unsealed entry doesn't; another owner's entry/policy never appears.
