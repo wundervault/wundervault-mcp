@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { checkValueCommitment, openSetup } from './setup-seal.js';
 import { setupProblem } from './parts.js';
 import { sshLoginsOf } from './ssh-logins.js';
+import { readPolicy } from './wallet.js';
 import type { SetupPins } from './setup-seal.js';
 import type { SecretResponse, SecretsResponse, VaultEntry } from './types.js';
 
@@ -161,8 +162,22 @@ export async function resolveEntry<T extends EntryResponse>(
       if (nonEmptyObject(setup.operations)) listed.operations = Object.keys(setup.operations);
       // Everyday hint (2.9.0): the logins this key is set up for, from its own sealed setup, so the
       // agent's list can say `as wv-agent@host`. Built here, on the owner's side; never sent anywhere.
-      if (setup.delivery === 'ssh' && Array.isArray(setup.ssh_hosts)) {
-        const logins = sshLoginsOf(setup.ssh_hosts.map(String));
+      if (setup.delivery === 'ssh') {
+        const logins = Array.isArray(setup.ssh_hosts) ? sshLoginsOf(setup.ssh_hosts.map(String)) : [];
+        // SPEC v4: a key set to ask on first use (guided setup's everyday key) keeps its logins in
+        // the owner's sealed approvals, which the list now carries. Display only: an unreadable or
+        // missing policy just shows no login; the connect-time checks read and accept it themselves.
+        if (resp.policy_ciphertext && resp.policy_nonce) {
+          const checked = readPolicy({ ciphertext: resp.policy_ciphertext, nonce: resp.policy_nonce,
+            vaultKey: await ctx.vaultKey(), entryId, kind: 'stamped' });
+          if (checked.ok) {
+            for (const item of checked.policy?.stamped?.approved ?? []) {
+              if (!item.ssh) continue;
+              const login = `${item.ssh.user}@${item.ssh.host}${item.ssh.port === 22 ? '' : ':' + item.ssh.port}`;
+              if (!logins.includes(login)) logins.push(login);
+            }
+          }
+        }
         if (logins.length) listed.ssh_logins = logins;
       }
       return { ok: true, entry: listed as unknown as T };

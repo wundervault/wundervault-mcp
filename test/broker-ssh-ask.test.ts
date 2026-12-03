@@ -226,7 +226,9 @@ describe('SSH ask on first use', () => {
     expectNoSession();
   });
 
-  it.each(['opc@example.com', 'debian@example.com:2222', 'debian@other.example'])(
+  // 2.9.0 (owner 12-02): another LOGIN on an approved server is refused, not asked (see the v4 block);
+  // another port or server still asks.
+  it.each(['debian@example.com:2222', 'debian@other.example'])(
     'asks again for a different target: %s',
     async (destination) => {
       const { ops, keyscan } = broker([approval()]);
@@ -565,6 +567,42 @@ describe('A5: a wrong login on one of the key\'s own servers is refused, never a
     const { ops, entry } = broker(undefined, true);
     pinned(entry);
     expect(await open(ops, 'deploy@203.0.113.7')).toEqual(DENIED);
+    expect(approveStamp).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ── 2.9.0 SPEC v4: an ask-on-first-use key approved on a server for ONE login ───────────────
+describe('v4: another login on a server the key is approved for is refused, never asked', () => {
+  it('approved as debian@example.com; opc@example.com is refused naming debian@, no scan, no question', async () => {
+    const { ops, keyscan } = broker([approval()]);
+    const r = await open(ops, 'opc@example.com');
+    if (!('error' in r)) throw new Error('a wrong login opened a session');
+    expect(r.code).toBe('HOST_NOT_ALLOWED');
+    expect(r.error).toContain('this key is set up for debian@example.com; you connected as opc@example.com.');
+    expect(approveStamp).not.toHaveBeenCalled();
+    expect(keyscan).not.toHaveBeenCalled();
+    expectNoSession();
+  });
+
+  it('the approved login still connects without asking', async () => {
+    const { ops } = broker([approval()]);
+    const r = await open(ops, 'debian@example.com');
+    if ('error' in r) throw new Error(JSON.stringify(r));
+    expect(approveStamp).not.toHaveBeenCalled();
+  });
+
+  it('a different server (or port) is still asked as before', async () => {
+    const { ops } = broker([approval()]);
+    expect(await open(ops, 'opc@203.0.113.7')).toEqual(DENIED);
+    expect(approveStamp).toHaveBeenCalledTimes(1);
+    vi.mocked(approveStamp).mockClear();
+    expect(await open(ops, 'opc@example.com:2222')).toEqual(DENIED);
+    expect(approveStamp).toHaveBeenCalledTimes(1);
+  });
+
+  it('a key with no approvals yet asks on first use as before', async () => {
+    const { ops } = broker([]);
+    expect(await open(ops, 'opc@example.com')).toEqual(DENIED);
     expect(approveStamp).toHaveBeenCalledTimes(1);
   });
 });
