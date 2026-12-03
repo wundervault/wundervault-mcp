@@ -20,6 +20,7 @@ import { SecretRequests } from './secret-request.js';
 import { TOOL_DEFAULTS } from './tool-switches.js';
 import { visibleTools, type ListingState } from './tool-defs.js';
 import { TOOL_HELP } from './tool-help.js';
+import { describeLogins, everydayPartners, permissionDeniedHint } from './ssh-logins.js';
 export { renderBody } from './render.js';
 
 export { DIRECTIVE } from './directive.js';
@@ -298,7 +299,10 @@ export function createServer(args: { url?: string; secretRequests?: SecretReques
           const ops = e.operations?.length ? `; operations: ${e.operations.join(', ')}` : '';
           const admin = (e as { admin_access?: boolean }).admin_access === true
             ? '; ADMIN key: needs admin access, which your owner allows for 5-60 minutes; use an everyday key for anything that only reads' : '';
-          lines.push(`  [${e.id}]  ${e.secret_name}  (tier: ${e.access_tier ?? 'read'}; ${use}${ops}${admin})`);
+          // Everyday hint (2.9.0): the login each SSH key is set up for, and an admin key's everyday partner.
+          const logins = e.entry_mode === 'BROKER_SSH_AGENT' ? describeLogins(e.ssh_logins ?? []) : '';
+          const partner = admin ? everydayPartners(e, entries) : '';
+          lines.push(`  [${e.id}]  ${e.secret_name}  (tier: ${e.access_tier ?? 'read'}; ${use}${logins}${ops}${admin}${partner})`);
         }
         return CallToolResultSchema.parse({ content: [{ type: 'text', text: lines.join('\n') }] });
       }
@@ -655,13 +659,15 @@ export function createServer(args: { url?: string; secretRequests?: SecretReques
           signs = Number((closed as { signs?: unknown }).signs ?? 0);
         }
 
+        const hint = permissionDeniedHint(r.exitCode, r.stderr, destination);
         const head = r.exitCode === 0
           ? `✅ ${op.kind} on ${destination} completed (exit 0).`
           : `❌ ${op.kind} on ${destination} failed (exit ${r.exitCode}).${r.exitCode !== 0 ? endedNote : ''}`;
         return CallToolResultSchema.parse({
           content: [{ type: 'text', text:
             `${head}\n${signs} signature(s); the key never left the broker.\n`
-            + `--- stdout ---\n${r.stdout || '(empty)'}\n--- stderr ---\n${r.stderr || '(empty)'}` }],
+            + `--- stdout ---\n${r.stdout || '(empty)'}\n--- stderr ---\n${r.stderr || '(empty)'}`
+            + (hint ? `\n${hint}` : '') }],
           isError: r.exitCode !== 0,
         });
       }

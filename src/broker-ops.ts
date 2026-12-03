@@ -1981,6 +1981,18 @@ export class BrokerOps {
       }
       const matching = checked.policy?.stamped?.approved.filter((item) =>
         item.ssh?.user === target.user && item.ssh.host === target.host && item.ssh.port === target.port) ?? [];
+      // 2.9.0 everyday hint (SPEC v4): this key is already approved on THIS server, but for another
+      // login. That is almost always the wrong login (e.g. the admin account on the everyday key), so
+      // refuse and name the right one instead of asking the owner to approve a login that won't work.
+      const otherLogins = [...new Set((checked.policy?.stamped?.approved ?? [])
+        .filter((item) => item.ssh && item.ssh.host === target.host && item.ssh.port === target.port
+          && item.ssh.user !== target.user)
+        .map((item) => `${item.ssh!.user}@${target.host}${target.port === 22 ? '' : ':' + target.port}`))];
+      if (matching.length === 0 && otherLogins.length > 0) {
+        return err(`Refused: this key is set up for ${otherLogins.join(' or ')}; you connected as ${canonical}. `
+          + `If this key really should sign in as ${target.user}, your owner can add that server on the key's page. `
+          + 'No signing session was opened.', 'HOST_NOT_ALLOWED');
+      }
       let scanned: string | null;
       try { scanned = await this.scanCached(target); } catch { scanned = null; }
       if (!scanned || !isSshHostKey(scanned)) {

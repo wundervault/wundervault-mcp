@@ -1,0 +1,8 @@
+{"round": 29, "decisions": [
+ {"id": "F1", "action": "rejected", "claim": "['wv-agent@EXAMPLE.COM'] refuses wv-agent@example.com",
+  "reason": "True, and it fails CLOSED exactly like today's bare-host check (['EXAMPLE.COM'] already refuses example.com in 2.8.0). The site writes hosts lower-cased (vault-setup.js / delivery.py lower-case them), so it does not arise; widening the allowlist's case rule is out of scope. Spec H1 clarified: the site writes lower-case; the helper's host check stays exact; only the login lookup ignores case (so case can never bypass a login)."},
+ {"id": "B1", "action": "deferred", "claim": "any non-admin key with a login on the host is offered 'for reads', e.g. an emergency or deploy key",
+  "reason": "Resolved by construction in the site part: the site writes logins ONLY for the admin key and its everyday key(s); emergency/job keys get no user@host, so they never appear as a partner. Added to the site section of the spec as a requirement."},
+ {"id": "B2", "action": "deferred", "claim": "logins scoped to host, not host:port",
+  "reason": "ssh_hosts carries no ports today (site validator refuses them); unchanged. Noted."}
+]}

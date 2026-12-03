@@ -121,6 +121,8 @@ by API, the owner rotates by hand.
 
 - Use `vault_entries_list` to identify admin keys, which can change the server; it marks them.
 - Use the everyday key by default to look at code, check health and read logs.
+- Connect as the login the list shows for the key (`as wv-agent@host`). The everyday key and the admin key
+  on one server usually log in as different users; the list names the admin key's everyday partner.
 - Ask for admin access only when you need to make changes. A call with an admin key while admin
   access is off asks your owner and waits up to 5 minutes for them to open it, then runs; don't ask
   them to tell you "done".

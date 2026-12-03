@@ -413,6 +413,40 @@ describe('entry views', () => {
     expect(result.entries[0].entry_mode).toBe('BROKER_HTTP');
   });
 
+  // 2.9.0 everyday hint: SSH keys carry their logins in the list (ssh_hosts user@host, and approvals).
+  it('an SSH key lists its logins from ssh_hosts and from its sealed approvals; others list none', async () => {
+    const { createCipheriv, randomBytes } = await import('node:crypto');
+    const policy = (approved: unknown[], forId = entryId) => {
+      const nonce = randomBytes(12);
+      const c = createCipheriv('aes-256-gcm', vaultKey, nonce);
+      const body = Buffer.concat([c.update(Buffer.from(JSON.stringify({
+        v: 1, entry_id: forId, version: 1, kind: 'stamped', stamped: { approved } }))), c.final(), c.getAuthTag()]);
+      return { policy_ciphertext: body.toString('base64'), policy_nonce: nonce.toString('base64') };
+    };
+    const sshSetup = (extra: Partial<Setup>) => setup({ shape: 'ssh_key', delivery: 'ssh', binding: undefined, ...extra });
+    const { sshHostSha } = await import('../src/ssh-pin.js');
+    const name = Buffer.from('ssh-ed25519');
+    const len = (n: number) => { const b = Buffer.alloc(4); b.writeUInt32BE(n); return b; };
+    const hostKey = `ssh-ed25519 ${Buffer.concat([len(name.length), name, len(32), Buffer.alloc(32, 1)]).toString('base64')}`;
+    const target = { user: 'wv-agent', host: '203.0.113.7', port: 22 };
+    const item = { recipe_sha256: sshHostSha(target, hostKey), ssh: { ...target, host_key: hostKey } };
+    const run = async (resp: SecretResponse) => {
+      const r = await resolveList({ entries: [listed(resp)] }, context());
+      return (r.entries[0] as unknown as Record<string, unknown>)?.ssh_logins;
+    };
+    // listed() keeps the server's fixture policy fields; replace them per case.
+    expect(await run({ ...sealed(sshSetup({ ssh_hosts: ['h', 'wv-agent@h'] })), policy_ciphertext: null, policy_nonce: null }))
+      .toEqual(['wv-agent@h']);
+    expect(await run({ ...sealed(sshSetup({ ssh_hosts: [], ask: true })), ...policy([item]) }))
+      .toEqual(['wv-agent@203.0.113.7']);
+    // Bound to its entry: another entry's approvals are not shown.
+    expect(await run({ ...sealed(sshSetup({ ssh_hosts: [], ask: true })), ...policy([item], 'c'.repeat(32)) })).toBeUndefined();
+    // An unreadable policy shows no login and does not refuse the entry.
+    expect(await run({ ...sealed(sshSetup({ ssh_hosts: ['h'] })), policy_ciphertext: 'junk', policy_nonce: 'junk' })).toBeUndefined();
+    // Not an SSH key: nothing.
+    expect(await run(sealed())).toBeUndefined();
+  });
+
   it('a listed entry keeps the pre-L list shape: operations are ids, and no setup or config', async () => {
     const ops = {
       ping: { definition: { op: 'ping' }, signature: 's' },

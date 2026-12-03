@@ -25,6 +25,7 @@
  * process to ask for a signature while the session is open; capped, short-lived sessions
  * mitigate that legacy behaviour but do not make it a destination restriction.
  */
+import { destinationLoginRefusal, parseSshHosts } from './ssh-logins.js';
 import { createPrivateKey, createPublicKey, sign as cryptoSign, verify as cryptoVerify, createHash, KeyObject } from 'node:crypto';
 import { createServer, Server, Socket } from 'node:net';
 import { spawn } from 'node:child_process';
@@ -841,6 +842,14 @@ export function checkSshDestination(
       'Refused: this entry lists no permitted SSH hosts, so it authorises nothing. '
       + "Add ssh_hosts to the entry's exec_config in the dashboard." };
   }
+
+  // 2.9.0: an entry may be `user@host` as well as `host`. Its host counts as permitted, and a host
+  // with a login is pinned to it: any other login is refused here, before connecting, for every
+  // caller (the legacy check, Part C's off-list test, jobs). The full list is kept for that check.
+  const listed = allowedHosts;
+  allowedHosts = parseSshHosts(listed).hosts;
+  const loginRefused = destinationLoginRefusal(op, listed);
+  if (loginRefused) return { ok: false, error: loginRefused };
 
   if (op.kind === 'git') {
     if (!Array.isArray(op.urls) || op.urls.length === 0 || op.urls.length > 16) {

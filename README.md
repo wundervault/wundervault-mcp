@@ -374,6 +374,11 @@ timeout_seconds?: number    default 120
 working_dir?: string        local folder for rsync sources
 ```
 
+`vault_entries_list` shows the login each SSH key is set up for (`as wv-agent@203.0.113.7`), and for an
+admin key, the everyday key to use for reading on the same server. A key set up for a login refuses any
+other login before connecting, and says which one to use. A sign-in the server refuses ("Permission
+denied") adds a line saying to use the destination from the list.
+
 An SSH key can be marked an **admin key**: a key that can change the server, such as running
 commands as administrator, deploying code or managing containers. It always asks the owner
 first. An agent can use it only while the owner allows admin access for that agent, for
