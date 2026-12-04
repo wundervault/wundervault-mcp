@@ -199,5 +199,71 @@ before=$(podman exec "$CT" sha256sum /etc/passwd)
 out=$(admin "sudo sh -s -- remove-key linky 0123456789abcdef" < "$B")
 expect "remove-key refuses a linked key file and leaves its target alone" '[[ $out == *"is a link; refusing"* && $(podman exec "$CT" sha256sum /etc/passwd) == "$before" && $(podman exec "$CT" stat -c %U /etc/passwd) == root ]]'
 podman exec "$CT" sh -c 'userdel -r drift1; userdel -r big1; userdel -r linky' >/dev/null 2>&1
+# ── SPEC-computer-jobs §4: allow-jobs, the dispatcher, stop-jobs ──────────────────────────────
+# The refusals below are deliberate failed sign-ins; OpenSSH 9.8+ would then hold back our address.
+podman exec "$CT" sh -c 'echo "PerSourcePenalties no" >> /etc/ssh/sshd_config; sshd -t && kill -HUP 1'; sleep 1
+ssh-keygen -q -t ed25519 -N '' -C jobsca -f "$W/jobsca"; ssh-keygen -q -t ed25519 -N '' -C run -f "$W/run"
+JCA=$(cut -d' ' -f1,2 "$W/jobsca.pub"); JFP=ABCD-EFGH-JKMN-PQRS-TV01
+jcert() { # principal, minutes
+  ssh-keygen -q -s "$W/jobsca" -I "wv-job test" -n "$1" -V "-1m:+${2:-5}m" -O clear "$W/run.pub"; }
+job() { ssh "${O[@]}" -i "$W/run" -o CertificateFile="$W/run-cert.pub" wv-agent@127.0.0.1 "$@"; }
+cert 600
+out=$(admin "sudo sh -s -- allow-jobs wv-agent '$CA' $JFP" < "$B"); expect "allow-jobs refuses the admin key as a jobs key" '[[ $out == *"FAIL that is the admin or emergency key"* ]]'
+out=$(admin "sudo sh -s -- allow-jobs opc '$JCA' $JFP" < "$B"); expect "allow-jobs refuses the admin account" '[[ $out == *"FAIL that is the admin account"* ]]'
+out=$(admin "sudo sh -s -- allow-jobs wv-agent '$JCA' 'x;id'" < "$B"); expect "allow-jobs refuses a bad computer id" '[[ $out == "FAIL arguments" ]]'
+out=$(admin "sudo sh -s -- allow-jobs wv-agent '$JCA' $JFP" < "$B" 2>&1)
+expect "allow-jobs" '[[ $out == *"PASS jobs from computer $JFP allowed on wv-agent"* && $out != *FAIL* ]]'
+out=$(admin "sudo sh -s -- allow-jobs wv-agent '$JCA' $JFP" < "$B" 2>&1)
+expect "allow-jobs again: still exactly one line, with restrict and the dispatcher" '[[ $(podman exec "$CT" grep -c "wundervault-jobs-ca:$JFP" /home/wv-agent/.ssh/authorized_keys) == 1 && $(podman exec "$CT" grep "wundervault-jobs-ca" /home/wv-agent/.ssh/authorized_keys) == "cert-authority,principals=\"wv-job\",restrict,command=\"/usr/local/lib/wundervault/wv-job\" $JCA wundervault-jobs-ca:$JFP" ]]'
+expect "allow-jobs leaves nothing for the change check to report" '[[ $(daily "sudo -n /usr/local/lib/wundervault/wv-check report") == END ]]'
+expect "the jobs key is not on the admin account" '! podman exec "$CT" grep -q wundervault-jobs-ca /home/opc/.ssh/authorized_keys'
+jcert wv-job
+out=$(job "fetch-file backups 60" 2>&1); rc=$?
+expect "fetch-file with no folder: refused, exit 66" '[[ $rc == 66 && $out == *"no such folder"* ]]'
+daily 'mkdir -p ~/wv-export/backups && echo old > ~/wv-export/backups/a.txt && sleep 1 && echo newest > ~/wv-export/backups/b.txt && sleep 1 && ln -s /etc/hostname ~/wv-export/backups/z-link'
+expect "fetch-file brings back the newest plain file (a newer link is skipped)" '[[ $(job "fetch-file backups 60" 2>/dev/null) == newest ]]'
+expect "the helper's quoted form works too" '[[ $(job "'"'"'fetch-file'"'"' '"'"'backups'"'"' '"'"'60'"'"'" 2>/dev/null) == newest ]]'
+daily 'mkdir -p /tmp/elsewhere && echo x > /tmp/elsewhere/f && ln -s /tmp/elsewhere ~/wv-export/linked'
+out=$(job "fetch-file linked 60" 2>&1); expect "fetch-file refuses a linked folder" '[[ $out == *"no such folder"* ]]'
+daily 'mkdir -p ~/wv-tasks && printf "#!/bin/sh\necho hello\npwd\nenv | sort\n" > ~/wv-tasks/hello && chmod 700 ~/wv-tasks/hello'
+out=$(job "run-task hello 60" 2>/dev/null)
+expect "run-task runs the task in its work folder with a clean environment" '[[ $out == hello*"/home/wv-agent/wv-tasks/hello.work"* && $out != *SSH_* && $out == *"LANG=C.UTF-8"* ]]'
+for bad in "sh -c id" "id" "run-task ../hello 60" "run-task Hello 60" "run-task -hello 60" "run-task hello 0" "run-task hello 21601" \
+           "run-task hello 60 extra" "run-task hello" "run-task hello 60;id" 'run-task hello $(id)' "fetch-file a/b 60" "shell hello 60" ""; do
+  out=$(job "$bad" 2>&1); rc=$?
+  expect "dispatcher refuses: '$bad'" '[[ $rc != 0 && $out != *uid=* && $out != *hello* ]]'
+done
+daily 'ln -s ~/wv-tasks/hello ~/wv-tasks/alias; printf "#!/bin/sh\necho no\n" > ~/wv-tasks/noexec'
+out=$(job "run-task alias 60" 2>&1); expect "run-task refuses a linked task" '[[ $out == *"no such task"* ]]'
+out=$(job "run-task noexec 60" 2>&1); expect "run-task refuses a task that is not executable" '[[ $out == *"no such task"* ]]'
+podman exec "$CT" sh -c 'printf "#!/bin/sh\necho rootowned\n" > /home/wv-agent/wv-tasks/rooty; chmod 755 /home/wv-agent/wv-tasks/rooty'
+out=$(job "run-task rooty 60" 2>&1); expect "run-task refuses a task the account does not own" '[[ $out == *"no such task"* ]]'
+out=$(ssh "${O[@]}" -tt -i "$W/run" -o CertificateFile="$W/run-cert.pub" wv-agent@127.0.0.1 "run-task hello 60" 2>&1)
+expect "a job pass gets no terminal" '[[ $out == *"PTY allocation request failed"* && $out != */dev/pts* ]]'
+expect "a job pass cannot forward a connection" '! ssh "${O[@]}" -i "$W/run" -o CertificateFile="$W/run-cert.pub" -W 127.0.0.1:22 wv-agent@127.0.0.1 </dev/null 2>/dev/null | grep -q SSH-'
+daily 'printf "#!/bin/sh\nsleep 120\n" > ~/wv-tasks/sleeper && chmod 700 ~/wv-tasks/sleeper'
+t0=$(date +%s); job "run-task sleeper 3" >/dev/null 2>&1; rc=$?; took=$(( $(date +%s) - t0 ))
+expect "the server ends a task at its time limit ($took s for 3 s, exit $rc)" '[[ $took -le 8 && $rc == 124 ]]'
+expect "...and nothing of it is left running" '[[ -z $(podman exec "$CT" ps -u wv-agent -o comm= | grep sleep) ]]'
+job "run-task sleeper 20" >/dev/null 2>&1 & bg=$!; sleep 2
+out=$(job "run-task sleeper 20" 2>&1); rc=$?
+expect "a second run of the same task waits its turn: exit 75" '[[ $rc == 75 && $out == *"already running"* ]]'
+kill $bg 2>/dev/null; wait $bg 2>/dev/null; podman exec "$CT" pkill -u wv-agent sleep >/dev/null 2>&1; sleep 1
+jcert wv-admin
+expect "a jobs-key certificate for wv-admin is refused on the everyday account" '! job "run-task hello 60" >/dev/null 2>&1'
+expect "...and on the admin account" '! ssh "${O[@]}" -i "$W/run" -o CertificateFile="$W/run-cert.pub" opc@127.0.0.1 true >/dev/null 2>&1'
+jcert wv-job
+expect "a wv-job certificate cannot sign in to the admin account" '! ssh "${O[@]}" -i "$W/run" -o CertificateFile="$W/run-cert.pub" opc@127.0.0.1 true >/dev/null 2>&1'
+expect "the jobs key itself (no certificate) cannot sign in" '! ssh "${O[@]}" -i "$W/jobsca" -o CertificateFile=/dev/null wv-agent@127.0.0.1 true >/dev/null 2>&1'
+ssh-keygen -q -s "$W/jobsca" -I old -n wv-job -V "-10m:-5m" -O clear "$W/run.pub"
+expect "an expired job pass is refused" '! job "run-task hello 60" >/dev/null 2>&1'
+jcert wv-job
+out=$(admin "sudo sh -s -- stop-jobs wv-agent $JFP" < "$B" 2>&1)
+expect "stop-jobs" '[[ $out == *"PASS jobs from computer $JFP stopped on wv-agent"* && $out != *FAIL* ]]'
+expect "after stop-jobs a fresh job pass is refused" '! job "run-task hello 60" >/dev/null 2>&1'
+expect "...the everyday key still works and its line is untouched" '[[ $(daily "id -un") == wv-agent && $(podman exec "$CT" grep -c wundervault-everyday /home/wv-agent/.ssh/authorized_keys) == 1 ]]'
+out=$(admin "sudo sh -s -- stop-jobs wv-agent $JFP" < "$B" 2>&1)
+expect "stop-jobs again says so, changes nothing" '[[ $out == *"were not allowed"* ]]'
+
 echo; [ "$FAILS" = 0 ] && echo "ALL PASS" || echo "$FAILS FAILED"
 exit "$FAILS"

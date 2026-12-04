@@ -5,9 +5,9 @@ set -eu
 cd "$(dirname "$0")"
 python3 - <<'PY'
 s = open('wv-setup.sh').read()
-for tag, f in (('@@WV_ADMIN_SESSION@@', 'wv-admin-session'), ('@@WV_CHECK@@', 'wv-check')):
+for tag, f in (('@@WV_ADMIN_SESSION@@', 'wv-admin-session'), ('@@WV_CHECK@@', 'wv-check'), ('@@WV_JOB@@', 'wv-job')):
     body = open(f).read().rstrip('\n')
-    assert 'WVSESSION' not in body and 'WVCHECK' not in body
+    assert 'WVSESSION' not in body and 'WVCHECK' not in body and 'WVJOB' not in body
     assert s.count(tag) == 1
     s = s.replace(tag, body)
 open('wv-setup.bundled.sh', 'w').write(s)

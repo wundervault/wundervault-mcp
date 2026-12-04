@@ -1,0 +1,78 @@
+#!/bin/sh
+# wv-job: the ONLY program a Wundervault job certificate can run (site SPEC-computer-jobs §4).
+#
+# The everyday account's authorized_keys trusts a computer's jobs key as a certificate authority
+# for principal "wv-job", with `restrict` (no pty, no forwarding) and command= this file. sshd
+# runs it whatever the client asked for and puts the request in SSH_ORIGINAL_COMMAND, which is
+# read here as DATA: a fixed character set, single quotes dropped (the helper quotes each word),
+# exactly three words, each checked against its own pattern. Nothing is evaluated.
+#
+#   fetch-file NAME LIMIT   the newest plain file in ~/wv-export/NAME/ is written to stdout
+#   run-task NAME LIMIT     ~/wv-tasks/NAME runs in ~/wv-tasks/NAME.work/ with a clean environment
+#
+# LIMIT is seconds (1-21600): the run is ended HERE when it passes, because the certificate's
+# expiry stops new logins only, never a command already running. One run per (type, name) at a
+# time: a second one exits 75 at once. It runs as the everyday account, so it can do nothing an
+# everyday sign-in could not; what it adds is that a job pass can do ONLY this.
+set -u
+umask 077
+PATH=/usr/local/bin:/usr/bin:/bin
+export PATH
+refuse() { echo "wv-job: $1" >&2; exit "${2:-64}"; }
+
+cmd=${SSH_ORIGINAL_COMMAND:-}
+[ -n "$cmd" ] || refuse "no job named"
+[ "${#cmd}" -le 200 ] || refuse "refused"
+case $cmd in *[!a-z0-9_\'\ -]*) refuse "refused";; esac
+cmd=$(printf '%s' "$cmd" | tr -d "'")
+set -f
+# shellcheck disable=SC2086
+set -- $cmd
+set +f
+[ $# -eq 3 ] || refuse "refused"
+kind=$1; name=$2; limit=$3
+case $kind in fetch-file|run-task) ;; *) refuse "unknown job type";; esac
+printf '%s' "$name" | grep -Eq '^[a-z0-9][a-z0-9_-]{0,47}$' || refuse "bad name"
+printf '%s' "$limit" | grep -Eq '^[1-9][0-9]{0,4}$' || refuse "bad time limit"
+[ "$limit" -le 21600 ] || refuse "bad time limit"
+
+me=$(id -u)
+home=$(getent passwd "$(id -un)" | cut -d: -f6)
+[ -n "$home" ] && [ -d "$home" ] || refuse "no home folder" 66
+# A folder this account owns and that is not a link.
+own_dir() { [ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -c %u -- "$1")" = "$me" ]; }
+command -v flock >/dev/null 2>&1 || refuse "this server has no flock" 69
+command -v timeout >/dev/null 2>&1 || refuse "this server has no timeout" 69
+
+locks=$home/.wv-job-locks
+[ -e "$locks" ] || mkdir -m 700 -- "$locks" || refuse "cannot make the lock folder" 73
+own_dir "$locks" || refuse "the lock folder is not this account's" 73
+exec 9>>"$locks/$kind-$name.lock" || refuse "cannot open the lock" 73
+flock -n 9 || refuse "already running" 75
+
+case $kind in
+fetch-file)
+  base=$home/wv-export
+  own_dir "$base" && own_dir "$base/$name" || refuse "no such folder" 66
+  # Plain files only (find does not follow links; -type f is false for one), names of safe
+  # characters only, newest first.
+  file=$(find "$base/$name" -mindepth 1 -maxdepth 1 -type f -user "$me" -printf '%T@ %f\n' 2>/dev/null \
+    | grep -E '^[0-9.]+ [A-Za-z0-9._-]{1,200}$' | sort -rn | head -n 1 | cut -d' ' -f2-)
+  [ -n "$file" ] || refuse "the folder has no file to bring back" 66
+  [ -f "$base/$name/$file" ] && [ ! -L "$base/$name/$file" ] || refuse "the file changed; try again" 66
+  echo "wv-job: bringing back $file" >&2
+  exec timeout -k 30 "$limit" cat -- "$base/$name/$file"
+  ;;
+run-task)
+  base=$home/wv-tasks
+  own_dir "$base" || refuse "no tasks folder" 66
+  task=$base/$name
+  [ -f "$task" ] && [ ! -L "$task" ] && [ -x "$task" ] && [ "$(stat -c %u -- "$task")" = "$me" ] || refuse "no such task" 66
+  work=$base/$name.work
+  [ -e "$work" ] || mkdir -m 700 -- "$work" || refuse "cannot make the work folder" 73
+  own_dir "$work" || refuse "the work folder is not this account's" 73
+  cd "$work" || refuse "cannot enter the work folder" 73
+  exec timeout -k 30 "$limit" env -i HOME="$home" USER="$(id -un)" LOGNAME="$(id -un)" \
+    PATH="$PATH" LANG=C.UTF-8 "$task" </dev/null
+  ;;
+esac

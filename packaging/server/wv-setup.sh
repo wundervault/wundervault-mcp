@@ -23,6 +23,13 @@
 #       again, so any other change still shows on the next check.
 #   accept
 #       D14 "Accept as normal": record the baseline again.
+#   allow-jobs EVERYDAY_USER JOBS_CA_PUB COMPUTER_FP
+#       SPEC-computer-jobs §4: install the job dispatcher, make ~/wv-export and ~/wv-tasks for the
+#       everyday account, and trust one computer's jobs key on the EVERYDAY account only, as a
+#       certificate authority for principal wv-job, restricted to the dispatcher. Re-running
+#       replaces that computer's line. Never the admin account; never a key setup protects.
+#   stop-jobs EVERYDAY_USER COMPUTER_FP
+#       Remove that computer's jobs line from the everyday account. Nothing else.
 set -eu
 umask 077
 LIB=/usr/local/lib/wundervault
@@ -70,6 +77,56 @@ WVCHECK
   for f in wv-admin-session wv-check; do
     chown root:root "$LIB/$f.new"; chmod 755 "$LIB/$f.new"; mv -f "$LIB/$f.new" "$LIB/$f"
   done
+}
+
+# The job dispatcher (SPEC-computer-jobs §4), only where jobs are allowed.
+install_job_program() {
+  safe_ancestors "$(dirname "$LIB")" || die "a folder above $LIB can be changed by someone other than root; refusing"
+  install -d -o root -g root -m 755 "$LIB"
+  cat > "$LIB/wv-job.new" <<'WVJOB'
+@@WV_JOB@@
+WVJOB
+  chown root:root "$LIB/wv-job.new"; chmod 755 "$LIB/wv-job.new"; mv -f "$LIB/wv-job.new" "$LIB/wv-job"
+}
+# What changed since the last check is said first (NOTE lines, kept on the server), then the
+# server as it is now becomes normal: a jobs step must never hide an earlier change unseen.
+report_then_baseline() {
+  if [ -f "$STATE/baseline" ] && [ -x "$LIB/wv-check" ]; then
+    drift=$("$LIB/wv-check" report 2>/dev/null | grep -E '^(NEW|GONE)' | tr '\t' ' ')
+    if [ -n "$drift" ]; then
+      n=$(printf '%s\n' "$drift" | wc -l | tr -d ' ')
+      kept="$STATE/changes-before-jobs-$(date -u +%Y%m%dT%H%M%SZ).txt"
+      printf '%s\n' "$drift" > "$kept"; chmod 600 "$kept"
+      echo "NOTE $n change(s) since the last check, now recorded as normal; review them:"
+      printf '%s\n' "$drift" | head -n 15 | sed 's/^/NOTE changed: /'
+      [ "$n" -gt 15 ] && echo "NOTE and $((n - 15)) more: the whole list is in $kept on the server (root only)"
+    fi
+    "$LIB/wv-check" baseline >/dev/null
+  fi
+}
+fp_ok() { printf '%s' "$1" | grep -Eq '^[0-9A-Z]{4}(-[0-9A-Z]{4}){4}$'; }
+everyday_ok() {
+  getent passwd "$1" >/dev/null || die "everyday account $1 does not exist; set up everyday access first"
+  [ -f "$STATE/admin_user" ] && [ "$(cat "$STATE/admin_user")" = "$1" ] && die "that is the admin account; jobs run on the everyday account only"
+  [ "$1" = root ] && die "jobs never run as root"
+  for g in sudo wheel docker adm root lxd libvirt; do
+    if id -nG "$1" | tr ' ' '\n' | grep -qx "$g"; then die "$1 is in group $g; jobs need an account without admin groups"; fi
+  done
+}
+# Drop every line of FILE (as OWNER) whose LAST field is exactly TAG; sets $gone to how many went.
+# Not run in $( ): a die inside must end the script with its FAIL line, not vanish into a variable.
+ak_drop_tag() {
+  file=$1; tag=$2; owner=$3
+  ak_link "$file" && die "$file is a link; refusing to touch it"
+  src=$(work); out=$(work)
+  ak_take "$owner" "$file" "$src" || { rm -f "$src" "$out"; die "could not read $file as $owner"; }
+  awk -v tag="$tag" '$NF != tag' "$src" > "$out"
+  gone=$(awk -v tag="$tag" '$NF == tag' "$src" | wc -l | tr -d ' ')
+  if [ "$gone" -gt 0 ]; then
+    ak_unchanged "$owner" "$file" "$src" || { rm -f "$src" "$out"; exit 2; }
+    ak_write "$owner" "$file" < "$out" || { rm -f "$src" "$out"; die "could not write $file as $owner"; }
+  fi
+  rm -f "$src" "$out"
 }
 
 # Replace or add one exact line in a root-written copy, then move it into place.
@@ -260,5 +317,34 @@ accept)
   "$LIB/wv-check" baseline >/dev/null
   ok "the server as it is now is the new normal"
   ;;
-*) die "unknown step (prepare | finalize | status | remove-key | accept)";;
+allow-jobs)
+  everyday=${1:-}; ca=${2:-}; fp=${3:-}
+  user_ok "$everyday" && key_ok "$ca" && fp_ok "$fp" || die "arguments"
+  everyday_ok "$everyday"
+  blob=$(printf '%s' "$ca" | cut -d' ' -f2)
+  if [ -f "$STATE/protected-keys" ] && grep -qxF -- "$blob" "$STATE/protected-keys"; then
+    die "that is the admin or emergency key; a jobs key must be its own"
+  fi
+  install_job_program
+  ok "job dispatcher installed ($LIB/wv-job)"
+  ehome=$(home_of "$everyday"); [ -d "$ehome" ] || die "everyday home missing"
+  as_user "$everyday" sh -c 'set -e; umask 077; cd "$1"; for d in wv-export wv-tasks; do [ -L "$d" ] && exit 3; [ -d "$d" ] || mkdir -m 700 "$d"; done' wv-dirs "$ehome" \
+    || die "could not make ~/wv-export and ~/wv-tasks for $everyday"
+  ok "folders ready: ~/wv-export (files to bring back) and ~/wv-tasks (tasks to run)"
+  tag="wundervault-jobs-ca:$fp"
+  file=$(ak_file "$everyday")
+  ak_drop_tag "$file" "$tag" "$everyday"
+  ak_add "$file" "cert-authority,principals=\"wv-job\",restrict,command=\"$LIB/wv-job\" $ca $tag" "$everyday"
+  ok "jobs from computer $fp allowed on $everyday (job passes only; no shell, no forwarding)"
+  report_then_baseline
+  ;;
+stop-jobs)
+  everyday=${1:-}; fp=${2:-}
+  user_ok "$everyday" && fp_ok "$fp" || die "arguments"
+  getent passwd "$everyday" >/dev/null || die "no such account"
+  ak_drop_tag "$(ak_file "$everyday")" "wundervault-jobs-ca:$fp" "$everyday"
+  if [ "$gone" -gt 0 ]; then ok "jobs from computer $fp stopped on $everyday"; else ok "jobs from computer $fp were not allowed on $everyday"; fi
+  report_then_baseline
+  ;;
+*) die "unknown step (prepare | finalize | status | remove-key | accept | allow-jobs | stop-jobs)";;
 esac
