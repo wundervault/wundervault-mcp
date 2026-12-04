@@ -16,7 +16,8 @@ export type JobSchedule =
 
 export interface JobDefinition {
   v: 1;
-  type: 'job-set';
+  /** job-set = an older job held by an agent's route; cjob-set = a computer job (SPEC-computer-jobs). */
+  type: 'job-set' | 'cjob-set';
   broker: string;
   order_id: string;
   issued_at: string;
@@ -31,7 +32,22 @@ export interface JobDefinition {
   timeout_s: number;
   /** The command's output is a FILE the helper keeps (a backup), not text. Absent = text job. */
   file?: JobFile;
+  /** Computer jobs only: what the owner approved, kept to rebuild and re-check the order. */
+  computer?: ComputerJobFields;
 }
+
+/** A computer job's own fields (site SPEC-computer-jobs §6). `reply_key` seals answers for the owner. */
+export interface ComputerJobFields {
+  recipe: 'fetch-file' | 'run-task';
+  arg: string;
+  server_id: string;
+  host_key: string;
+  reply_key: string;
+}
+
+/** Checks a definition: the sealed order on apply, the stored copy on every read. */
+export type JobValidator = (o: unknown, fingerprint: string, nowMs: number) =>
+  { ok: true; job: JobDefinition } | { ok: false; reason: string };
 
 /** A file job: at most max_bytes per copy, the last `keep` copies kept. */
 export interface JobFile { max_bytes: number; keep: number }
@@ -123,8 +139,9 @@ export interface JobRoute extends JobClient {
   ops: ServerRunner;
   outputDir: string;
   authorize(job: JobDefinition): Promise<{ ok: true } | { ok: false; reason: string }>;
-  /** Seal a failed run's last lines for the owner (the account's vault key). Optional. */
-  sealForOwner?(aad: string, value: unknown): Promise<{ ciphertext: string; nonce: string }>;
+  /** Seal a failed run's last lines for the owner (the account's vault key, or a computer job's
+   *  reply key, which is why the job is passed). Optional. */
+  sealForOwner?(aad: string, value: unknown, job: StoredJob): Promise<{ ciphertext: string; nonce: string }>;
   recordRun(job: StoredJob, run: LocalJobRun): Promise<void>;
   /** A signed local line when the owner pauses, resumes or deletes a job (optional). */
   recordChange?(job: StoredJob, change: 'paused' | 'resumed' | 'deleted'): Promise<void>;
@@ -239,7 +256,7 @@ function atomicJson(file: string, value: unknown): void {
 }
 
 export class JobStore {
-  constructor(private file: string) {}
+  constructor(private file: string, private validate: JobValidator = validateJobOrder) {}
 
   private read(): { jobs: Record<string, StoredJob> } {
     let value: unknown;
@@ -257,7 +274,7 @@ export class JobStore {
           !STATES.includes(raw.state as JobState) || !Number.isFinite(isoMs(raw.applied_at))) {
         throw new Error('invalid job store');
       }
-      const checked = validateJobOrder(raw.def, String(raw.def.broker), isoMs(raw.def.issued_at));
+      const checked = this.validate(raw.def, String(raw.def.broker), isoMs(raw.def.issued_at));
       if (!checked.ok || checked.job.job_id !== id) throw new Error('invalid job store');
       for (const key of ['last_run_at', 'last_scheduled', 'last_run_now_at']) {
         if (raw[key] !== undefined && !Number.isFinite(isoMs(raw[key]))) throw new Error('invalid job store');
@@ -274,7 +291,7 @@ export class JobStore {
 
   apply(def: JobDefinition, agentId: string, now: Date): { ok: true } | { ok: false; reason: string } {
     if (!ID.test(agentId) || !Number.isFinite(now.getTime())) return { ok: false, reason: 'malformed' };
-    const checked = validateJobOrder(def, def.broker, now.getTime());
+    const checked = this.validate(def, def.broker, now.getTime());
     if (!checked.ok) return checked;
     const all = this.read();
     const old = all.jobs[def.job_id];
@@ -713,7 +730,7 @@ export async function runDue(args: {
           // The owner sees why it failed, in the vault only: the site carries bytes it can't read.
           if (!run.ok && run.tail && route.sealForOwner) {
             try {
-              const sealed = await route.sealForOwner(`wv-job-error-v1|${id}|${run.run_id}`, { v: 1, job_id: id, run_id: run.run_id, tail: run.tail });
+              const sealed = await route.sealForOwner(`wv-job-error-v1|${id}|${run.run_id}`, { v: 1, job_id: id, run_id: run.run_id, tail: run.tail }, job);
               run.error_ciphertext = sealed.ciphertext; run.error_nonce = sealed.nonce;
             } catch { /* the summary still goes, without details */ }
           }

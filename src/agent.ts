@@ -53,7 +53,12 @@ import {
 import { loadOrCreateIdentity, logSignerFromIdentity, brokerPublicKeyObject } from './broker-key.js';
 import { startPolling, updateSpoolDir } from './broker-update.js';
 import { JobStore, runDue, type JobRoute } from './jobs.js';
-import { SetupRecords, bundledScript, runSetup, runRemoveOrAccept, runListKeys, runChangeCheck, sealForOwner, resultAad, checkAad, fitLines, adminDestination } from './server-setup.js';
+import { ComputerClient, computerRoute, handleComputerOrders, jobsCaBinding, loadOrCreateJobsCa,
+  validateStoredComputerJob } from './computer-jobs.js';
+import { BrokerSigner } from './broker-sign.js';
+import { openBrokerBlob } from './broker-key.js';
+import { allowedOrigins } from './enrol.js';
+import { SetupRecords, bundledScript, runSetup, runRemoveOrAccept, runJobsAccess, runListKeys, runChangeCheck, sealForOwner, resultAad, checkAad, fitLines, adminDestination } from './server-setup.js';
 import type { OrderClient } from './broker-update.js';
 import { load as loadNetworkShape } from './network-store.js';
 import { BrokerOps, type ActivitySink } from './broker-ops.js';
@@ -796,6 +801,39 @@ class AgentDaemon {
         throw new Error('status not delivered');
       },
     };
+    // SPEC-computer-jobs: this computer's OWN jobs, the owner's grants, run with no agent. The
+    // computer signs its requests with its pairing key alone and runs each job with a job pass.
+    const cjobs = new JobStore(path.join(systemRoot(), 'computer-jobs.json'), validateStoredComputerJob);
+    const handledOrders = new Set<string>();
+    let computer: { client: ComputerClient; open: (b64: string) => Buffer; route: JobRoute } | null = null;
+    try {
+      const identity = loadOrCreateIdentity();
+      const client = new ComputerClient(allowedOrigins()[0]!, new BrokerSigner(identity.privateKeyPem), fingerprint);
+      const ca = loadOrCreateJobsCa(systemRoot());
+      computer = {
+        client,
+        open: (b64) => openBrokerBlob(identity.privateKeyPem, b64),
+        route: computerRoute(client, cjobs, { ca: () => loadOrCreateJobsCa(systemRoot()), tmpRoot: systemRoot() },
+          path.join(systemRoot(), 'computer-job-output'), (m) => console.error(`[wundervault-agent] ${m}`)),
+      };
+      // Publish the jobs key (signed by the pairing key) until it lands; an unpaired computer
+      // keeps getting refused, so this stays cheap. A failure never stops the daemon.
+      const binding = jobsCaBinding(ca, identity.privateKeyPem);
+      void (async () => {
+        for (let attempt = 1; ; attempt++) {
+          try { await client.putJobsCa(binding); return; } catch (e) {
+            if ((e as { status?: number }).status === 409) {
+              console.error('[wundervault-agent] The vault holds a different jobs key for this computer; pair it again to change it.');
+              return;
+            }
+            if (attempt === 1) console.error('[wundervault-agent] Could not publish this computer\'s jobs key yet; retrying every 30 minutes.');
+          }
+          await new Promise<void>((r) => { const t = setTimeout(r, 30 * 60_000); t.unref?.(); });
+        }
+      })();
+    } catch (e) {
+      console.error(`[wundervault-agent] Computer jobs are off on this computer: ${String((e as Error).message ?? e).split('\n')[0]!.slice(0, 160)}`);
+    }
     const records = new SetupRecords(path.join(systemRoot(), 'server-setups.json'));
     // Vault jobs: definitions the owner approved, kept in the helper's own folder (0600).
     const jobs = new JobStore(path.join(systemRoot(), 'jobs.json'));
@@ -827,7 +865,9 @@ class AgentDaemon {
               ? await runSetup(route.ops, order, script, records)
               : order.type === 'list-keys'
                 ? await runListKeys(route.ops, records.get(order.entry_id), order.destination)
-                : await runRemoveOrAccept(route.ops, order, script);
+                : order.type === 'allow-jobs' || order.type === 'stop-jobs'
+                  ? await runJobsAccess(route.ops, order, script)
+                  : await runRemoveOrAccept(route.ops, order, script);
           } catch (e) {
             outcome = { ok: false, lines: [`FAIL the helper app stopped: ${String((e as Error).message ?? e).split('\n')[0]!.slice(0, 160)}`] };
           }
@@ -898,6 +938,16 @@ class AgentDaemon {
         })();
       },
       afterPoll: async () => {
+        // The computer's own jobs first: they need no agent and no server set up from here.
+        if (computer) {
+          try {
+            await handleComputerOrders({ client: computer.client, store: cjobs, fingerprint, open: computer.open,
+              now: () => new Date(), handled: handledOrders, log });
+          } catch { log('Computer job orders could not be fetched this poll'); }
+          try {
+            await runDue({ store: cjobs, routes: [computer.route], now: new Date(), running: jobRunning });
+          } catch { log('Computer jobs could not run this poll'); }
+        }
         // Jobs first, every poll: the change check below returns early when no server is set up.
         try {
           const jobRoutes: JobRoute[] = routes().map((r) => ({

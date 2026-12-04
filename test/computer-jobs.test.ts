@@ -1,0 +1,320 @@
+import { describe, it, expect } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  COMPUTER_ROUTE_ID, ComputerClient, computerRoute, ed25519Identity, handleComputerOrders, jobsCaBinding, jobsCaLine,
+  loadOrCreateJobsCa, openComputerJobOrder, orderReplyAad, passRunner, sealReply, validateComputerJobOrder,
+  validateStoredComputerJob, type FetchLike,
+} from '../src/computer-jobs.js';
+import { BrokerSigner } from '../src/broker-sign.js';
+import { JobStore, runDue, type JobRun } from '../src/jobs.js';
+import { jobCertificate } from '../src/ssh-cert.js';
+
+const FP = 'ABCD-EFGH-JKMN-PQRS-TV01';
+const HOST_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl';
+
+function tmp(): string { return fs.mkdtempSync(path.join(os.tmpdir(), 'wv-cjobs-')); }
+
+function sealed(over: Record<string, unknown> = {}): Record<string, unknown> {
+  const now = Date.now();
+  const o: Record<string, unknown> = {
+    v: 1, type: 'cjob-set', broker: FP, order_id: 'order_' + crypto.randomBytes(9).toString('base64url'),
+    issued_at: new Date(now).toISOString(), expires_at: new Date(now + 3_600_000).toISOString(),
+    job_id: 'job_' + crypto.randomBytes(9).toString('base64url'), version: 1, name: 'Nightly backup',
+    recipe: 'fetch-file', arg: 'backups',
+    server: { id: 'srv1', user: 'wv-agent', host: 'backup.example.com', port: 22, host_key: HOST_KEY },
+    schedule: { kind: 'daily', time: '03:00', tz: 'America/Los_Angeles' }, timeout_s: 3600,
+    file: { max_bytes: 1_000_000, keep: 7 }, reply_key: crypto.randomBytes(32).toString('base64'),
+    ...over,
+  };
+  for (const k of Object.keys(o)) if (o[k] === undefined) delete o[k];   // {file: undefined} = no file
+  return o;
+}
+
+describe('computer job orders (SPEC-computer-jobs §6, checks 8-9)', () => {
+  it('accepts a good order and builds exactly the three dispatcher words', () => {
+    const r = validateComputerJobOrder(sealed(), FP, Date.now());
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.job.argv).toEqual(['fetch-file', 'backups', '3600']);
+    expect(r.job.destination).toBe('wv-agent@backup.example.com');
+    expect(r.job.entry_id).toBe(r.job.job_id);
+    const port = validateComputerJobOrder(sealed({ server: { id: 'srv1', user: 'wv-agent', host: '10.0.0.5', port: 2222, host_key: HOST_KEY } }), FP, Date.now());
+    expect(port.ok && port.job.destination).toBe('wv-agent@10.0.0.5:2222');
+  });
+
+  const refusals: [string, Record<string, unknown>, string?][] = [
+    ['another computer', { broker: 'ZZZZ-EFGH-JKMN-PQRS-TV01' }, 'wrong computer'],
+    ['expired', { issued_at: new Date(Date.now() - 7_200_000).toISOString(), expires_at: new Date(Date.now() - 60_000).toISOString() }, 'expired'],
+    ['too long-lived', { expires_at: new Date(Date.now() + 26 * 3_600_000).toISOString() }],
+    ['an unknown job type', { recipe: 'shell' }],
+    ['a name with a slash', { arg: '../etc' }],
+    ['a name with a space', { arg: 'a b' }],
+    ['a name with a quote', { arg: "a'b" }],
+    ['an uppercase name', { arg: 'Backups' }],
+    ['a leading dash', { arg: '-x' }],
+    ['timeout 0', { timeout_s: 0 }],
+    ['timeout over 6 h', { timeout_s: 21601 }],
+    ['a run-task with a file', { recipe: 'run-task', arg: 'model-fetch' }],
+    ['a fetch-file without a file', { file: undefined }],
+    ['an extra key', { argv: ['sh', '-c', 'id'] }],
+    ['a bad host key', { server: { id: 'srv1', user: 'wv-agent', host: 'h', port: 22, host_key: 'ssh-ed25519 AAAA' } }],
+    ['root', { server: { id: 'srv1', user: 'Root!', host: 'h', port: 22, host_key: HOST_KEY } }],
+    ['a short reply key', { reply_key: crypto.randomBytes(16).toString('base64') }],
+    ['a control character in the name', { name: 'a\u0007b' }],
+  ];
+  for (const [what, over, reason] of refusals) {
+    it(`refuses ${what}`, () => {
+      const o = sealed(over);
+      const r = validateComputerJobOrder(o, FP, Date.now());
+      expect(r.ok).toBe(false);
+      if (reason && !r.ok) expect(r.reason).toBe(reason);
+    });
+  }
+
+  it('refuses an order not sealed post-quantum (no WVB2), without trying to open it', () => {
+    let opened = false;
+    const r = openComputerJobOrder(Buffer.from('WVB1....').toString('base64'), FP, Date.now(), () => { opened = true; return Buffer.from('{}'); });
+    expect(r).toEqual({ ok: false, reason: 'not post-quantum sealed' });
+    expect(opened).toBe(false);
+  });
+
+  it('the store re-checks what it reads back, and refuses a tampered copy', () => {
+    const dir = tmp();
+    const store = new JobStore(path.join(dir, 'cj.json'), validateStoredComputerJob);
+    const r = validateComputerJobOrder(sealed(), FP, Date.now());
+    if (!r.ok) throw new Error(r.reason);
+    expect(store.apply(r.job, COMPUTER_ROUTE_ID, new Date())).toEqual({ ok: true });
+    expect(store.get(r.job.job_id)!.def.argv).toEqual(['fetch-file', 'backups', '3600']);
+    const file = path.join(dir, 'cj.json');
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    raw.jobs[r.job.job_id].def.argv = ['run-task', 'evil', '60'];
+    fs.writeFileSync(file, JSON.stringify(raw));
+    expect(() => store.get(r.job.job_id)).toThrow('invalid job store');
+    raw.jobs[r.job.job_id].def.argv = ['fetch-file', 'backups', '3600'];
+    // jobs.json is the helper's own (0600, its folder 0700): whoever can write it IS the helper.
+    // The server is the boundary for that case; still, a job never names root.
+    raw.jobs[r.job.job_id].def.destination = 'root@backup.example.com';
+    fs.writeFileSync(file, JSON.stringify(raw));
+    expect(() => store.get(r.job.job_id)).toThrow('invalid job store');
+    raw.jobs[r.job.job_id].def.destination = 'wv-agent@backup.example.com';
+    raw.jobs[r.job.job_id].def.computer.recipe = 'shell';
+    fs.writeFileSync(file, JSON.stringify(raw));
+    expect(() => store.get(r.job.job_id)).toThrow('invalid job store');
+  });
+
+  it('an older version never replaces a newer one', () => {
+    const store = new JobStore(path.join(tmp(), 'cj.json'), validateStoredComputerJob);
+    const base = sealed({ version: 3 });
+    const r3 = validateComputerJobOrder(base, FP, Date.now());
+    const r2 = validateComputerJobOrder({ ...base, version: 2, order_id: 'order_older1' }, FP, Date.now());
+    if (!r3.ok || !r2.ok) throw new Error('setup');
+    expect(store.apply(r3.job, COMPUTER_ROUTE_ID, new Date()).ok).toBe(true);
+    expect(store.apply(r2.job, COMPUTER_ROUTE_ID, new Date())).toEqual({ ok: false, reason: 'older version' });
+  });
+});
+
+describe('job pass (check 10)', () => {
+  it('principal wv-job, five minutes, no extensions, signed by the jobs key', () => {
+    const dir = tmp();
+    const ca = loadOrCreateJobsCa(dir);
+    expect(fs.statSync(path.join(dir, 'jobs-ca.pem')).mode & 0o777).toBe(0o600);
+    expect(loadOrCreateJobsCa(dir).keyBlob.equals(ca.keyBlob)).toBe(true);   // made once
+    const run = ed25519Identity(crypto.generateKeyPairSync('ed25519').privateKey, 'run');
+    const now = Math.floor(Date.now() / 1000);
+    const cert = jobCertificate(run, ca, { jobId: 'job_12345678', version: 2, runId: 'run_12345678', now });
+    const certFile = path.join(dir, 'c-cert.pub');
+    fs.writeFileSync(certFile, `ssh-ed25519-cert-v01@openssh.com ${cert.toString('base64')}\n`);
+    const out = execFileSync('ssh-keygen', ['-L', '-f', certFile], { encoding: 'utf8' });
+    expect(out).toMatch(/Principals:\s*\n\s*wv-job\s*\n\s*Critical Options: \(none\)\s*\n\s*Extensions: \(none\)/);
+    expect(out).toContain('Key ID: "wv-job job_12345678 v2 run_12345678"');
+    expect(out).toContain(`Signing CA: ED25519 ${ca.fingerprint}`);
+    const valid = /Valid: from (\S+) to (\S+)/.exec(out)!;
+    const span = (Date.parse(valid[2]!) - Date.parse(valid[1]!)) / 1000;
+    expect(span).toBe(360);
+    expect(() => jobCertificate(ca, ca, { jobId: 'job_12345678', version: 1, runId: 'run_12345678' })).toThrow();
+  });
+
+  it('a jobs key file that is readable by others or a link is refused', () => {
+    const dir = tmp();
+    loadOrCreateJobsCa(dir);
+    fs.chmodSync(path.join(dir, 'jobs-ca.pem'), 0o644);
+    expect(() => loadOrCreateJobsCa(dir)).toThrow(/readable by others/);
+    const d2 = tmp();
+    fs.symlinkSync(path.join(dir, 'jobs-ca.pem'), path.join(d2, 'jobs-ca.pem'));
+    expect(() => loadOrCreateJobsCa(d2)).toThrow(/not a link/);
+  });
+
+  it('the jobs key binding verifies against the pairing key, as the site checks it', () => {
+    const ca = loadOrCreateJobsCa(tmp());
+    const { privateKey, publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+    const b = jobsCaBinding(ca, privateKey.export({ format: 'pem', type: 'pkcs8' }) as string);
+    expect(b.public_key).toBe(jobsCaLine(ca));
+    expect(b.public_key).toMatch(/^ssh-ed25519 [A-Za-z0-9+/]{68}$/);
+    const msg = Buffer.concat([Buffer.from('wundervault-broker-jobs-ca-v1\0'), Buffer.from(b.public_key.split(' ')[1]!, 'base64')]);
+    expect(crypto.verify('sha256', msg, { key: publicKey, dsaEncoding: 'ieee-p1363' }, Buffer.from(b.sig, 'base64'))).toBe(true);
+  });
+
+  it('the pass runner refuses a command or server other than the stored one', async () => {
+    const store = new JobStore(path.join(tmp(), 'cj.json'), validateStoredComputerJob);
+    const r = validateComputerJobOrder(sealed(), FP, Date.now());
+    if (!r.ok) throw new Error(r.reason);
+    store.apply(r.job, COMPUTER_ROUTE_ID, new Date());
+    let ran = false;
+    const runner = passRunner(store, { ca: () => loadOrCreateJobsCa(tmp()), run: async () => { ran = true; return { exitCode: 0, stdout: '', stderr: '' }; } });
+    const a = await runner.serverRun({ entryId: r.job.job_id, destination: r.job.destination, purpose: 'x', argv: () => ['run-task', 'x', '60'] });
+    const b = await runner.serverRun({ entryId: r.job.job_id, destination: 'wv-agent@elsewhere.example.com', purpose: 'x', argv: () => [...r.job.argv] });
+    const c = await runner.serverRun({ entryId: 'job_unknown1', destination: r.job.destination, purpose: 'x', argv: () => [...r.job.argv] });
+    expect([a, b, c].every((x) => 'error' in x)).toBe(true);
+    expect(ran).toBe(false);
+    const ok = await runner.serverRun({ entryId: r.job.job_id, destination: r.job.destination, purpose: 'x', argv: () => [...r.job.argv] });
+    expect(ok).toEqual({ exitCode: 0, stdout: '', stderr: '' });
+  });
+});
+
+describe('the computer signs its own requests (check 1)', () => {
+  it('signs path+body with the pairing key and names its fingerprint; no agent headers', async () => {
+    const { privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+    const seen: { url: string; headers: Record<string, string>; body?: string }[] = [];
+    const fetchFn: FetchLike = async (url, init) => { seen.push({ url, headers: init.headers, ...(init.body ? { body: init.body } : {}) }); return { ok: true, status: 200, text: async () => '{"jobs":[]}' }; };
+    const c = new ComputerClient('https://vault.test', new BrokerSigner(privateKey.export({ format: 'pem', type: 'pkcs8' }) as string), FP, fetchFn);
+    await c.getJobs();
+    await c.postState('order_12345678', 'done', 'saved');
+    expect(seen[0]!.url).toBe('https://vault.test/computer/jobs');
+    expect(seen[0]!.headers['X-Broker-Fingerprint']).toBe(FP);
+    expect(seen[0]!.headers['Authorization']).toBeUndefined();
+    expect(seen[0]!.headers['X-Api-Key-Hmac']).toBeUndefined();
+    expect(seen[1]!.body).toBe('{"state":"done","detail":"saved"}');
+    const bad: FetchLike = async () => ({ ok: false, status: 404, text: async () => '{}' });
+    await expect(new ComputerClient('https://vault.test', new BrokerSigner(privateKey.export({ format: 'pem', type: 'pkcs8' }) as string), FP, bad).getJobs())
+      .rejects.toMatchObject({ status: 404 });
+  });
+});
+
+describe('orders: opened, checked, answered sealed (checks 8, 11)', () => {
+  function fakeClient(orders: { id: string; kind: string; ciphertext: string }[]) {
+    const states: [string, string, string][] = [];
+    const results: [string, { ciphertext: string; nonce: string }][] = [];
+    const client = {
+      getOrders: async () => ({ orders }),
+      postState: async (id: string, s: string, d: string) => { states.push([id, s, d]); },
+      postResult: async (id: string, sealedRes: { ciphertext: string; nonce: string }) => { results.push([id, sealedRes]); },
+    } as unknown as ComputerClient;
+    return { client, states, results };
+  }
+  const wvb2 = (o: unknown) => Buffer.concat([Buffer.from('WVB2'), Buffer.from(JSON.stringify(o))]).toString('base64');
+  const opener = (b64: string) => Buffer.from(b64, 'base64').subarray(4);
+
+  it('keeps a good order and answers under the reply key', async () => {
+    const o = sealed();
+    const store = new JobStore(path.join(tmp(), 'cj.json'), validateStoredComputerJob);
+    const f = fakeClient([{ id: o.order_id as string, kind: 'cjob-set', ciphertext: wvb2(o) }]);
+    await handleComputerOrders({ client: f.client, store, fingerprint: FP, open: opener, now: () => new Date(), handled: new Set(), log: () => {} });
+    expect(store.get(o.job_id as string)).toBeDefined();
+    expect(f.states.map((s) => s[1])).toEqual(['working', 'done']);
+    const [id, res] = f.results[0]!;
+    const key = Buffer.from(o.reply_key as string, 'base64');
+    const body = Buffer.from(res.ciphertext, 'base64');
+    const d = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(res.nonce, 'base64'));
+    d.setAAD(Buffer.from(orderReplyAad(FP, id)));
+    d.setAuthTag(body.subarray(body.length - 16));
+    const plain = JSON.parse(Buffer.concat([d.update(body.subarray(0, body.length - 16)), d.final()]).toString());
+    expect(plain.ok).toBe(true);
+    expect(plain.lines[0]).toMatch(/^PASS job "Nightly backup" saved/);
+  });
+
+  it('refuses an order filed under another id, for another computer, or of another kind; keeps nothing', async () => {
+    const a = sealed(); const b = sealed({ broker: 'ZZZZ-EFGH-JKMN-PQRS-TV01' }); const c = sealed();
+    const store = new JobStore(path.join(tmp(), 'cj.json'), validateStoredComputerJob);
+    const f = fakeClient([
+      { id: 'order_otherid1', kind: 'cjob-set', ciphertext: wvb2(a) },
+      { id: b.order_id as string, kind: 'cjob-set', ciphertext: wvb2(b) },
+      { id: c.order_id as string, kind: 'setup', ciphertext: wvb2(c) },
+    ]);
+    await handleComputerOrders({ client: f.client, store, fingerprint: FP, open: opener, now: () => new Date(), handled: new Set(), log: () => {} });
+    expect(store.entries()).toEqual([]);
+    expect(f.states.filter((s) => s[1] === 'failed').map((s) => s[2])).toEqual(
+      ['not saved: id mismatch', 'not saved: wrong computer', 'not saved: not supported']);
+  });
+
+  it('sealReply refuses a key that is not 32 bytes', () => {
+    expect(() => sealReply(Buffer.alloc(16).toString('base64'), 'x', {})).toThrow();
+  });
+});
+
+/**
+ * Against a REAL sshd (the test-setup.sh container, left running on 127.0.0.1:2299):
+ *   WV_CJOBS_SSHD=127.0.0.1:2299 npx vitest run test/computer-jobs.test.ts
+ * Allows this test's jobs key with the real allow-jobs step, then runs both job types through the
+ * real scheduler, pass and dispatcher; then a wrong server identity, then stop-jobs.
+ */
+const target = process.env.WV_CJOBS_SSHD;
+const ct = process.env.WV_CJOBS_CONTAINER ?? 'wv-admin-test';
+(target ? describe : describe.skip)('end to end against a real sshd (checks 9-12, 17)', () => {
+  const pod = (args: string[], input?: string) => execFileSync('podman', args, { encoding: 'utf8', ...(input !== undefined ? { input } : {}) });
+  const script = path.join(__dirname, '..', 'packaging', 'server', 'wv-setup.bundled.sh');
+
+  it('fetch-file and run-task run on schedule with a job pass; a wrong host key and stop-jobs refuse', async () => {
+    const [host, portS] = target!.split(':');
+    const port = Number(portS);
+    const dir = tmp();
+    const ca = loadOrCreateJobsCa(dir);
+    const allow = pod(['exec', '-i', ct, 'sh', '-s', '--', 'allow-jobs', 'wv-agent', jobsCaLine(ca), FP], fs.readFileSync(script, 'utf8'));
+    expect(allow).toContain(`PASS jobs from computer ${FP} allowed on wv-agent`);
+    pod(['exec', '-u', 'wv-agent', ct, 'sh', '-c',
+      'mkdir -p ~/wv-export/backups ~/wv-tasks && rm -f ~/wv-export/backups/* && head -c 300000 /dev/urandom > ~/wv-export/backups/db.dump && ' +
+      'printf "#!/bin/sh\\necho model-fetch ran in \\$(pwd)\\n" > ~/wv-tasks/model-fetch && chmod 700 ~/wv-tasks/model-fetch']);
+    const want = crypto.createHash('sha256').update(Buffer.from(pod(['exec', '-u', 'wv-agent', ct, 'sh', '-c', 'base64 -w0 ~/wv-export/backups/db.dump']), 'base64')).digest('hex');
+    const hostKey = pod(['exec', ct, 'cat', '/etc/ssh/ssh_host_ed25519_key.pub']).trim().split(' ').slice(0, 2).join(' ');
+
+    const store = new JobStore(path.join(dir, 'cj.json'), validateStoredComputerJob);
+    const server = { id: 'srv1', user: 'wv-agent', host, port, host_key: hostKey };
+    const fetchJob = validateComputerJobOrder(sealed({ server }), FP, Date.now());
+    const taskJob = validateComputerJobOrder(sealed({ server, recipe: 'run-task', arg: 'model-fetch', timeout_s: 60, file: undefined, name: 'Model downloads' }), FP, Date.now());
+    if (!fetchJob.ok || !taskJob.ok) throw new Error('setup');
+    store.apply(fetchJob.job, COMPUTER_ROUTE_ID, new Date());
+    store.apply(taskJob.job, COMPUTER_ROUTE_ID, new Date());
+
+    const posted: [string, JobRun][] = [];
+    const client = {
+      getJobs: async () => ({ jobs: [fetchJob.job, taskJob.job].map((j) => ({ id: j.job_id, version: j.version, state: 'active', run_now: true })) }),
+      postJobRun: async (id: string, run: JobRun) => { posted.push([id, run]); },
+    } as unknown as ComputerClient;
+    const out = path.join(dir, 'out');
+    const route = computerRoute(client, store, { ca: () => ca, tmpRoot: dir }, out);
+    const running = new Set<string>();
+    await runDue({ store, routes: [route], now: new Date(), running });
+    await runDue({ store, routes: [route], now: new Date(Date.now() + 1000), running });   // the second waits on the shared server lock
+
+    const byId = new Map(posted.map(([id, r]) => [id, r]));
+    const f = byId.get(fetchJob.job.job_id)!; const t = byId.get(taskJob.job.job_id)!;
+    expect(f.ok).toBe(true);
+    expect(f.bytes).toBe(300000);
+    const kept = fs.readdirSync(path.join(out, fetchJob.job.job_id)).filter((n) => n.endsWith('.file'));
+    expect(kept.length).toBe(1);
+    expect(crypto.createHash('sha256').update(fs.readFileSync(path.join(out, fetchJob.job.job_id, kept[0]!))).digest('hex')).toBe(want);
+    expect(t.ok).toBe(true);
+    const text = fs.readdirSync(path.join(out, taskJob.job.job_id)).filter((n) => n.endsWith('.out'));
+    expect(fs.readFileSync(path.join(out, taskJob.job.job_id, text[0]!), 'utf8')).toBe('model-fetch ran in /home/wv-agent/wv-tasks/model-fetch.work\n');
+    // Nothing is left behind: no socket folders, no key files.
+    expect(fs.readdirSync(dir).filter((n) => n.startsWith('wv-job-'))).toEqual([]);
+
+    // A server that shows another identity is refused (pinned host key).
+    const wrong = sealed({ server: { ...server, host_key: HOST_KEY }, recipe: 'run-task', arg: 'model-fetch', timeout_s: 60, file: undefined });
+    const w = validateComputerJobOrder(wrong, FP, Date.now());
+    if (!w.ok) throw new Error(w.reason);
+    store.apply(w.job, COMPUTER_ROUTE_ID, new Date());
+    const res = await passRunner(store, { ca: () => ca, tmpRoot: dir }).serverRun({ entryId: w.job.job_id, destination: w.job.destination, purpose: 'x', argv: () => [...w.job.argv] });
+    expect('error' in res || res.exitCode !== 0).toBe(true);
+    expect('error' in res ? '' : res.stdout).not.toContain('model-fetch ran');
+
+    // stop-jobs: a fresh pass is refused.
+    const stop = pod(['exec', '-i', ct, 'sh', '-s', '--', 'stop-jobs', 'wv-agent', FP], fs.readFileSync(script, 'utf8'));
+    expect(stop).toContain('stopped on wv-agent');
+    const after = await passRunner(store, { ca: () => ca, tmpRoot: dir }).serverRun({ entryId: taskJob.job.job_id, destination: taskJob.job.destination, purpose: 'x', argv: () => [...taskJob.job.argv] });
+    expect('error' in after || after.exitCode !== 0).toBe(true);
+  }, 120_000);
+});

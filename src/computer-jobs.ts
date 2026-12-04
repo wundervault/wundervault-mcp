@@ -1,0 +1,421 @@
+/**
+ * Jobs that belong to the owner and run on THIS computer (site SPEC-computer-jobs, helper 2.11.0).
+ *
+ * No agent is involved. The computer signs its own requests with the pairing key the owner
+ * confirmed by fingerprint (`/computer/*` routes), fetches the owner's sealed job orders (sealed
+ * in the browser to this computer's hybrid P-256 + ML-KEM-768 key), and runs each job over SSH
+ * with a JOB PASS: a certificate for a fresh per-run key, signed by this computer's own jobs key,
+ * good for five minutes, principal "wv-job" only. The server lets that pass run exactly one
+ * program, its dispatcher, which allows only the two job types and checks every word itself.
+ *
+ * What the owner reads back (an order's result, a failed run's last lines) is sealed with the
+ * job's reply key, a 32-byte key the owner's page made and sealed inside the order. The site
+ * relays bytes it cannot read.
+ */
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { JobStore, type JobDefinition, type JobRoute, type JobRun, type JobStatus, type JobValidator,
+  validJobFile, type StoredJob } from './jobs.js';
+import { canonicalDestination, type ServerRunner } from './server-setup.js';
+import { runSshWithAgent, startAgent, type LoadedIdentity } from './ssh-agent.js';
+import { jobCertificate } from './ssh-cert.js';
+import { isSshHostKey, knownHostsLine, normalizeSshTarget } from './ssh-pin.js';
+
+export const COMPUTER_ROUTE_ID = 'computer-jobs';
+export const RECIPES = ['fetch-file', 'run-task'] as const;
+export const JOB_ARG = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+export const JOBS_CA_DOMAIN = 'wundervault-broker-jobs-ca-v1';
+const ID = /^[A-Za-z0-9_-]{8,64}$/;
+const USER = /^[a-z_][a-z0-9_-]{0,31}$/;
+const SERVER_ID = /^[A-Za-z0-9_-]{1,32}$/;
+/** A computer may be off for a while (a NAS asleep): an order stays good for a day, like the site's. */
+const ORDER_LIFETIME_MS = 25 * 3_600_000;
+export const COMPUTER_MAX_TIMEOUT_S = 6 * 3600;
+
+// ── identities ──────────────────────────────────────────────────────────────
+
+function sshStr(b: Buffer | string): Buffer {
+  const v = Buffer.isBuffer(b) ? b : Buffer.from(b, 'utf8');
+  const n = Buffer.alloc(4); n.writeUInt32BE(v.length, 0);
+  return Buffer.concat([n, v]);
+}
+
+/** An in-memory ed25519 identity in the shape the signing agent serves. */
+export function ed25519Identity(privateKey: crypto.KeyObject, comment: string): LoadedIdentity {
+  const publicKey = crypto.createPublicKey(privateKey);
+  const raw = Buffer.from(publicKey.export({ format: 'jwk' }).x as string, 'base64url');
+  if (raw.length !== 32) throw new Error('not an ed25519 key');
+  const keyBlob = Buffer.concat([sshStr('ssh-ed25519'), sshStr(raw)]);
+  const fingerprint = 'SHA256:' + crypto.createHash('sha256').update(keyBlob).digest('base64').replace(/=+$/, '');
+  return { keyBlob, publicKey, privateKey, comment, fingerprint };
+}
+
+export function jobsCaPath(root: string): string { return path.join(root, 'jobs-ca.pem'); }
+
+/**
+ * This computer's jobs key: made once, kept in the helper's own folder (0600), never sent
+ * anywhere. Checked like the pairing key before it is trusted: a real file, not a link, not
+ * readable by anyone else.
+ */
+export function loadOrCreateJobsCa(root: string): LoadedIdentity {
+  const p = jobsCaPath(root);
+  let pem: string;
+  try {
+    const st = fs.lstatSync(p);
+    if (st.isSymbolicLink() || !st.isFile()) throw new Error(`${p} must be a regular file, not a link`);
+    if (process.platform !== 'win32' && (st.mode & 0o077) !== 0) throw new Error(`${p} is readable by others; refusing to use it`);
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) throw new Error(`${p} belongs to another account`);
+    pem = fs.readFileSync(p, 'utf8');
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+    const { privateKey } = crypto.generateKeyPairSync('ed25519');
+    pem = privateKey.export({ format: 'pem', type: 'pkcs8' }) as string;
+    fs.writeFileSync(p, pem, { mode: 0o600, flag: 'wx' });
+  }
+  const key = crypto.createPrivateKey(pem);
+  if (key.asymmetricKeyType !== 'ed25519') throw new Error(`${p} is not an ed25519 key`);
+  return ed25519Identity(key, 'wundervault-jobs-ca');
+}
+
+export function jobsCaLine(ca: LoadedIdentity): string {
+  return `ssh-ed25519 ${ca.keyBlob.toString('base64')}`;
+}
+
+/** The jobs key's public line, signed by the pairing key (P1363), so the owner's page can check it. */
+export function jobsCaBinding(ca: LoadedIdentity, brokerPrivateKeyPem: string): { public_key: string; sig: string } {
+  const message = Buffer.concat([Buffer.from(`${JOBS_CA_DOMAIN}\0`, 'utf8'), ca.keyBlob]);
+  const sig = crypto.sign('sha256', message, { key: brokerPrivateKeyPem, dsaEncoding: 'ieee-p1363' });
+  return { public_key: jobsCaLine(ca), sig: sig.toString('base64') };
+}
+
+// ── the computer's own requests ─────────────────────────────────────────────
+
+export type FetchLike = (url: string, init: { method: string; headers: Record<string, string>; body?: string; signal?: AbortSignal }) =>
+  Promise<{ ok: boolean; status: number; text(): Promise<string> }>;
+
+/** The pairing-key signer, passed in by the daemon: this file never imports the
+ *  key's reader, so nothing on the MCP server's side can reach it through here. */
+export interface RequestSigner { sign(method: string, path: string, query: string, body?: string | Buffer): { [k in "X-Broker-Timestamp" | "X-Broker-Nonce" | "X-Broker-Signature"]: string } }
+
+export class ComputerClient {
+  constructor(private origin: string, private signer: RequestSigner, private fingerprint: string,
+    private fetchFn: FetchLike = fetch as unknown as FetchLike) {}
+
+  async request<T>(method: string, pathname: string, body?: unknown): Promise<T> {
+    const text = body === undefined ? undefined : JSON.stringify(body);
+    const headers: Record<string, string> = {
+      ...this.signer.sign(method, pathname, '', text),
+      'X-Broker-Fingerprint': this.fingerprint,
+      'user-agent': 'wundervault-helper',
+      ...(text !== undefined ? { 'content-type': 'application/json' } : {}),
+    };
+    const res = await this.fetchFn(`${this.origin}${pathname}`, {
+      method, headers, ...(text !== undefined ? { body: text } : {}), signal: AbortSignal.timeout(30_000),
+    });
+    const out = (await res.text()).slice(0, 2 * 1024 * 1024);
+    if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status} from ${pathname}`), { status: res.status });
+    try { return JSON.parse(out) as T; } catch { throw new Error(`${pathname} answered with something that is not JSON`); }
+  }
+
+  getJobs(): Promise<{ jobs: JobStatus[] }> { return this.request('GET', '/computer/jobs'); }
+  async postJobRun(id: string, run: JobRun): Promise<void> {
+    if (!ID.test(id)) throw new Error('invalid job id');
+    await this.request('POST', `/computer/jobs/${id}/runs`, run);
+  }
+  getOrders(): Promise<{ orders: { id: string; kind: string; ciphertext: string }[] }> { return this.request('GET', '/computer/orders'); }
+  async postState(id: string, state: string, detail: string): Promise<void> {
+    if (!ID.test(id)) throw new Error('invalid order id');
+    await this.request('POST', `/computer/orders/${id}/state`, { state, detail });
+  }
+  async postResult(id: string, sealed: { ciphertext: string; nonce: string }): Promise<void> {
+    if (!ID.test(id)) throw new Error('invalid order id');
+    await this.request('POST', `/computer/orders/${id}/result`, sealed);
+  }
+  async putJobsCa(binding: { public_key: string; sig: string }): Promise<void> {
+    await this.request('PUT', '/computer/jobs-ca', binding);
+  }
+}
+
+// ── the sealed order ────────────────────────────────────────────────────────
+
+function record(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === 'object' && !Array.isArray(v);
+}
+function exact(o: Record<string, unknown>, keys: string[]): boolean {
+  return Object.keys(o).length === keys.length && keys.every((k) => Object.hasOwn(o, k));
+}
+function isoMs(v: unknown): number {
+  return typeof v === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?(Z|[+-]\d{2}:\d{2})$/.test(v)
+    ? Date.parse(v) : NaN;
+}
+
+const SEALED_KEYS = ['v', 'type', 'broker', 'order_id', 'issued_at', 'expires_at', 'job_id', 'version', 'name',
+  'recipe', 'arg', 'server', 'schedule', 'timeout_s', 'reply_key'];
+
+/**
+ * Check an opened computer-job order: exact keys, every value against its own pattern, for THIS
+ * computer, not expired. Returns the stored form: entry_id = job id, argv = the dispatcher's three
+ * words, destination = user@host[:port] — so the scheduler and its locks treat it like any job.
+ */
+export function validateComputerJobOrder(o: unknown, fingerprint: string, nowMs: number):
+  { ok: true; job: JobDefinition } | { ok: false; reason: string } {
+  if (!record(o) || !(exact(o, SEALED_KEYS) || exact(o, [...SEALED_KEYS, 'file'])) || o.v !== 1 || o.type !== 'cjob-set') {
+    return { ok: false, reason: 'malformed' };
+  }
+  if (o.broker !== fingerprint) return { ok: false, reason: 'wrong computer' };
+  const issued = isoMs(o.issued_at);
+  const expires = isoMs(o.expires_at);
+  if (!Number.isFinite(nowMs) || !Number.isFinite(issued) || !Number.isFinite(expires) ||
+      expires <= issued || expires - issued > ORDER_LIFETIME_MS) return { ok: false, reason: 'malformed' };
+  if (issued > nowMs + 2 * 60_000 || expires <= nowMs) return { ok: false, reason: 'expired' };
+  if (![o.order_id, o.job_id].every((v) => typeof v === 'string' && ID.test(v)) ||
+      !Number.isInteger(o.version) || (o.version as number) < 1 || (o.version as number) > 1e6 ||
+      typeof o.name !== 'string' || !/^[^\p{C}]{1,80}$/u.test(o.name) || o.name.trim() !== o.name) {
+    return { ok: false, reason: 'malformed' };
+  }
+  if (!(RECIPES as readonly unknown[]).includes(o.recipe)) return { ok: false, reason: 'unknown job type' };
+  if (typeof o.arg !== 'string' || !JOB_ARG.test(o.arg)) return { ok: false, reason: 'bad name' };
+  const s = o.server;
+  if (!record(s) || !exact(s, ['id', 'user', 'host', 'port', 'host_key']) ||
+      typeof s.id !== 'string' || !SERVER_ID.test(s.id) || typeof s.user !== 'string' || !USER.test(s.user) || s.user === 'root' ||
+      typeof s.host !== 'string' || !Number.isInteger(s.port) || !isSshHostKey(s.host_key)) {
+    return { ok: false, reason: 'bad server' };
+  }
+  const target = normalizeSshTarget(`${s.user}@${s.host}:${s.port}`);
+  const dest = target ? canonicalDestination(`${target.user}@${target.host}:${target.port}`) : null;
+  if (!target || !dest || target.host !== s.host || target.port !== s.port || dest.user !== s.user) {
+    return { ok: false, reason: 'bad server' };
+  }
+  const schedule = o.schedule;
+  if (!record(schedule) ||
+      !(schedule.kind === 'daily' && exact(schedule, ['kind', 'time', 'tz']) &&
+        typeof schedule.time === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(schedule.time) ||
+        schedule.kind === 'every' && exact(schedule, ['kind', 'hours', 'tz']) &&
+        Number.isInteger(schedule.hours) && (schedule.hours as number) >= 1 && (schedule.hours as number) <= 24) ||
+      typeof schedule.tz !== 'string' || schedule.tz.length < 1 || schedule.tz.length > 64) {
+    return { ok: false, reason: 'bad schedule' };
+  }
+  try { new Intl.DateTimeFormat('en-US', { timeZone: schedule.tz }).format(new Date(nowMs)); } catch {
+    return { ok: false, reason: 'bad timezone' };
+  }
+  if (!Number.isInteger(o.timeout_s) || (o.timeout_s as number) < 1 || (o.timeout_s as number) > COMPUTER_MAX_TIMEOUT_S) {
+    return { ok: false, reason: 'bad timeout' };
+  }
+  // A file comes back only from fetch-file, and fetch-file always keeps one.
+  const hasFile = Object.hasOwn(o, 'file');
+  if (hasFile !== (o.recipe === 'fetch-file')) return { ok: false, reason: 'bad file' };
+  const file = hasFile ? validJobFile(o.file) : undefined;
+  if (file === null) return { ok: false, reason: 'bad file' };
+  let reply: Buffer;
+  try { reply = Buffer.from(String(o.reply_key), 'base64'); } catch { return { ok: false, reason: 'malformed' }; }
+  if (typeof o.reply_key !== 'string' || reply.length !== 32 || reply.toString('base64') !== o.reply_key) {
+    return { ok: false, reason: 'malformed' };
+  }
+  return {
+    ok: true,
+    job: {
+      v: 1, type: 'cjob-set', broker: fingerprint,
+      order_id: o.order_id as string, issued_at: o.issued_at as string, expires_at: o.expires_at as string,
+      job_id: o.job_id as string, version: o.version as number, name: o.name,
+      entry_id: o.job_id as string, destination: dest.text,
+      argv: [o.recipe as string, o.arg, String(o.timeout_s)],
+      schedule: { ...schedule } as JobDefinition['schedule'], timeout_s: o.timeout_s as number,
+      ...(file ? { file } : {}),
+      computer: { recipe: o.recipe as 'fetch-file' | 'run-task', arg: o.arg, server_id: s.id,
+        host_key: s.host_key as string, reply_key: o.reply_key },
+    },
+  };
+}
+
+/** The stored form back to the sealed one, then checked again: nothing in jobs.json is trusted as is. */
+export const validateStoredComputerJob: JobValidator = (def, fingerprint, nowMs) => {
+  if (!record(def) || def.type !== 'cjob-set' || !record(def.computer)) return { ok: false, reason: 'malformed' };
+  const c = def.computer;
+  const dest = canonicalDestination(def.destination);
+  if (!dest) return { ok: false, reason: 'malformed' };
+  const sealed: Record<string, unknown> = {
+    v: def.v, type: 'cjob-set', broker: def.broker, order_id: def.order_id, issued_at: def.issued_at,
+    expires_at: def.expires_at, job_id: def.job_id, version: def.version, name: def.name,
+    recipe: c.recipe, arg: c.arg, server: { id: c.server_id, user: dest.user, host: dest.host, port: dest.port, host_key: c.host_key },
+    schedule: def.schedule, timeout_s: def.timeout_s, reply_key: c.reply_key,
+    ...(def.file !== undefined ? { file: def.file } : {}),
+  };
+  const checked = validateComputerJobOrder(sealed, fingerprint, nowMs);
+  if (!checked.ok) return checked;
+  const j = checked.job;
+  if (def.entry_id !== j.entry_id || def.destination !== j.destination ||
+      JSON.stringify(def.argv) !== JSON.stringify(j.argv) || Object.keys(def).length !== Object.keys(j).length) {
+    return { ok: false, reason: 'malformed' };
+  }
+  return checked;
+};
+
+/** WVB2 only: a computer job is never accepted under the older, non-post-quantum seal. */
+export function openComputerJobOrder(
+  ciphertext: string, fingerprint: string, nowMs: number, open: (blobB64: string) => Buffer,
+): { ok: true; job: JobDefinition } | { ok: false; reason: string } {
+  let raw: Buffer;
+  try {
+    if (typeof ciphertext !== 'string' || ciphertext.length > 40_000) return { ok: false, reason: 'malformed' };
+    if (!Buffer.from(ciphertext, 'base64').subarray(0, 4).equals(Buffer.from('WVB2'))) return { ok: false, reason: 'not post-quantum sealed' };
+    raw = open(ciphertext);
+  } catch { return { ok: false, reason: 'could not open' }; }
+  if (raw.length > 32_000) return { ok: false, reason: 'malformed' };
+  let value: unknown;
+  try { value = JSON.parse(raw.toString('utf8')); } catch { return { ok: false, reason: 'malformed' }; } finally { raw.fill(0); }
+  return validateComputerJobOrder(value, fingerprint, nowMs);
+}
+
+/** AES-256-GCM under the job's reply key; the owner's page opens it with the same key and AAD. */
+export function sealReply(replyKeyB64: string, aad: string, value: unknown): { ciphertext: string; nonce: string } {
+  const key = Buffer.from(replyKeyB64, 'base64');
+  if (key.length !== 32) throw new Error('bad reply key');
+  const nonce = crypto.randomBytes(12);
+  const c = crypto.createCipheriv('aes-256-gcm', key, nonce);
+  c.setAAD(Buffer.from(aad, 'utf8'));
+  const body = Buffer.concat([c.update(JSON.stringify(value), 'utf8'), c.final(), c.getAuthTag()]);
+  key.fill(0);
+  return { ciphertext: body.toString('base64'), nonce: nonce.toString('base64') };
+}
+export const orderReplyAad = (fingerprint: string, orderId: string) => `wv-cjob-result-v1|${fingerprint}|${orderId}`;
+
+// ── running a job with a job pass ───────────────────────────────────────────
+
+export interface PassDeps {
+  ca: () => LoadedIdentity;
+  /** Where the per-run signing socket goes (the daemon's private folder). */
+  tmpRoot?: string;
+  now?: () => number;
+  run?: typeof runSshWithAgent;
+}
+
+/**
+ * The ServerRunner for computer jobs. It takes nothing from the caller but the job id: the
+ * server, account, server identity and the three words all come from the stored, re-checked
+ * definition, and must equal what the scheduler passed.
+ */
+export function passRunner(store: JobStore, deps: PassDeps): ServerRunner {
+  return {
+    async serverRun(args) {
+      const stored = store.get(args.entryId);
+      const def = stored?.def;
+      if (!def || def.type !== 'cjob-set' || !def.computer) return { error: 'no such computer job' };
+      const argv = args.argv('');
+      if (args.destination !== def.destination || JSON.stringify(argv) !== JSON.stringify(def.argv)) {
+        return { error: 'the job does not match what the owner approved' };
+      }
+      const dest = canonicalDestination(def.destination)!;
+      const runKey = ed25519Identity(crypto.generateKeyPairSync('ed25519').privateKey, 'wundervault-job-run');
+      const runId = crypto.randomBytes(16).toString('base64url');
+      const certBlob = jobCertificate(runKey, deps.ca(), {
+        jobId: def.job_id, version: def.version, runId,
+        ...(deps.now ? { now: Math.floor(deps.now() / 1000) } : {}),
+      });
+      const dir = fs.mkdtempSync(path.join(deps.tmpRoot ?? os.tmpdir(), 'wv-job-'));
+      fs.chmodSync(dir, 0o700);
+      const handle = startAgent({ ...runKey, certBlob, certOnly: true }, undefined, dest.host,
+        { dir, pinnedHostKey: def.computer.host_key, pinnedUser: dest.user });
+      try {
+        const knownHostsPath = path.join(dir, 'known_hosts');
+        const target = normalizeSshTarget(`${dest.user}@${dest.host}:${dest.port}`)!;
+        fs.writeFileSync(knownHostsPath, knownHostsLine(target, def.computer.host_key) + '\n', { mode: 0o600, flag: 'wx' });
+        const destination = dest.port === 22 ? `${dest.user}@${dest.host}` : `${dest.user}@${dest.host}:${dest.port}`;
+        // The server ends the run at its time limit; this side waits a little longer for that.
+        return await (deps.run ?? runSshWithAgent)({
+          op: { kind: 'ssh', destination, remoteArgv: [...def.argv] },
+          socketPath: handle.socketPath, publicKeyPath: handle.publicKeyPath, knownHostsPath,
+          timeoutMs: def.timeout_s * 1000 + 45_000,
+          ...(args.onStdout ? { onStdout: args.onStdout } : {}),
+        });
+      } catch (e) {
+        return { error: (e instanceof Error ? e.message : String(e)).split('\n')[0]!.slice(0, 200) };
+      } finally {
+        try { handle.close(); } catch { /* gone */ }
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  };
+}
+
+export function computerRoute(client: ComputerClient, store: JobStore, deps: PassDeps, outputDir: string,
+  log: (m: string) => void = () => {}): JobRoute {
+  return {
+    agent_id: COMPUTER_ROUTE_ID,
+    ops: passRunner(store, deps),
+    outputDir,
+    getJobs: () => client.getJobs(),
+    postJobRun: (id, body) => client.postJobRun(id, body),
+    // Re-read and re-checked here, not trusted from the scheduler's copy.
+    authorize: async (def) => {
+      const now = store.get(def.job_id);
+      if (!now || now.def.type !== 'cjob-set' || JSON.stringify(now.def) !== JSON.stringify(def)) {
+        return { ok: false, reason: 'the job changed or is gone' };
+      }
+      return { ok: true };
+    },
+    sealForOwner: async (aad, value, job) => {
+      if (!job.def.computer) throw new Error('not a computer job');
+      return sealReply(job.def.computer.reply_key, aad, value);
+    },
+    recordRun: async (job, run) => {
+      log(`Job "${job.def.name}" ${run.ok ? 'ran' : 'failed'} (${run.trigger}, exit ${run.exit_code}, ${run.bytes} bytes)`);
+    },
+    recordChange: async (job, change) => { log(`Job "${job.def.name}" ${change}`); },
+  };
+}
+
+// ── orders ──────────────────────────────────────────────────────────────────
+
+/**
+ * Fetch this computer's pending job orders, open each, keep the ones that check out, and answer
+ * every one. An order is answered under the id the site filed it under, which must equal the id
+ * sealed inside it; nothing about an order that fails to open is kept.
+ */
+export async function handleComputerOrders(d: {
+  client: ComputerClient; store: JobStore; fingerprint: string; open: (blobB64: string) => Buffer;
+  now: () => Date; handled: Set<string>; log: (m: string) => void;
+}): Promise<void> {
+  const { orders } = await d.client.getOrders();
+  for (const o of orders ?? []) {
+    if (!o || typeof o.id !== 'string' || !ID.test(o.id) || d.handled.has(o.id)) continue;
+    // The site unreachable: leave the order for the next check rather than answer it half.
+    try { await d.client.postState(o.id, 'working', ''); } catch { continue; }
+    d.handled.add(o.id);
+    if (d.handled.size > 500) d.handled.delete(d.handled.values().next().value as string);
+    let ok = false; let reason = ''; let reply: string | undefined; let def: JobDefinition | undefined;
+    try {
+      const opened = o.kind === 'cjob-set'
+        ? openComputerJobOrder(o.ciphertext, d.fingerprint, d.now().getTime(), d.open)
+        : { ok: false as const, reason: 'not supported' };
+      if (!opened.ok) reason = opened.reason;
+      else if (opened.job.order_id !== o.id) reason = 'id mismatch';
+      else {
+        def = opened.job;
+        reply = def.computer!.reply_key;
+        const applied = d.store.apply(def, COMPUTER_ROUTE_ID, d.now());
+        ok = applied.ok;
+        if (!applied.ok) reason = applied.reason;
+      }
+    } catch (e) {
+      reason = 'the helper app stopped while saving it';
+      d.log(`Computer job order failed: ${(e as Error).message?.split('\n')[0]?.slice(0, 120)}`);
+    }
+    d.log(ok ? `Job "${def!.name}" saved (version ${def!.version})` : `Job order not saved: ${reason}`);
+    if (reply && def) {
+      const lines = ok ? [`PASS job "${def.name}" saved (version ${def.version}); it runs on its schedule`]
+        : [`FAIL job "${def.name}" not saved: ${reason}`];
+      const sealed = sealReply(reply, orderReplyAad(d.fingerprint, o.id),
+        { v: 1, order_id: o.id, type: 'cjob-set', job_id: def.job_id, version: def.version, ok, lines });
+      for (const wait of [0, 2_000, 10_000]) {
+        if (wait) await new Promise((r) => setTimeout(r, wait));
+        try { await d.client.postResult(o.id, sealed); break; } catch { /* again */ }
+      }
+    }
+    for (const wait of [0, 2_000, 10_000]) {
+      if (wait) await new Promise((r) => setTimeout(r, wait));
+      try { await d.client.postState(o.id, ok ? 'done' : 'failed', ok ? 'saved' : `not saved: ${reason}`.slice(0, 200)); break; } catch { /* again */ }
+    }
+  }
+}
