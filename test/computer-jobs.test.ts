@@ -276,6 +276,49 @@ describe('orders: opened, checked, answered sealed (checks 8, 11)', () => {
     expect(store.get(r.job.job_id)!.state).toBe('paused');
   });
 
+  it('no final state is posted while the sealed answer is not stored (review r2 F2)', async () => {
+    const o = sealed();
+    const store = new JobStore(path.join(tmp(), 'cj.json'), validateStoredComputerJob);
+    const states: string[] = [];
+    const client = {
+      getOrders: async () => ({ orders: [{ id: o.order_id as string, kind: 'cjob-set', ciphertext: wvb2(o) }] }),
+      postState: async (_id: string, s: string) => { states.push(s); },
+      postResult: async () => { throw Object.assign(new Error('HTTP 500'), { status: 500 }); },
+    } as unknown as ComputerClient;
+    const handled = new Set<string>();
+    await handleComputerOrders({ client, store, fingerprint: FP, open: opener, now: () => new Date(), handled, log: () => {} });
+    expect(states).toEqual(['working']);
+    expect(handled.size).toBe(0);
+  }, 30_000);
+
+  it('a long run does not stop the next check from starting another due job, or the same one twice (review r2 F1)', async () => {
+    const store = new JobStore(path.join(tmp(), 'cj.json'), validateStoredComputerJob);
+    const a = validateComputerJobOrder(sealed({ recipe: 'run-task', arg: 'long', file: undefined, server: { id: 's1', user: 'wv-agent', host: 'a.example.com', port: 22, host_key: HOST_KEY } }), FP, Date.now());
+    const b = validateComputerJobOrder(sealed({ recipe: 'run-task', arg: 'short', file: undefined, server: { id: 's2', user: 'wv-agent', host: 'b.example.com', port: 22, host_key: HOST_KEY } }), FP, Date.now());
+    if (!a.ok || !b.ok) throw new Error('setup');
+    store.apply(a.job, COMPUTER_ROUTE_ID, new Date());
+    const started: string[] = [];
+    let release!: () => void;
+    const hold = new Promise<void>((r) => { release = r; });
+    const client = {
+      getJobs: async () => ({ jobs: store.entries().map(([id, j]) => ({ id, version: j.def.version, state: 'active', run_now: true })) }),
+      postJobRun: async () => {},
+    } as unknown as ComputerClient;
+    const route = computerRoute(client, store, { ca: () => loadOrCreateJobsCa(tmp()), run: async (o) => {
+      const arg = (o.op as { remoteArgv: string[] }).remoteArgv[1]!; started.push(arg);
+      if (arg === 'long') await hold;
+      return { exitCode: 0, stdout: '', stderr: '' };
+    } }, path.join(tmp(), 'out'));
+    const running = new Set<string>();
+    const first = runDue({ store, routes: [route], now: new Date(), running });
+    await new Promise((r) => setTimeout(r, 200));
+    store.apply(b.job, COMPUTER_ROUTE_ID, new Date());
+    await runDue({ store, routes: [route], now: new Date(Date.now() + 60_000), running });
+    expect(started).toEqual(['long', 'short']);
+    release();
+    await first;
+  }, 30_000);
+
   it('sealReply refuses a key that is not 32 bytes', () => {
     expect(() => sealReply(Buffer.alloc(16).toString('base64'), 'x', {})).toThrow();
   });

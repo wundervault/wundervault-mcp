@@ -422,13 +422,17 @@ export async function handleComputerOrders(d: {
         : [`FAIL job "${def.name}" not saved: ${reason}`];
       const sealed = sealReply(reply, orderReplyAad(d.fingerprint, o.id),
         { v: 1, order_id: o.id, type: 'cjob-set', job_id: def.job_id, version: def.version, ok, lines });
+      let stored = false;
       for (const wait of [0, 2_000, 10_000]) {
         if (wait) await new Promise((r) => setTimeout(r, wait));
-        try { await d.client.postResult(o.id, sealed); break; } catch (e) {
+        try { await d.client.postResult(o.id, sealed); stored = true; break; } catch (e) {
           // 409 = the site already has an answer for it (a retry after a lost reply): fine.
-          if ((e as { status?: number }).status === 409) break;
+          if ((e as { status?: number }).status === 409) { stored = true; break; }
         }
       }
+      // Review r2 F2: no final state without the sealed answer, or the owner could never read why.
+      // Left as 'working', the site offers the order again next check and it is answered again.
+      if (!stored) continue;
     }
     let answered = false;
     for (const wait of [0, 2_000, 10_000]) {

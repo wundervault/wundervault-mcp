@@ -845,9 +845,11 @@ class AgentDaemon {
           await handleComputerOrders({ client: c.client, store: cjobs, fingerprint, open: c.open,
             now: () => new Date(), handled: handledOrders, log: (m) => console.error(`[wundervault-agent] ${m}`) });
         } catch { console.error('[wundervault-agent] Computer job orders could not be fetched this time'); }
-        try {
-          await runDue({ store: cjobs, routes: [c.route], now: new Date(), running: jobRunning });
-        } catch { console.error('[wundervault-agent] Computer jobs could not run this time'); }
+        // Not awaited (review r2 F1): runDue waits for the runs it starts, and one can take six
+        // hours; the next minute's check must still see a pause or start another job that is due.
+        // The shared running set keeps any one job, and any one server, to one run at a time.
+        void runDue({ store: cjobs, routes: [c.route], now: new Date(), running: jobRunning })
+          .catch(() => console.error('[wundervault-agent] Computer jobs could not run this time'));
       });
     }
     const records = new SetupRecords(path.join(systemRoot(), 'server-setups.json'));
