@@ -256,7 +256,7 @@ describe('orders: opened, checked, answered sealed (checks 8, 11)', () => {
     expect(store.get(o.job_id as string)).toBeDefined();
     down = false;
     await handleComputerOrders(args);
-    expect(states).toEqual(['working:', 'working:', 'done:saved']);
+    expect(states).toEqual(['working:', 'working:', 'done:saved']);   // one try per check, no sleeping
     expect(handled.has(o.order_id as string)).toBe(true);
   }, 30_000);
 

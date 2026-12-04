@@ -422,23 +422,19 @@ export async function handleComputerOrders(d: {
         : [`FAIL job "${def.name}" not saved: ${reason}`];
       const sealed = sealReply(reply, orderReplyAad(d.fingerprint, o.id),
         { v: 1, order_id: o.id, type: 'cjob-set', job_id: def.job_id, version: def.version, ok, lines });
+      // One try per check (review r3 F1): sleeping between retries here would hold up the next
+      // job check; an order left unanswered is offered again next minute and answered again.
       let stored = false;
-      for (const wait of [0, 2_000, 10_000]) {
-        if (wait) await new Promise((r) => setTimeout(r, wait));
-        try { await d.client.postResult(o.id, sealed); stored = true; break; } catch (e) {
-          // 409 = the site already has an answer for it (a retry after a lost reply): fine.
-          if ((e as { status?: number }).status === 409) { stored = true; break; }
-        }
+      try { await d.client.postResult(o.id, sealed); stored = true; } catch (e) {
+        // 409 = the site already has an answer for it (a retry after a lost reply): fine.
+        if ((e as { status?: number }).status === 409) stored = true;
       }
       // Review r2 F2: no final state without the sealed answer, or the owner could never read why.
       // Left as 'working', the site offers the order again next check and it is answered again.
       if (!stored) continue;
     }
     let answered = false;
-    for (const wait of [0, 2_000, 10_000]) {
-      if (wait) await new Promise((r) => setTimeout(r, wait));
-      try { await d.client.postState(o.id, ok ? 'done' : 'failed', ok ? 'saved' : `not saved: ${reason}`.slice(0, 200)); answered = true; break; } catch { /* again */ }
-    }
+    try { await d.client.postState(o.id, ok ? 'done' : 'failed', ok ? 'saved' : `not saved: ${reason}`.slice(0, 200)); answered = true; } catch { /* next check */ }
     // Only an order whose answer got through is done with; one that didn't comes back next check.
     if (answered) {
       d.handled.add(o.id);
