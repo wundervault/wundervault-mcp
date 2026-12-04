@@ -345,7 +345,19 @@ export function computerRoute(client: ComputerClient, store: JobStore, deps: Pas
     agent_id: COMPUTER_ROUTE_ID,
     ops: passRunner(store, deps),
     outputDir,
-    getJobs: () => client.getJobs(),
+    // Review r1 B2: the site REFUSING this computer (unpaired, or its key no longer accepted) is an
+    // answer, not an outage: every job is held paused here until the site lists them again. Never
+    // deleted on a refusal: a clock out of step also gets 401, and must not cost the owner's jobs.
+    getJobs: async () => {
+      try { return await client.getJobs(); } catch (e) {
+        const status = (e as { status?: number }).status;
+        if (status === 401 || status === 403) {
+          log('The vault refused this computer; its jobs are held until it is accepted again');
+          return { jobs: store.entries().map(([id, j]) => ({ id, version: j.def.version, state: 'paused' as const, run_now: false })) };
+        }
+        throw e;
+      }
+    },
     postJobRun: (id, body) => client.postJobRun(id, body),
     // Re-read and re-checked here, not trusted from the scheduler's copy.
     authorize: async (def) => {
@@ -382,8 +394,6 @@ export async function handleComputerOrders(d: {
     if (!o || typeof o.id !== 'string' || !ID.test(o.id) || d.handled.has(o.id)) continue;
     // The site unreachable: leave the order for the next check rather than answer it half.
     try { await d.client.postState(o.id, 'working', ''); } catch { continue; }
-    d.handled.add(o.id);
-    if (d.handled.size > 500) d.handled.delete(d.handled.values().next().value as string);
     let ok = false; let reason = ''; let reply: string | undefined; let def: JobDefinition | undefined;
     try {
       const opened = o.kind === 'cjob-set'
@@ -394,7 +404,11 @@ export async function handleComputerOrders(d: {
       else {
         def = opened.job;
         reply = def.computer!.reply_key;
-        const applied = d.store.apply(def, COMPUTER_ROUTE_ID, d.now());
+        // This very order kept on an earlier check whose answer didn't get through (review r1 F3):
+        // it is saved; answer again rather than refuse it as "older version".
+        const have = d.store.get(def.job_id);
+        const applied = have && have.def.order_id === def.order_id && have.def.version === def.version
+          ? { ok: true as const } : d.store.apply(def, COMPUTER_ROUTE_ID, d.now());
         ok = applied.ok;
         if (!applied.ok) reason = applied.reason;
       }
@@ -410,12 +424,35 @@ export async function handleComputerOrders(d: {
         { v: 1, order_id: o.id, type: 'cjob-set', job_id: def.job_id, version: def.version, ok, lines });
       for (const wait of [0, 2_000, 10_000]) {
         if (wait) await new Promise((r) => setTimeout(r, wait));
-        try { await d.client.postResult(o.id, sealed); break; } catch { /* again */ }
+        try { await d.client.postResult(o.id, sealed); break; } catch (e) {
+          // 409 = the site already has an answer for it (a retry after a lost reply): fine.
+          if ((e as { status?: number }).status === 409) break;
+        }
       }
     }
+    let answered = false;
     for (const wait of [0, 2_000, 10_000]) {
       if (wait) await new Promise((r) => setTimeout(r, wait));
-      try { await d.client.postState(o.id, ok ? 'done' : 'failed', ok ? 'saved' : `not saved: ${reason}`.slice(0, 200)); break; } catch { /* again */ }
+      try { await d.client.postState(o.id, ok ? 'done' : 'failed', ok ? 'saved' : `not saved: ${reason}`.slice(0, 200)); answered = true; break; } catch { /* again */ }
+    }
+    // Only an order whose answer got through is done with; one that didn't comes back next check.
+    if (answered) {
+      d.handled.add(o.id);
+      if (d.handled.size > 500) d.handled.delete(d.handled.values().next().value as string);
     }
   }
+}
+
+/** Review r1 B4: computer jobs run on their own timer, whether or not this computer has agents. */
+export function startComputerLoop(tick: () => Promise<void>, intervalMs = 60_000, firstMs = 20_000): { stop(): void } {
+  let running = false; let stopped = false;
+  const once = async () => {
+    if (running || stopped) return;
+    running = true;
+    try { await tick(); } catch { /* the next tick tries again */ } finally { running = false; }
+  };
+  const first = setTimeout(() => { void once(); }, firstMs);
+  const every = setInterval(() => { void once(); }, intervalMs);
+  first.unref?.(); every.unref?.();
+  return { stop() { stopped = true; clearTimeout(first); clearInterval(every); } };
 }

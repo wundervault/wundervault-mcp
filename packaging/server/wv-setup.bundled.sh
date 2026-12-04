@@ -385,19 +385,27 @@ locks=$home/.wv-job-locks
 own_dir "$locks" || refuse "the lock folder is not this account's" 73
 exec 9>>"$locks/$kind-$name.lock" || refuse "cannot open the lock" 73
 flock -n 9 || refuse "already running" 75
+# The work runs as a CHILD with the lock closed (9>&-): this shell holds the lock until the work
+# ends, and nothing the work leaves behind can keep holding it (review r1 B1).
 
 case $kind in
 fetch-file)
   base=$home/wv-export
   own_dir "$base" && own_dir "$base/$name" || refuse "no such folder" 66
-  # Plain files only (find does not follow links; -type f is false for one), names of safe
-  # characters only, newest first.
-  file=$(find "$base/$name" -mindepth 1 -maxdepth 1 -type f -user "$me" -printf '%T@ %f\n' 2>/dev/null \
-    | grep -E '^[0-9.]+ [A-Za-z0-9._-]{1,200}$' | sort -rn | head -n 1 | cut -d' ' -f2-)
+  # Plain files only (find does not follow links; -type f is false for one), and only names of
+  # safe characters, filtered by find itself: a name with a newline in it never reaches the list
+  # as a second line (review r1 F1). Newest first.
+  file=$(find "$base/$name" -mindepth 1 -maxdepth 1 -type f -user "$me" ! -name '*[!A-Za-z0-9._-]*' \
+    -printf '%T@ %f\n' 2>/dev/null | grep -E '^[0-9.]+ [A-Za-z0-9._-]{1,200}$' | sort -rn | head -n 1 | cut -d' ' -f2-)
   [ -n "$file" ] || refuse "the folder has no file to bring back" 66
-  [ -f "$base/$name/$file" ] && [ ! -L "$base/$name/$file" ] || refuse "the file changed; try again" 66
+  dir=$(readlink -f -- "$base/$name") || refuse "no such folder" 66
+  # Open it FIRST, then check what was opened (review r1 F2): a link swapped in after the checks
+  # above would make the opened file resolve somewhere else, and is refused.
+  exec 3<"$dir/$file" || refuse "the file changed; try again" 66
+  [ "$(readlink "/proc/$$/fd/3")" = "$dir/$file" ] && [ -f "/proc/$$/fd/3" ] || refuse "the file changed; try again" 66
   echo "wv-job: bringing back $file" >&2
-  exec timeout -k 30 "$limit" cat -- "$base/$name/$file"
+  timeout -k 30 "$limit" cat <&3 9>&-
+  exit $?
   ;;
 run-task)
   base=$home/wv-tasks
@@ -408,8 +416,11 @@ run-task)
   [ -e "$work" ] || mkdir -m 700 -- "$work" || refuse "cannot make the work folder" 73
   own_dir "$work" || refuse "the work folder is not this account's" 73
   cd "$work" || refuse "cannot enter the work folder" 73
-  exec timeout -k 30 "$limit" env -i HOME="$home" USER="$(id -un)" LOGNAME="$(id -un)" \
-    PATH="$PATH" LANG=C.UTF-8 "$task" </dev/null
+  # A task is this account's own program: swapping it needs this account, which could run anything
+  # anyway, so there is nothing to gain from a race here (review r1 F2, by design).
+  timeout -k 30 "$limit" env -i HOME="$home" USER="$(id -un)" LOGNAME="$(id -un)" \
+    PATH="$PATH" LANG=C.UTF-8 "$task" </dev/null 9>&-
+  exit $?
   ;;
 esac
 WVJOB

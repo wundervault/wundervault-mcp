@@ -223,6 +223,8 @@ expect "fetch-file with no folder: refused, exit 66" '[[ $rc == 66 && $out == *"
 daily 'mkdir -p ~/wv-export/backups && echo old > ~/wv-export/backups/a.txt && sleep 1 && echo newest > ~/wv-export/backups/b.txt && sleep 1 && ln -s /etc/hostname ~/wv-export/backups/z-link'
 expect "fetch-file brings back the newest plain file (a newer link is skipped)" '[[ $(job "fetch-file backups 60" 2>/dev/null) == newest ]]'
 expect "the helper's quoted form works too" '[[ $(job "'"'"'fetch-file'"'"' '"'"'backups'"'"' '"'"'60'"'"'" 2>/dev/null) == newest ]]'
+daily "cd ~/wv-export/backups && touch -d '2001-01-01' a.txt && printf 'decoy' > \"\$(printf 'decoy\\n9999999999 a.txt')\""
+expect "a file name with a newline cannot pick an older file (r1 F1)" '[[ $(job "fetch-file backups 60" 2>/dev/null) == newest ]]'
 daily 'mkdir -p /tmp/elsewhere && echo x > /tmp/elsewhere/f && ln -s /tmp/elsewhere ~/wv-export/linked'
 out=$(job "fetch-file linked 60" 2>&1); expect "fetch-file refuses a linked folder" '[[ $out == *"no such folder"* ]]'
 daily 'mkdir -p ~/wv-tasks && printf "#!/bin/sh\necho hello\npwd\nenv | sort\n" > ~/wv-tasks/hello && chmod 700 ~/wv-tasks/hello'
@@ -249,6 +251,11 @@ job "run-task sleeper 20" >/dev/null 2>&1 & bg=$!; sleep 2
 out=$(job "run-task sleeper 20" 2>&1); rc=$?
 expect "a second run of the same task waits its turn: exit 75" '[[ $rc == 75 && $out == *"already running"* ]]'
 kill $bg 2>/dev/null; wait $bg 2>/dev/null; podman exec "$CT" pkill -u wv-agent sleep >/dev/null 2>&1; sleep 1
+daily 'printf "#!/bin/sh\nsetsid sleep 30 >/dev/null 2>&1 </dev/null &\necho left\n" > ~/wv-tasks/leaver && chmod 700 ~/wv-tasks/leaver'
+job "run-task leaver 60" >/dev/null 2>&1
+out=$(job "run-task hello 60" 2>&1); out2=$(job "run-task leaver 60" 2>&1); rc=$?
+expect "a task that leaves something running does not keep its lock (r1 B1)" '[[ $rc == 0 && $out2 == *left* ]]'
+podman exec "$CT" pkill -u wv-agent sleep >/dev/null 2>&1
 jcert wv-admin
 expect "a jobs-key certificate for wv-admin is refused on the everyday account" '! job "run-task hello 60" >/dev/null 2>&1'
 expect "...and on the admin account" '! ssh "${O[@]}" -i "$W/run" -o CertificateFile="$W/run-cert.pub" opc@127.0.0.1 true >/dev/null 2>&1'

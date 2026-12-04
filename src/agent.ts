@@ -54,7 +54,7 @@ import { loadOrCreateIdentity, logSignerFromIdentity, brokerPublicKeyObject } fr
 import { startPolling, updateSpoolDir } from './broker-update.js';
 import { JobStore, runDue, type JobRoute } from './jobs.js';
 import { ComputerClient, computerRoute, handleComputerOrders, jobsCaBinding, loadOrCreateJobsCa,
-  validateStoredComputerJob } from './computer-jobs.js';
+  startComputerLoop, validateStoredComputerJob } from './computer-jobs.js';
 import { BrokerSigner } from './broker-sign.js';
 import { openBrokerBlob } from './broker-key.js';
 import { allowedOrigins } from './enrol.js';
@@ -749,6 +749,7 @@ class AgentDaemon {
   private dailyTimer: NodeJS.Timeout | null = null;
 
   private updatePoller: { stop(): void } | null = null;
+  private computerLoop: { stop(): void } | null = null;
 
   /**
    * Update now (SPEC-update-now U5): fetch the owner's sealed update orders for this broker, and
@@ -804,6 +805,7 @@ class AgentDaemon {
     // SPEC-computer-jobs: this computer's OWN jobs, the owner's grants, run with no agent. The
     // computer signs its requests with its pairing key alone and runs each job with a job pass.
     const cjobs = new JobStore(path.join(systemRoot(), 'computer-jobs.json'), validateStoredComputerJob);
+    const jobRunning = new Set<string>();
     const handledOrders = new Set<string>();
     let computer: { client: ComputerClient; open: (b64: string) => Buffer; route: JobRoute } | null = null;
     try {
@@ -834,10 +836,23 @@ class AgentDaemon {
     } catch (e) {
       console.error(`[wundervault-agent] Computer jobs are off on this computer: ${String((e as Error).message ?? e).split('\n')[0]!.slice(0, 160)}`);
     }
+    // The computer's own jobs on their own timer (review r1 B4): no agent and no update poll needed.
+    // The running set is shared with agent jobs, so one server never has two runs at once.
+    if (computer) {
+      const c = computer;
+      this.computerLoop = startComputerLoop(async () => {
+        try {
+          await handleComputerOrders({ client: c.client, store: cjobs, fingerprint, open: c.open,
+            now: () => new Date(), handled: handledOrders, log: (m) => console.error(`[wundervault-agent] ${m}`) });
+        } catch { console.error('[wundervault-agent] Computer job orders could not be fetched this time'); }
+        try {
+          await runDue({ store: cjobs, routes: [c.route], now: new Date(), running: jobRunning });
+        } catch { console.error('[wundervault-agent] Computer jobs could not run this time'); }
+      });
+    }
     const records = new SetupRecords(path.join(systemRoot(), 'server-setups.json'));
     // Vault jobs: definitions the owner approved, kept in the helper's own folder (0600).
     const jobs = new JobStore(path.join(systemRoot(), 'jobs.json'));
-    const jobRunning = new Set<string>();
     // Jobs are tied to the agent (route) that accepted them. The helper knows an agent by name,
     // which may hold spaces, so the store keeps a fixed hash of it.
     const jobKey = (name: string) => crypto.createHash('sha256').update(`wv-job-agent|${name}`).digest('hex').slice(0, 32);
@@ -938,16 +953,6 @@ class AgentDaemon {
         })();
       },
       afterPoll: async () => {
-        // The computer's own jobs first: they need no agent and no server set up from here.
-        if (computer) {
-          try {
-            await handleComputerOrders({ client: computer.client, store: cjobs, fingerprint, open: computer.open,
-              now: () => new Date(), handled: handledOrders, log });
-          } catch { log('Computer job orders could not be fetched this poll'); }
-          try {
-            await runDue({ store: cjobs, routes: [computer.route], now: new Date(), running: jobRunning });
-          } catch { log('Computer jobs could not run this poll'); }
-        }
         // Jobs first, every poll: the change check below returns early when no server is set up.
         try {
           const jobRoutes: JobRoute[] = routes().map((r) => ({
@@ -2036,6 +2041,7 @@ class AgentDaemon {
 
   shutdown(): void {
     this.updatePoller?.stop();
+    this.computerLoop?.stop();
     this.anchorer.stop();
     if (this.dailyTimer) { clearInterval(this.dailyTimer); this.dailyTimer = null; }
     // The discovery file goes with the server. A port file that outlives its daemon names

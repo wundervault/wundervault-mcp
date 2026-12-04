@@ -240,6 +240,42 @@ describe('orders: opened, checked, answered sealed (checks 8, 11)', () => {
       ['not saved: id mismatch', 'not saved: wrong computer', 'not saved: not supported']);
   });
 
+  it('an answer that did not get through is sent again next check, as saved (review r1 F3)', async () => {
+    const o = sealed();
+    const store = new JobStore(path.join(tmp(), 'cj.json'), validateStoredComputerJob);
+    const states: string[] = []; let down = true;
+    const client = {
+      getOrders: async () => ({ orders: [{ id: o.order_id as string, kind: 'cjob-set', ciphertext: wvb2(o) }] }),
+      postState: async (_id: string, s: string, d: string) => { if (s !== 'working' && down) throw new Error('offline'); states.push(`${s}:${d}`); },
+      postResult: async () => { if (down) throw new Error('offline'); },
+    } as unknown as ComputerClient;
+    const handled = new Set<string>();
+    const args = { client, store, fingerprint: FP, open: opener, now: () => new Date(), handled, log: () => {} };
+    await handleComputerOrders(args);
+    expect(handled.size).toBe(0);
+    expect(store.get(o.job_id as string)).toBeDefined();
+    down = false;
+    await handleComputerOrders(args);
+    expect(states).toEqual(['working:', 'working:', 'done:saved']);
+    expect(handled.has(o.order_id as string)).toBe(true);
+  }, 30_000);
+
+  it('a vault that refuses this computer holds every job paused, never deletes it (review r1 B2)', async () => {
+    const store = new JobStore(path.join(tmp(), 'cj.json'), validateStoredComputerJob);
+    const r = validateComputerJobOrder(sealed(), FP, Date.now());
+    if (!r.ok) throw new Error(r.reason);
+    store.apply(r.job, COMPUTER_ROUTE_ID, new Date());
+    let ran = false;
+    const client = {
+      getJobs: async () => { throw Object.assign(new Error('HTTP 401'), { status: 401 }); },
+      postJobRun: async () => {},
+    } as unknown as ComputerClient;
+    const route = computerRoute(client, store, { ca: () => loadOrCreateJobsCa(tmp()), run: async () => { ran = true; return { exitCode: 0, stdout: '', stderr: '' }; } }, path.join(tmp(), 'out'));
+    await runDue({ store, routes: [route], now: new Date(Date.now() + 2 * 86_400_000), running: new Set() });
+    expect(ran).toBe(false);
+    expect(store.get(r.job.job_id)!.state).toBe('paused');
+  });
+
   it('sealReply refuses a key that is not 32 bytes', () => {
     expect(() => sealReply(Buffer.alloc(16).toString('base64'), 'x', {})).toThrow();
   });
