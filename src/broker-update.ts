@@ -34,6 +34,11 @@ export interface BrokerUpdateDeps {
   jobOrder?(agentId: string, job: JobDefinition): void;
   /** After each poll (D14 change checks). Errors are its own business. */
   afterPoll?(): Promise<void>;
+  /**
+   * Plan H: a line in the helper's own log when an Update now order is handed to the updater
+   * (before it replaces this process) or refused. Must not throw; not called by the relay.
+   */
+  recordUpdate?(agentId: string, r: { outcome: 'sent' | 'refused'; version?: string; order?: string; reason?: string }): void;
 }
 
 type OpenResult =
@@ -163,6 +168,8 @@ interface PollState {
   seen: string[] | null;
   handedOver: Map<string, string>;
   relayed: Map<string, string>;
+  /** Plan H: orders already written to the helper's log, so a retried post does not repeat the line. */
+  noted: Set<string>;
 }
 
 const states = new WeakMap<BrokerUpdateDeps, PollState>();
@@ -170,10 +177,21 @@ const states = new WeakMap<BrokerUpdateDeps, PollState>();
 function stateFor(d: BrokerUpdateDeps): PollState {
   let state = states.get(d);
   if (!state) {
-    state = { running: false, seen: null, handedOver: new Map(), relayed: new Map() };
+    state = { running: false, seen: null, handedOver: new Map(), relayed: new Map(), noted: new Set() };
     states.set(d, state);
   }
   return state;
+}
+
+function note(d: BrokerUpdateDeps, agentId: string,
+  r: { outcome: 'sent' | 'refused'; version?: string; order?: string; reason?: string }): void {
+  // Once per order and outcome: an order whose state could not be posted comes back next poll.
+  const key = `${r.order ?? ''}|${r.outcome}|${r.reason ?? ''}`;
+  const noted = stateFor(d).noted;
+  if (noted.has(key)) return;
+  noted.add(key);
+  if (noted.size > 256) noted.delete(noted.values().next().value as string);
+  try { d.recordUpdate?.(agentId, { ...r, ...(r.order ? { order: r.order.slice(0, 12) } : {}) }); } catch { /* bookkeeping */ }
 }
 
 function log(d: BrokerUpdateDeps, message: string): void {
@@ -304,12 +322,14 @@ export async function pollOnce(d: BrokerUpdateDeps): Promise<void> {
             ? openOrder(envelope.ciphertext, envelope.nonce, key, d.fingerprint, d.now(), d.version)
             : { ok: false as const, reason: 'no key' };
           if (!opened.ok) {
+            note(d, envelope.agent_id, { outcome: 'refused', order: envelope.id, reason: opened.reason });
             if (await post(d, envelope.id, 'refused', opened.reason)) {
               await remember(d, state, [envelope.id]);
             }
             continue;
           }
           if (state.seen!.includes(opened.order.order_id)) {
+            note(d, envelope.agent_id, { outcome: 'refused', order: envelope.id, reason: 'replay' });
             if (await post(d, envelope.id, 'refused', 'replay')) {
               await remember(d, state, [envelope.id]);
             }
@@ -319,6 +339,7 @@ export async function pollOnce(d: BrokerUpdateDeps): Promise<void> {
           // root updater's status file can be relayed by any later broker process — including the
           // new version that the update itself started, which remembers nothing of this one.
           if (opened.order.order_id !== envelope.id) {
+            note(d, envelope.agent_id, { outcome: 'refused', order: envelope.id, reason: 'id mismatch' });
             if (await post(d, envelope.id, 'refused', 'id mismatch')) {
               await remember(d, state, [envelope.id]);
             }
@@ -326,7 +347,11 @@ export async function pollOnce(d: BrokerUpdateDeps): Promise<void> {
           }
           try {
             await writeRequest(d, opened.order);
+            // Written the moment the request is down, before anything else is awaited: the updater
+            // may replace this process soon after (r1 B2).
+            note(d, envelope.agent_id, { outcome: 'sent', version: opened.order.version, order: envelope.id });
           } catch {
+            note(d, envelope.agent_id, { outcome: 'refused', version: opened.order.version, order: envelope.id, reason: 'no spool' });
             if (await post(d, envelope.id, 'failed', 'no spool')) {
               await remember(d, state, [envelope.id]);
             }

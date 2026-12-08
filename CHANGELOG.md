@@ -4,7 +4,20 @@ Changes to `@wundervault/mcp-server`: the MCP server, the broker (`wundervault-a
 installers. The full history, with the website's changes beside it, is at
 <https://wundervault.com/changelog>.
 
-## [2.10.0] — unreleased
+## [2.11.0] — 2026-12-08
+
+Calmer alerts and a fuller log on your computer. Works with any vault; best with vault 1.13.0.
+
+### Changed
+- The helper's check-in reads only which kinds of key you have (`GET /agent/vault/kinds`, every 5 minutes), so it
+  no longer fills your Activity. Against an older vault (404) it falls back to the old list.
+
+### Added
+- The log on your computer also notes each server change check and its result, each accepted change or removed
+  key, the end of each admin access window (from the vault's admin status), Update now, and pairing.
+- `--destinations` shows these lines in plain words.
+
+## [2.10.0] — 2026-12-03
 
 Post-quantum sealing. Needed for vault 1.12.0.
 
