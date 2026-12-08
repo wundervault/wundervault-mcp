@@ -742,6 +742,8 @@ class AgentDaemon {
     record: (r) => { if (this.activity.append(r)) this.anchorer.notify(); },
   };
   private dailyTimer: NodeJS.Timeout | null = null;
+  private pairingTimer: NodeJS.Timeout | null = null;
+  private pairingWatcher: fs.FSWatcher | null = null;
 
   private updatePoller: { stop(): void } | null = null;
 
@@ -805,6 +807,8 @@ class AgentDaemon {
     const jobKey = (name: string) => crypto.createHash('sha256').update(`wv-job-agent|${name}`).digest('hex').slice(0, 32);
     const running = new Set<string>();
     const checkFailures = new Map<string, number>();
+    // Plan H: the last change check this helper ran per admin key, so Accept can name what it made normal.
+    const lastChecks = new Map<string, { at: string; lines: string[]; acceptedAt?: string }>();
     const log = (m: string) => console.error(`[wundervault-agent] ${m}`);
     this.updatePoller = startPolling({
       fingerprint, version: VERSION, client,
@@ -814,6 +818,13 @@ class AgentDaemon {
       statusPath: path.join(spool, 'status.json'),
       now: () => Date.now(),
       log,
+      recordUpdate: (agentId, r) => {
+        const route = byAgent.get(agentId);
+        if (route) { route.ops.recordUpdate(r); return; }
+        // An order for an account this computer does not hold: still this machine's log.
+        this.activitySink.record({ kind: 'update', outcome: r.outcome, reason: 'update now',
+          ...(r.reason ? { detail: r.reason.slice(0, 160) } : {}), extra: { ...(r.order ? { order: r.order } : {}) } });
+      },
       serverOrder: (agentId, order) => {
         const route = byAgent.get(agentId);
         if (!route || running.has(order.order_id)) return;
@@ -830,6 +841,21 @@ class AgentDaemon {
                 : await runRemoveOrAccept(route.ops, order, script);
           } catch (e) {
             outcome = { ok: false, lines: [`FAIL the helper app stopped: ${String((e as Error).message ?? e).split('\n')[0]!.slice(0, 160)}`] };
+          }
+          if (order.type === 'accept' || order.type === 'remove-key') {
+            try {
+              route.ops.recordServerOrder(order.type === 'accept'
+                ? { type: 'accept', entryId: order.entry_id, destination: order.destination, ok: outcome.ok,
+                    lastCheck: lastChecks.get(order.entry_id) ?? null }
+                : { type: 'remove-key', entryId: order.entry_id, destination: order.destination, ok: outcome.ok,
+                    user: order.user, fp: order.fp });
+            } catch { /* the log write must not stop the order */ }
+            // Accepted: the server as it is now is normal, so that check no longer describes it. Kept
+            // as "accepted", so a second Accept says so rather than "restarted" (r1 F3).
+            const held = lastChecks.get(order.entry_id);
+            if (order.type === 'accept' && outcome.ok) {
+              lastChecks.set(order.entry_id, { at: held?.at ?? '', lines: [], acceptedAt: new Date().toISOString() });
+            }
           }
           const passed = outcome.lines.filter((l) => l.startsWith('PASS ')).length;
           const counted = outcome.lines.filter((l) => /^(PASS|FAIL) /.test(l)).length;
@@ -936,10 +962,18 @@ class AgentDaemon {
                 if (n < 3) continue;
                 changed = true; lines = [`FAIL the change check could not run: ${r.error}`];
               }
+              if (r.ok) lastChecks.set(item.entry_id, { at: new Date().toISOString(), lines: r.lines });
               const sealed = sealForOwner(await route.key(), checkAad(item.request_id),
                 { v: 1, request_id: item.request_id, destination: adminDestination(rec), lines });
               await route.check(item.request_id, changed, sealed.ciphertext, sealed.nonce);
               checkFailures.delete(item.request_id);
+              // Plan H: once the result has reached the site (a failed send repeats the check next
+              // poll), the helper's own log says what it found, or that it could not run.
+              try {
+                route.ops.recordChangeCheck(r.ok
+                  ? { entryId: item.entry_id, destination: adminDestination(rec), lines: r.lines }
+                  : { entryId: item.entry_id, destination: adminDestination(rec), failed: r.error });
+              } catch { /* the log write must not stop the check */ }
             } catch { log('Change check not delivered'); } finally { running.delete(item.request_id); }
           }
         }
@@ -1040,6 +1074,14 @@ class AgentDaemon {
     fs.writeFileSync(tmp, encryptProfiles({ profiles: this.profiles }, this.key), { mode: 0o600 });
     fs.renameSync(tmp, pp);
     try { fs.chmodSync(pp, 0o600); } catch { /* best effort */ }
+  }
+
+  /** Plan H: an agent account added (or replaced, after a repair) on this computer. */
+  private recordAccount(name: string, how: 'link' | 'repair', replaced: boolean): void {
+    try {
+      this.activitySink.record({ kind: 'pairing', outcome: 'sent', agent: safeName(name),
+        reason: replaced ? 'agent account replaced' : 'agent account added', extra: { how } });
+    } catch { /* bookkeeping never fails an enrolment */ }
   }
 
   registerProfile(profile: AgentProfile): void {
@@ -1169,6 +1211,10 @@ class AgentDaemon {
     switch (op) {
       case 'list_entries':
         return await ops.listEntries() as unknown as Record<string, unknown>;
+
+      // Plan A3: the MCP server's background check. Kinds only, and the site does not log it.
+      case 'entry_kinds':
+        return await ops.entryKinds() as unknown as Record<string, unknown>;
 
       // Batch B A3: the agent says it has finished. It can only END this agent's approvals.
       case 'done':
@@ -1625,6 +1671,7 @@ class AgentDaemon {
                 }
                 const { claim, burnClaim } = await import('./pair.js');
                 const c = await claim(String(msg.claim_code));
+                const had = this.profiles.some((p) => p.agent_name === safeName(c.agent_name));
                 this.registerProfile({
                   agent_name: c.agent_name,
                   api_key: c.api_key,
@@ -1636,6 +1683,7 @@ class AgentDaemon {
                 // path defers its burn: a disk error must not consume a single-use claim.
                 // The burn carries api_key_hmac from inside the blob as proof — without
                 // it, anyone who read the claim code could spend it first.
+                this.recordAccount(c.agent_name, 'repair', had);
                 const burned = await burnClaim(String(msg.claim_code), c.api_key_hmac ?? '');
                 reply({ ok: true, agent_name: c.agent_name, agent_id: c.agent_id, link_burned: burned });
               } catch (e) {
@@ -1728,6 +1776,7 @@ class AgentDaemon {
                 // The burn is deferred: the link is marked used only once the profile is
                 // actually stored, so a disk error cannot consume it either.
                 const { creds, burn } = await redeemSetupLink(String(msg.setup_url));
+                const had = this.profiles.some((p) => p.agent_name === safeName(creds.agent_name));
                 this.registerProfile({
                   agent_name: creds.agent_name,
                   api_key: creds.api_key,
@@ -1735,6 +1784,7 @@ class AgentDaemon {
                   vault_url: creds.vault_url,
                   socket_token: String(msg.socket_token),
                 } as AgentProfile);
+                this.recordAccount(creds.agent_name, 'link', had);
                 const burned = await burn();
                 // Reported, not swallowed. An unburned link stays usable for the rest of
                 // its fifteen minutes and could be replayed to overwrite this profile with
@@ -1776,6 +1826,9 @@ class AgentDaemon {
               return;
             }
             const gone = this.removeProfile(name);
+            if (gone) {
+              try { this.activitySink.record({ kind: 'pairing', outcome: 'removed', agent: safeName(name), reason: 'agent account removed' }); } catch { /* bookkeeping */ }
+            }
             socket.write(JSON.stringify({ ok: true, removed: gone }) + '\n');
           } else if (msg.action === 'reload') {
             this.loadProfiles();
@@ -1925,6 +1978,31 @@ class AgentDaemon {
     (firstCheck as unknown as { unref?: () => void }).unref?.();
     this.dailyTimer = setInterval(() => { void dailyCare(); }, 24 * 60 * 60 * 1000);
     (this.dailyTimer as unknown as { unref?: () => void }).unref?.();
+    // Plan H: pairing and unpairing (run as root) written to the log by this daemon when it sees them.
+    const pairingLook = async () => {
+      try {
+        const { readPaired } = await import('./pair.js');
+        const { pairingChange } = await import('./pairing-watch.js');
+        const rec = pairingChange(path.join(systemRoot(), 'pairing-seen.json'), readPaired());
+        if (rec) this.activitySink.record(rec);
+      } catch { /* next minute */ }
+    };
+    void pairingLook();
+    // Seen as it happens where the system says so (a pair then unpair within a minute would
+    // otherwise collapse into nothing, r1 F2); the minute's look stays as the fallback.
+    void (async () => {
+      try {
+        const { pairedMarkerPath } = await import('./pair.js');
+        const marker = pairedMarkerPath();
+        this.pairingWatcher = fs.watch(path.dirname(marker), (_ev, name) => {
+          if (!name || String(name) === path.basename(marker)) void pairingLook();
+        });
+        this.pairingWatcher.on('error', () => { /* the minute's look carries on */ });
+        (this.pairingWatcher as unknown as { unref?: () => void }).unref?.();
+      } catch { /* no watching here: the minute's look carries on */ }
+    })();
+    this.pairingTimer = setInterval(() => { void pairingLook(); }, 60_000);
+    (this.pairingTimer as unknown as { unref?: () => void }).unref?.();
     this.startUpdateOrders();
     // Said out loud, every start. A machine quietly running in the weaker mode while the
     // documentation describes the stronger one is the failure this line exists to prevent.
@@ -1988,6 +2066,8 @@ class AgentDaemon {
     this.updatePoller?.stop();
     this.anchorer.stop();
     if (this.dailyTimer) { clearInterval(this.dailyTimer); this.dailyTimer = null; }
+    if (this.pairingTimer) { clearInterval(this.pairingTimer); this.pairingTimer = null; }
+    if (this.pairingWatcher) { try { this.pairingWatcher.close(); } catch { /* closed */ } this.pairingWatcher = null; }
     // The discovery file goes with the server. A port file that outlives its daemon names
     // an address anything local may now bind, and an agent that read it would be talking
     // to a stranger — which the hello handshake catches, but only because this also

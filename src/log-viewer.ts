@@ -461,15 +461,61 @@ function render(){
   $('count').textContent = rows.length + ' of ' + DATA.length + ' destinations · ' + calls + ' calls';
 }
 
-const KIND = { call: 'Call', ssh: 'SSH session', ssh_closed: 'SSH session ended', pay: 'Payment', sign: 'Signature', save: 'Saved a secret into the vault', pruned: 'Old lines removed' };
-const OUTCOME = { sent: 'Sent', failed: 'Failed', refused: 'Refused', error: 'Error', opened: 'Opened', closed: 'Closed', signed: 'Signed', removed: 'Removed' };
+const KIND = { call: 'Call', ssh: 'SSH session', ssh_closed: 'SSH session ended', pay: 'Payment', sign: 'Signature', save: 'Saved a secret into the vault', pruned: 'Old lines removed',
+  server: 'Server', done: 'Agent said it was done', update: 'Update now', pairing: 'This computer', admin_window: 'Admin access ended', gap: 'Lines not written' };
+const OUTCOME = { sent: 'Sent', failed: 'Failed', refused: 'Refused', error: 'Error', opened: 'Opened', closed: 'Closed', signed: 'Signed', removed: 'Removed',
+  changed: 'Changes found', unchanged: 'No changes', ended: 'Ended', lost: 'Lost' };
+/* Plan H/I (2026-12-08): the helper's own record of server checks, done, Update now, pairing and
+   admin windows, said in words. Returns null for the older kinds, which keep their own rendering. */
+function changeList(x){
+  const out = [];
+  for (let i = 1; i <= 6; i++) if (x['c' + i]) out.push(String(x['c' + i]).replace('NEW · ', 'new: ').replace('GONE · ', 'gone: '));
+  if (x.more) out.push('and ' + x.more + ' more');
+  return out.join('; ');
+}
+function plural(n, one){ return n + ' ' + one + (n === 1 ? '' : 's'); }
+function words(u){
+  const x = u.extra || {};
+  if (u.kind === 'server'){
+    if (u.reason === 'change check'){
+      if (u.outcome === 'failed') return 'Change check could not run';
+      if (u.outcome === 'unchanged') return 'Change check: nothing new or gone' + (x.baseline ? ' (no earlier state to compare)' : '');
+      return 'Change check found ' + (x.new || 0) + ' new, ' + (x.gone || 0) + ' gone: ' + changeList(x);
+    }
+    if (u.reason === 'accept'){
+      if (x.accepted_at) return 'Accepted the server as it is now · ' + x.changes + ' (' + fmt(x.accepted_at) + ')';
+      const what = x.changes ? 'which changes: ' + x.changes
+        : (Number(x.new || 0) + Number(x.gone || 0) === 0 ? 'its last check found no changes' : changeList(x));
+      return 'Accepted the server as it is now · ' + what + (x.checked_at ? ' (check of ' + fmt(x.checked_at) + ')' : '');
+    }
+    if (u.reason === 'remove key') return 'Removed key ' + (x.fp || '?') + ' from ' + (x.user || '?');
+    return u.reason || 'Server';
+  }
+  if (u.kind === 'done'){
+    if (u.outcome === 'error') return 'Said it was done; the vault did not answer';
+    return 'Ended ' + plural(Number(x.ended || 0), 'approval')
+      + (x.setting === 'keep' ? ' (your setting keeps its sessions running)' : ' · closed ' + plural(Number(x.ssh_closed || 0), 'session'));
+  }
+  if (u.kind === 'update') return (u.outcome === 'sent' ? 'Handed to the updater' : 'Not used') + (x.version ? ' · version ' + x.version : '') + (x.order ? ' · order ' + x.order : '');
+  if (u.kind === 'pairing'){
+    if (u.reason === 'paired') return 'Paired with your account' + (x.account ? ' (' + x.account + ')' : '') + (x.fingerprint ? ' · ' + x.fingerprint : '');
+    if (u.reason === 'unpaired') return 'Pairing removed on this computer' + (x.fingerprint ? ' · was ' + x.fingerprint : '');
+    if (u.reason === 'agent account added') return 'Agent account added' + (x.how === 'repair' ? ' by a repair' : ' by a setup link');
+    if (u.reason === 'agent account replaced') return 'Agent account replaced' + (x.how === 'repair' ? ' by a repair' : ' by a setup link');
+    if (u.reason === 'agent account removed') return 'Agent account removed';
+    return u.reason || 'This computer';
+  }
+  if (u.kind === 'admin_window') return (u.reason || 'Admin access ended') + (x.window ? ' · window ' + x.window : '');
+  if (u.kind === 'gap') return plural(Number(x.lines || 0), 'line') + ' could not be written';
+  return null;
+}
 const BAD_OUTCOME = new Set(['failed', 'refused', 'error']);
 const APPROVAL = { asked: 'asked you', approved: 'you approved', not_approved: 'not approved' };
 let usesShown = 2000;
 function renderUses(){
   const body = $('uses'); if (!body) return;
   const q = $('q').value.trim().toLowerCase();
-  const hay = (u) => show([u.agent, u.key, u.address, u.reason, u.outcome, u.detail, u.method, String(u.seq), u.fp].join(' ')).toLowerCase();
+  const hay = (u) => show([u.agent, u.key, u.address, u.reason, u.outcome, u.detail, u.method, String(u.seq), u.fp, words(u) || ''].join(' ')).toLowerCase();
   const rows = USES.filter((u) => !q || hay(u).includes(q));
   body.replaceChildren();
   for (const u of rows.slice(0, usesShown)){
@@ -483,9 +529,11 @@ function renderUses(){
     const label = (KIND[u.kind] || u.kind) + (u.method ? ' ' + u.method : '');
     what.appendChild(text('span', 'minor', label));
     if (u.address) what.appendChild(mark(text('span', 'origin', u.address), q));
-    if (u.reason) what.appendChild(mark(text('span', 'minor', '“' + u.reason + '”'), q));
+    const said = words(u);
+    if (said !== null) what.appendChild(mark(text('span', 'minor', said), q));
+    else if (u.reason) what.appendChild(mark(text('span', 'minor', '“' + u.reason + '”'), q));
     const x = u.extra || {};
-    const ex = u.kind === 'pay' ? (x.amount_usdc + ' USDC to ' + x.payee + ' on ' + x.network + (x.inside_rules ? ' · within your rules' : ''))
+    const ex = said !== null ? '' : u.kind === 'pay' ? (x.amount_usdc + ' USDC to ' + x.payee + ' on ' + x.network + (x.inside_rules ? ' · within your rules' : ''))
       : u.kind === 'ssh_closed' ? (x.signs + ' signature' + (x.signs === 1 ? '' : 's'))
       : u.kind === 'sign' ? ((x.algorithm ? x.algorithm + ' · ' : '') + 'data ' + String(x.data_sha256 || '').slice(0, 12) + '…')
       : u.kind === 'pruned' ? (x.lines + ' line' + (x.lines === 1 ? '' : 's') + ' older than a year removed, up to line ' + x.through_seq)
