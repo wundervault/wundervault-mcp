@@ -12,6 +12,10 @@ import {
 import { BrokerSigner } from '../src/broker-sign.js';
 import { JobStore, runDue, type JobRun } from '../src/jobs.js';
 import { jobCertificate } from '../src/ssh-cert.js';
+import { _ownerKeysFromMasterForTests, _signForTests } from '../src/owner-key.js';
+
+const OWNER_KEYS = _ownerKeysFromMasterForTests(new Uint8Array(32).fill(7));
+const OWNER = OWNER_KEYS.pub;
 
 const FP = 'ABCD-EFGH-JKMN-PQRS-TV01';
 const HOST_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl';
@@ -77,7 +81,7 @@ describe('computer job orders (SPEC-computer-jobs §6, checks 8-9)', () => {
 
   it('refuses an order not sealed post-quantum (no WVB2), without trying to open it', () => {
     let opened = false;
-    const r = openComputerJobOrder(Buffer.from('WVB1....').toString('base64'), FP, Date.now(), () => { opened = true; return Buffer.from('{}'); });
+    const r = openComputerJobOrder(Buffer.from('WVB1....').toString('base64'), FP, Date.now(), () => { opened = true; return Buffer.from('{}'); }, OWNER);
     expect(r).toEqual({ ok: false, reason: 'not post-quantum sealed' });
     expect(opened).toBe(false);
   });
@@ -205,14 +209,15 @@ describe('orders: opened, checked, answered sealed (checks 8, 11)', () => {
     } as unknown as ComputerClient;
     return { client, states, results };
   }
-  const wvb2 = (o: unknown) => Buffer.concat([Buffer.from('WVB2'), Buffer.from(JSON.stringify(o))]).toString('base64');
+  // Sealed (faked: WVB2 + text) around the owner-signed wrapper, as the vault sends it (§0.1 rev 5).
+  const wvb2 = (o: unknown) => Buffer.concat([Buffer.from('WVB2'), Buffer.from(JSON.stringify(_signForTests(OWNER_KEYS, FP, 'cjob-set', JSON.stringify(o))))]).toString('base64');
   const opener = (b64: string) => Buffer.from(b64, 'base64').subarray(4);
 
   it('keeps a good order and answers under the reply key', async () => {
     const o = sealed();
     const store = new JobStore(path.join(tmp(), 'cj.json'), validateStoredComputerJob);
     const f = fakeClient([{ id: o.order_id as string, kind: 'cjob-set', ciphertext: wvb2(o) }]);
-    await handleComputerOrders({ client: f.client, store, fingerprint: FP, open: opener, now: () => new Date(), handled: new Set(), log: () => {} });
+    await handleComputerOrders({ client: f.client, store, fingerprint: FP, open: opener, now: () => new Date(), handled: new Set(), log: () => {}, ownerKey: () => OWNER });
     expect(store.get(o.job_id as string)).toBeDefined();
     expect(f.states.map((s) => s[1])).toEqual(['working', 'done']);
     const [id, res] = f.results[0]!;
@@ -234,7 +239,7 @@ describe('orders: opened, checked, answered sealed (checks 8, 11)', () => {
       { id: b.order_id as string, kind: 'cjob-set', ciphertext: wvb2(b) },
       { id: c.order_id as string, kind: 'setup', ciphertext: wvb2(c) },
     ]);
-    await handleComputerOrders({ client: f.client, store, fingerprint: FP, open: opener, now: () => new Date(), handled: new Set(), log: () => {} });
+    await handleComputerOrders({ client: f.client, store, fingerprint: FP, open: opener, now: () => new Date(), handled: new Set(), log: () => {}, ownerKey: () => OWNER });
     expect(store.entries()).toEqual([]);
     expect(f.states.filter((s) => s[1] === 'failed').map((s) => s[2])).toEqual(
       ['not saved: id mismatch', 'not saved: wrong computer', 'not saved: not supported']);
@@ -250,7 +255,7 @@ describe('orders: opened, checked, answered sealed (checks 8, 11)', () => {
       postResult: async () => { if (down) throw new Error('offline'); },
     } as unknown as ComputerClient;
     const handled = new Set<string>();
-    const args = { client, store, fingerprint: FP, open: opener, now: () => new Date(), handled, log: () => {} };
+    const args = { client, store, fingerprint: FP, open: opener, now: () => new Date(), handled, log: () => {}, ownerKey: () => OWNER };
     await handleComputerOrders(args);
     expect(handled.size).toBe(0);
     expect(store.get(o.job_id as string)).toBeDefined();
@@ -286,7 +291,7 @@ describe('orders: opened, checked, answered sealed (checks 8, 11)', () => {
       postResult: async () => { throw Object.assign(new Error('HTTP 500'), { status: 500 }); },
     } as unknown as ComputerClient;
     const handled = new Set<string>();
-    await handleComputerOrders({ client, store, fingerprint: FP, open: opener, now: () => new Date(), handled, log: () => {} });
+    await handleComputerOrders({ client, store, fingerprint: FP, open: opener, now: () => new Date(), handled, log: () => {}, ownerKey: () => OWNER });
     expect(states).toEqual(['working']);
     expect(handled.size).toBe(0);
   }, 30_000);

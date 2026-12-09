@@ -12,6 +12,7 @@
  * job's reply key, a 32-byte key the owner's page made and sealed inside the order. The site
  * relays bytes it cannot read.
  */
+import { openSignedOrder, readOwnerKey, type OwnerKey } from './owner-key.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -252,9 +253,14 @@ export const validateStoredComputerJob: JobValidator = (def, fingerprint, nowMs)
   return checked;
 };
 
-/** WVB2 only: a computer job is never accepted under the older, non-post-quantum seal. */
+/**
+ * WVB2 only: a computer job is never accepted under the older, non-post-quantum seal. And the seal
+ * proves only the recipient, so the owner's signature is checked first (§0.1 rev 5): an order the
+ * site wrote itself, or one with any byte changed, is refused before its contents are looked at.
+ */
 export function openComputerJobOrder(
   ciphertext: string, fingerprint: string, nowMs: number, open: (blobB64: string) => Buffer,
+  owner: OwnerKey | null,
 ): { ok: true; job: JobDefinition } | { ok: false; reason: string } {
   let raw: Buffer;
   try {
@@ -263,9 +269,10 @@ export function openComputerJobOrder(
     raw = open(ciphertext);
   } catch { return { ok: false, reason: 'could not open' }; }
   if (raw.length > 32_000) return { ok: false, reason: 'malformed' };
-  let value: unknown;
-  try { value = JSON.parse(raw.toString('utf8')); } catch { return { ok: false, reason: 'malformed' }; } finally { raw.fill(0); }
-  return validateComputerJobOrder(value, fingerprint, nowMs);
+  let signed: ReturnType<typeof openSignedOrder>;
+  try { signed = openSignedOrder(raw, fingerprint, 'cjob-set', owner); } finally { raw.fill(0); }
+  if (!signed.ok) return signed;
+  return validateComputerJobOrder(signed.value, fingerprint, nowMs);
 }
 
 /** AES-256-GCM under the job's reply key; the owner's page opens it with the same key and AAD. */
@@ -388,6 +395,8 @@ export function computerRoute(client: ComputerClient, store: JobStore, deps: Pas
 export async function handleComputerOrders(d: {
   client: ComputerClient; store: JobStore; fingerprint: string; open: (blobB64: string) => Buffer;
   now: () => Date; handled: Set<string>; log: (m: string) => void;
+  /** Read for each check, so a key pinned with --trust-vault counts without a restart. */
+  ownerKey?: () => OwnerKey | null;
 }): Promise<void> {
   const { orders } = await d.client.getOrders();
   for (const o of orders ?? []) {
@@ -397,7 +406,7 @@ export async function handleComputerOrders(d: {
     let ok = false; let reason = ''; let reply: string | undefined; let def: JobDefinition | undefined;
     try {
       const opened = o.kind === 'cjob-set'
-        ? openComputerJobOrder(o.ciphertext, d.fingerprint, d.now().getTime(), d.open)
+        ? openComputerJobOrder(o.ciphertext, d.fingerprint, d.now().getTime(), d.open, (d.ownerKey ?? readOwnerKey)())
         : { ok: false as const, reason: 'not supported' };
       if (!opened.ok) reason = opened.reason;
       else if (opened.job.order_id !== o.id) reason = 'id mismatch';

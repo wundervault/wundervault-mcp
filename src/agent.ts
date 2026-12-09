@@ -2105,6 +2105,29 @@ function askYesNo(prompt: string): Promise<boolean> {
   });
 }
 
+/** One line from a person at a terminal; '' without one (a script cannot answer this step). */
+function askLine(prompt: string): Promise<string> {
+  return new Promise((resolve) => {
+    if (!process.stdin.isTTY) {
+      process.stderr.write('\nThis step needs a person at a terminal: it asks for the code your vault shows.\n');
+      resolve('');
+      return;
+    }
+    process.stdout.write(prompt);
+    let answered = false;
+    const onData = (d: Buffer | string) => {
+      if (answered) return;
+      answered = true;
+      process.stdin.removeListener('data', onData);
+      process.stdin.pause();
+      resolve(String(d).split('\n')[0]!.trim());
+    };
+    process.stdin.setEncoding('utf8');
+    process.stdin.resume();
+    process.stdin.on('data', onData);
+  });
+}
+
 function readLinkFromStdin(): Promise<string> {
   return new Promise((resolve) => {
     if (process.stdin.isTTY) {
@@ -2134,7 +2157,7 @@ if (invokedDirectly && !process.env.WUNDERVAULT_AGENT_NO_AUTOSTART) {
     console.log(`
 Wundervault secret broker ${VERSION}
 
-Usage: wundervault-agent [--pair] [--unpair] [--enrol] [--migrate [--finish]] [--destinations]
+Usage: wundervault-agent [--pair] [--trust-vault] [--unpair] [--enrol] [--migrate [--finish]] [--destinations]
 
 With no arguments it runs as the secret broker: the process that holds your agents'
 credentials so the agents cannot read them. It is normally started by systemd as the
@@ -2143,6 +2166,8 @@ credentials so the agents cannot read them. It is normally started by systemd as
   --pair        Bind this machine's broker to your account, once. Needs sudo: it writes
                 the broker's private key. Prints a code and a fingerprint, neither of
                 which is a secret, and waits for you to confirm in the dashboard.
+  --trust-vault Once, on a device paired before 2.12: type the code your vault shows so
+                this device accepts the jobs you approve. Needs sudo, like --pair.
   --unpair      Forget this machine's pairing, so setup links are accepted here again.
                 Revokes no agent and does not delete the broker's key. Unpair in the
                 dashboard too — that is the half this cannot reach.
@@ -2275,17 +2300,17 @@ State lives in ${systemRoot()} and is readable only by ${SYSTEM_ACCOUNT}.
         let dots = 0;
         const rec = await awaitConfirmation(start, {
           onTick: () => { dots += 1; if (dots % 4 === 0) process.stdout.write('.'); },
-          // The second half of the ceremony. The fingerprint check proves the key is
-          // this machine's; it cannot prove the ACCOUNT is yours, because a pairing code
-          // is printed here and typed into a browser and anyone who reads it can confirm
-          // it under their own account. So the person at the terminal reads the account
-          // back and says whether it is theirs.
-          confirmAccount: async (hint) => {
+          // The second half of the ceremony (§0.1 rev 5): the code your vault shows proves the
+          // vault is yours AND lets this device trust its signing key. It replaces the old
+          // "is that your account? [y/N]" question.
+          askCode: async (hint) => {
             console.log('');
             console.log('');
             console.log(`  Confirmed by: ${hint || '(the server did not name an account)'}`);
             console.log('');
-            return askYesNo('  Is that your account? [y/N] ');
+            console.log('  Your vault now shows a code (like K7QM-4XRD). If it shows none, someone else');
+            console.log('  confirmed this pairing: press Enter and start again.');
+            return askLine('  Code from your vault: ');
           },
         });
         console.log('');
@@ -2294,6 +2319,21 @@ State lives in ${systemRoot()} and is readable only by ${SYSTEM_ACCOUNT}.
           + (rec.account_label ? ` (${rec.account_label})` : ''));
         console.log('');
         for (const line of pairedNextSteps()) console.log(line);
+        process.exit(0);
+      } catch (e) {
+        console.log('');
+        console.error((e as Error).message);
+        process.exit(1);
+      }
+    })();
+  } else if (argv.includes('--trust-vault')) {
+    // Root, like --pair: it writes the owner's public key next to the broker key.
+    void (async () => {
+      const { trustVault } = await import('./pair.js');
+      try {
+        const done = await trustVault({ askCode: () => askLine('  Code from your vault (Devices > this device > Trust this device): ') });
+        console.log('');
+        console.log(`  This device now trusts your vault (key ${done.id}). Jobs you approve can run here.`);
         process.exit(0);
       } catch (e) {
         console.log('');
