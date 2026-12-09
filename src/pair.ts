@@ -80,6 +80,28 @@ function origin(): string {
   return allowedOrigins()[0];
 }
 
+/**
+ * The body as text, reading at most MAX_RESPONSE_BYTES: a hostile or broken server can't make pairing hold a
+ * huge reply in memory (owner-key review r1 B2). Over the cap → an error, never a silently cut reply.
+ */
+export async function readCapped(resp: Response, url: string, max = MAX_RESPONSE_BYTES): Promise<string> {
+  if (!resp.body) return '';
+  const reader = resp.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > max) {
+      await reader.cancel().catch(() => undefined);
+      throw new Error(`${url} sent a reply larger than ${Math.round(max / 1024)} KB.`);
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
 async function postJson(url: string, body: unknown): Promise<any> {
   const resp = await fetch(url, {
     method: 'POST',
@@ -87,7 +109,7 @@ async function postJson(url: string, body: unknown): Promise<any> {
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(TIMEOUT),
   });
-  const text = (await resp.text()).slice(0, MAX_RESPONSE_BYTES);
+  const text = await readCapped(resp, url);
   let parsed: any = null;
   try { parsed = JSON.parse(text); } catch { /* reported below */ }
   if (!resp.ok) {
@@ -102,7 +124,7 @@ async function getJson(url: string): Promise<any> {
     headers: { 'user-agent': UA },
     signal: AbortSignal.timeout(TIMEOUT),
   });
-  const text = (await resp.text()).slice(0, MAX_RESPONSE_BYTES);
+  const text = await readCapped(resp, url);
   let parsed: any = null;
   try { parsed = JSON.parse(text); } catch { /* reported below */ }
   if (!resp.ok) throw new Error(parsed?.detail ?? `HTTP ${resp.status} from ${url}`);
