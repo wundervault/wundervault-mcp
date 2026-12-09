@@ -23,6 +23,7 @@ import { canonicalDestination, type ServerRunner } from './server-setup.js';
 import { runSshWithAgent, startAgent, type LoadedIdentity } from './ssh-agent.js';
 import { jobCertificate } from './ssh-cert.js';
 import { isSshHostKey, knownHostsLine, normalizeSshTarget } from './ssh-pin.js';
+import { loopbackGuard, ownHostKeys, readJobsHere, type JobsHere } from './jobs-here.js';
 
 export const COMPUTER_ROUTE_ID = 'computer-jobs';
 export const RECIPES = ['fetch-file', 'run-task'] as const;
@@ -144,14 +145,16 @@ export class ComputerClient {
   }
 }
 
-export interface DeviceFacts { host_keys: string[]; owner_key_id: string | null; helper_version: string }
+export interface DeviceFacts { host_keys: string[]; owner_key_id: string | null; helper_version: string;
+  /** SPEC-d18: jobs run on this device itself (the account and SSH port it set up), or null. */
+  jobs_here: JobsHere | null }
 
 /**
  * This machine's SSH host public keys ("type base64", comment dropped) and the owner key it trusts.
  * The page links a saved server to this device only when one of these equals the host key the owner
  * pinned for that server (and the device is one the owner checked); never by name or address.
  */
-export function deviceFacts(version: string, dir = '/etc/ssh'): DeviceFacts {
+export function deviceFacts(version: string, dir = '/etc/ssh', here: () => JobsHere | null = readJobsHere): DeviceFacts {
   const host_keys: string[] = [];
   for (const t of ['ed25519', 'ecdsa', 'rsa']) {
     try {
@@ -161,7 +164,7 @@ export function deviceFacts(version: string, dir = '/etc/ssh'): DeviceFacts {
     } catch { /* not there */ }
   }
   const owner = readOwnerKey();
-  return { host_keys, owner_key_id: owner ? owner.id : null, helper_version: version };
+  return { host_keys, owner_key_id: owner ? owner.id : null, helper_version: version, jobs_here: here() };
 }
 
 // ── the sealed order ────────────────────────────────────────────────────────
@@ -321,6 +324,8 @@ export interface PassDeps {
   tmpRoot?: string;
   now?: () => number;
   run?: typeof runSshWithAgent;
+  /** SPEC-d18: what this device set up for its own jobs, and its own host keys (tests inject). */
+  local?: () => { here: JobsHere | null; own: string[] };
 }
 
 /**
@@ -339,6 +344,9 @@ export function passRunner(store: JobStore, deps: PassDeps): ServerRunner {
         return { error: 'the job does not match what the owner approved' };
       }
       const dest = canonicalDestination(def.destination)!;
+      const local = deps.local ? deps.local() : { here: readJobsHere(), own: ownHostKeys() };
+      const refused = loopbackGuard(dest, def.computer.host_key, local.here, local.own);
+      if (refused) return { error: refused };
       const runKey = ed25519Identity(crypto.generateKeyPairSync('ed25519').privateKey, 'wundervault-job-run');
       const runId = crypto.randomBytes(16).toString('base64url');
       const certBlob = jobCertificate(runKey, deps.ca(), {

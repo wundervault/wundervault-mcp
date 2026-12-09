@@ -143,7 +143,7 @@ describe('device facts (SPEC-devices C)', () => {
     try {
       expect(deviceFacts('2.12.0', dir)).toEqual({
         host_keys: ['ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl'],
-        owner_key_id: null, helper_version: '2.12.0' });
+        owner_key_id: null, helper_version: '2.12.0', jobs_here: null });
       writeOwnerKey(KEYS.pub, Date.now());
       expect(deviceFacts('2.12.0', dir).owner_key_id).toBe(ownerKeyId(KEYS.pub));
     } finally { delete process.env.WUNDERVAULT_OWNER_KEY_PATH; }

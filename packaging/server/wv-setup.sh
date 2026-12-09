@@ -30,10 +30,23 @@
 #       replaces that computer's line. Never the admin account; never a key setup protects.
 #   stop-jobs EVERYDAY_USER COMPUTER_FP
 #       Remove that computer's jobs line from the everyday account. Nothing else.
+#   jobs-here EVERYDAY_USER JOBS_CA_PUB DEVICE_FP
+#       SPEC-d18: run by the helper on its OWN device (pairing or --run-jobs). The everyday account
+#       is made if missing (locked password, no admin groups), then exactly the allow-jobs work for
+#       this device's own jobs key, then /etc/wundervault/jobs-here records the account and the SSH port.
+#   jobs-here-off EVERYDAY_USER DEVICE_FP
+#       stop-jobs for this device on that account and /etc/wundervault/jobs-here removed. The account stays.
+#   jobs-here-drop
+#       Only /etc/wundervault/jobs-here removed (the helper's self-test failed).
 set -eu
 umask 077
 LIB=/usr/local/lib/wundervault
 STATE=/var/lib/wundervault
+# That folder is ALSO where the helper app keeps its state when it runs as its own account
+# (install-daemon.sh makes it 0700 wundervault). Server state is trusted there only while root owns
+# it; otherwise it lives in its own folder, so a step here never takes the helper's folder from it
+# and never reads a file the helper's account could have written (SPEC-d18).
+if [ -L "$STATE" ] || { [ -e "$STATE" ] && [ "$(stat -c %u -- "$STATE")" != 0 ]; }; then STATE=/var/lib/wundervault-server; fi
 
 die() { echo "FAIL $*"; exit 2; }
 ok() { echo "PASS $*"; }
@@ -189,6 +202,26 @@ ak_add() {
   rm -f "$w" "$orig"
 }
 
+# The allow-jobs work, shared by allow-jobs (admin window) and jobs-here (the device itself).
+allow_jobs() {
+  everyday=$1; ca=$2; fp=$3
+  blob=$(printf '%s' "$ca" | cut -d' ' -f2)
+  if [ -f "$STATE/protected-keys" ] && grep -qxF -- "$blob" "$STATE/protected-keys"; then
+    die "that is the admin or emergency key; a jobs key must be its own"
+  fi
+  install_job_program
+  ok "job dispatcher installed ($LIB/wv-job)"
+  ehome=$(home_of "$everyday"); [ -d "$ehome" ] || die "everyday home missing"
+  as_user "$everyday" sh -c 'set -e; umask 077; cd "$1"; for d in wv-export wv-tasks; do [ -L "$d" ] && exit 3; [ -d "$d" ] || mkdir -m 700 "$d"; done' wv-dirs "$ehome" \
+    || die "could not make ~/wv-export and ~/wv-tasks for $everyday"
+  ok "folders ready: ~/wv-export (files to bring back) and ~/wv-tasks (tasks to run)"
+  tag="wundervault-jobs-ca:$fp"
+  file=$(ak_file "$everyday")
+  ak_drop_tag "$file" "$tag" "$everyday"
+  ak_add "$file" "cert-authority,principals=\"wv-job\",restrict,command=\"$LIB/wv-job\" $ca $tag" "$everyday"
+  ok "jobs from computer $fp allowed on $everyday (job passes only; no shell, no forwarding)"
+}
+
 case $step in
 prepare)
   admin=${1:-}; everyday=${2:-}; ca=${3:-}; daily=${4:-}; emergency=${5:-}; logs=${6:-}
@@ -321,22 +354,46 @@ allow-jobs)
   everyday=${1:-}; ca=${2:-}; fp=${3:-}
   user_ok "$everyday" && key_ok "$ca" && fp_ok "$fp" || die "arguments"
   everyday_ok "$everyday"
-  blob=$(printf '%s' "$ca" | cut -d' ' -f2)
-  if [ -f "$STATE/protected-keys" ] && grep -qxF -- "$blob" "$STATE/protected-keys"; then
-    die "that is the admin or emergency key; a jobs key must be its own"
-  fi
-  install_job_program
-  ok "job dispatcher installed ($LIB/wv-job)"
-  ehome=$(home_of "$everyday"); [ -d "$ehome" ] || die "everyday home missing"
-  as_user "$everyday" sh -c 'set -e; umask 077; cd "$1"; for d in wv-export wv-tasks; do [ -L "$d" ] && exit 3; [ -d "$d" ] || mkdir -m 700 "$d"; done' wv-dirs "$ehome" \
-    || die "could not make ~/wv-export and ~/wv-tasks for $everyday"
-  ok "folders ready: ~/wv-export (files to bring back) and ~/wv-tasks (tasks to run)"
-  tag="wundervault-jobs-ca:$fp"
-  file=$(ak_file "$everyday")
-  ak_drop_tag "$file" "$tag" "$everyday"
-  ak_add "$file" "cert-authority,principals=\"wv-job\",restrict,command=\"$LIB/wv-job\" $ca $tag" "$everyday"
-  ok "jobs from computer $fp allowed on $everyday (job passes only; no shell, no forwarding)"
+  allow_jobs "$everyday" "$ca" "$fp"
   report_then_baseline
+  ;;
+jobs-here)
+  everyday=${1:-}; ca=${2:-}; fp=${3:-}
+  user_ok "$everyday" && key_ok "$ca" && fp_ok "$fp" || die "arguments"
+  [ "$everyday" = root ] && die "jobs never run as root"
+  command -v sshd >/dev/null 2>&1 || [ -x /usr/sbin/sshd ] || die "this device has no SSH server; jobs here need one"
+  sshd_bin=$(command -v sshd 2>/dev/null || echo /usr/sbin/sshd)
+  port=$("$sshd_bin" -T 2>/dev/null | awk '$1 == "port" { print $2; exit }')
+  printf '%s' "$port" | grep -Eq '^[1-9][0-9]{0,4}$' && [ "$port" -le 65535 ] || die "could not read the SSH server's port"
+  if ! getent passwd "$everyday" >/dev/null; then
+    useradd -m -s /bin/sh -c "Wundervault everyday access" "$everyday" || die "could not make the account $everyday"
+    ok "made the account $everyday"
+  fi
+  # A password login is never how this account is used: locked whether new or old.
+  usermod -L "$everyday" >/dev/null 2>&1 || die "could not lock the password of $everyday"
+  everyday_ok "$everyday"
+  allow_jobs "$everyday" "$ca" "$fp"
+  # In /etc, readable by the helper's own account (it reports it); writable by root only.
+  safe_ancestors /etc/wundervault || die "/etc/wundervault can be changed by someone other than root; refusing"
+  install -d -o root -g root -m 755 /etc/wundervault
+  w=$(mktemp /etc/wundervault/.jobs-here.XXXXXX); printf 'account=%s\nport=%s\n' "$everyday" "$port" > "$w"; chmod 644 "$w"
+  mv -f "$w" /etc/wundervault/jobs-here
+  ok "this device runs your jobs as $everyday"
+  report_then_baseline
+  ;;
+jobs-here-off)
+  everyday=${1:-}; fp=${2:-}
+  user_ok "$everyday" && fp_ok "$fp" || die "arguments"
+  rm -f /etc/wundervault/jobs-here
+  if getent passwd "$everyday" >/dev/null; then
+    ak_drop_tag "$(ak_file "$everyday")" "wundervault-jobs-ca:$fp" "$everyday"
+  fi
+  ok "this device no longer runs your jobs"
+  report_then_baseline
+  ;;
+jobs-here-drop)
+  rm -f /etc/wundervault/jobs-here
+  ok "removed"
   ;;
 stop-jobs)
   everyday=${1:-}; fp=${2:-}
@@ -346,5 +403,5 @@ stop-jobs)
   if [ "$gone" -gt 0 ]; then ok "jobs from computer $fp stopped on $everyday"; else ok "jobs from computer $fp were not allowed on $everyday"; fi
   report_then_baseline
   ;;
-*) die "unknown step (prepare | finalize | status | remove-key | accept | allow-jobs | stop-jobs)";;
+*) die "unknown step (prepare | finalize | status | remove-key | accept | allow-jobs | stop-jobs | jobs-here | jobs-here-off | jobs-here-drop)";;
 esac

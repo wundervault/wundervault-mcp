@@ -2161,6 +2161,50 @@ function askLine(prompt: string): Promise<string> {
   });
 }
 
+/** A yes/no a person answers at a terminal (shown as typed). Enter = the default; no terminal = no. */
+function askYes(prompt: string, def: boolean): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (!process.stdin.isTTY) { resolve(false); return; }
+    process.stdout.write(prompt);
+    process.stdin.setEncoding('utf8');
+    process.stdin.resume();
+    process.stdin.once('data', (d) => {
+      process.stdin.pause();
+      const a = String(d).trim().toLowerCase();
+      resolve(a === '' ? def : a === 'y' || a === 'yes');
+    });
+  });
+}
+
+/** SPEC-d18: set up (or remove) running jobs on this device, as root, and say what happened. */
+async function jobsHereCommand(fingerprint: string, on: boolean): Promise<boolean> {
+  const { cannotRunHere, jobsCaForRoot, turnOnJobsHere, turnOffJobsHere } = await import('./jobs-here.js');
+  const script = bundledScript();
+  if (!on) {
+    const r = await turnOffJobsHere({ script, fingerprint });
+    for (const l of r.lines) console.log('  ' + l);
+    console.log(r.ok ? '  This device no longer runs your jobs.' : '  Could not turn jobs off here; nothing else was changed.');
+    return r.ok;
+  }
+  const why = cannotRunHere();
+  if (why) {
+    console.log(`  ${why} Jobs can run on your other devices.`);
+    return false;
+  }
+  let ca;
+  try { ca = jobsCaForRoot(systemRoot()); } catch (e) {
+    console.log(`  Could not use this device's jobs key: ${String((e as Error).message).slice(0, 160)}`);
+    return false;
+  }
+  console.log('  Setting up jobs on this device...');
+  const r = await turnOnJobsHere({ script, fingerprint, ca, tmpRoot: os.tmpdir() });
+  for (const l of r.lines) console.log('  ' + l);
+  console.log(r.ok
+    ? `  Done. Your vault can now run jobs on this device (as the account ${r.account}).`
+    : '  Jobs are not on for this device. Fix what is named above, then run: sudo wundervault-agent --run-jobs');
+  return r.ok;
+}
+
 function readLinkFromStdin(): Promise<string> {
   return new Promise((resolve) => {
     if (process.stdin.isTTY) {
@@ -2190,7 +2234,7 @@ if (invokedDirectly && !process.env.WUNDERVAULT_AGENT_NO_AUTOSTART) {
     console.log(`
 Wundervault secret broker ${VERSION}
 
-Usage: wundervault-agent [--pair] [--trust-vault] [--unpair] [--enrol] [--migrate [--finish]] [--destinations]
+Usage: wundervault-agent [--pair] [--run-jobs [off]] [--trust-vault] [--unpair] [--enrol] [--migrate [--finish]] [--destinations]
 
 With no arguments it runs as the secret broker: the process that holds your agents'
 credentials so the agents cannot read them. It is normally started by systemd as the
@@ -2201,6 +2245,8 @@ credentials so the agents cannot read them. It is normally started by systemd as
                 which is a secret, and waits for you to confirm in the dashboard.
   --trust-vault Once, on a device paired before 2.12: type the code your vault shows so
                 this device accepts the jobs you approve. Needs sudo, like --pair.
+  --run-jobs    Let your vault run the jobs you approve on this device (Linux with an SSH
+                server). Needs sudo. --run-jobs off turns it off again.
   --unpair      Forget this machine's pairing, so setup links are accepted here again.
                 Revokes no agent and does not delete the broker's key. Unpair in the
                 dashboard too — that is the half this cannot reach.
@@ -2352,12 +2398,31 @@ State lives in ${systemRoot()} and is readable only by ${SYSTEM_ACCOUNT}.
           + (rec.account_label ? ` (${rec.account_label})` : ''));
         console.log('');
         for (const line of pairedNextSteps()) console.log(line);
+        // SPEC-d18: Run jobs on this device, on by default. Its failure never undoes the pairing.
+        console.log('');
+        if (await askYes('  Run jobs on this device? Your vault can then run the jobs you approve here. [Y/n] ', true)) {
+          try { await jobsHereCommand(rec.fingerprint, true); } catch (e) {
+            console.log(`  Jobs are not on for this device: ${String((e as Error).message).split('\n')[0]!.slice(0, 160)}`);
+          }
+        } else {
+          console.log('  Not now. To turn it on later: sudo wundervault-agent --run-jobs');
+        }
         process.exit(0);
       } catch (e) {
         console.log('');
         console.error((e as Error).message);
         process.exit(1);
       }
+    })();
+  } else if (argv.includes('--run-jobs')) {
+    // Root, like --pair: it makes an account and changes that account's sign-in keys.
+    void (async () => {
+      const { readPaired } = await import('./pair.js');
+      const rec = readPaired();
+      if (!rec) { console.error('This device is not paired. Run --pair first.'); process.exit(1); }
+      if (typeof process.getuid === 'function' && process.getuid() !== 0) { console.error('Run it with sudo.'); process.exit(1); }
+      const off = argv[argv.indexOf('--run-jobs') + 1] === 'off';
+      process.exit((await jobsHereCommand(rec.fingerprint, !off)) ? 0 : 1);
     })();
   } else if (argv.includes('--trust-vault')) {
     // Root, like --pair: it writes the owner's public key next to the broker key.
