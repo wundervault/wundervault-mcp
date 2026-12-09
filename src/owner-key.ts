@@ -145,6 +145,9 @@ export function readOwnerKey(): (OwnerKey & { id: string }) | null {
   let st: fs.Stats;
   try { st = fs.lstatSync(p); } catch { return null; }
   if (!st.isFile() || (st.mode & 0o022) !== 0 || st.size > 16_384) return null;
+  // Written by root (--pair / --trust-vault). A file owned by anyone else, the daemon account included,
+  // is not ours (review r2 B2). Tests point the path elsewhere and run unprivileged.
+  if (process.platform !== 'win32' && !process.env.WUNDERVAULT_OWNER_KEY_PATH && st.uid !== 0) return null;
   let v: unknown;
   try { v = JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return null; }
   if (!isRecord(v) || v.v !== 1) return null;

@@ -255,6 +255,9 @@ function atomicJson(file: string, value: unknown): void {
   }
 }
 
+/** Longest order life any validator accepts (computer jobs: 25 h) plus the 2-minute issue-time slack. */
+const TOMBSTONE_MS = 25 * 3_600_000 + 2 * 60_000;
+
 export class JobStore {
   constructor(private file: string, private validate: JobValidator = validateJobOrder) {}
 
@@ -334,7 +337,10 @@ export class JobStore {
     const job = all.jobs[id];
     if (!job) return;
     delete all.jobs[id];
-    const until = new Date(Math.max(isoMs(job.def.expires_at), Date.now()) + 3600_000).toISOString();
+    // Any order for this job, of ANY earlier version, expires before now + 2 min (issue-time slack) +
+    // the longest order life (computer jobs: 25 h): keep the record past that, not just past the latest
+    // version's expiry (review r2 F1: an earlier version may outlive the latest one).
+    const until = new Date(Math.max(isoMs(job.def.expires_at), Date.now() + TOMBSTONE_MS) + 3600_000).toISOString();
     const gone = { ...(all.gone ?? {}), [id]: { version: job.def.version, until } };
     for (const [k, g] of Object.entries(gone)) if (Date.parse(g.until) < Date.now()) delete gone[k];
     atomicJson(this.file, { jobs: all.jobs, ...(Object.keys(gone).length ? { gone } : {}) });

@@ -51,3 +51,6 @@ terminal; it must not be able to complete the pin step for the owner.
 10. The SITE still accepts an older page's confirm without owner_pin (older helpers keep pairing). A 2.12+ helper
     REFUSES a confirmation without an offer (no downgrade to an unchecked pairing) and tells the owner to reload the vault.
 11. No regression in the existing pairing ceremony (fingerprint check, first-claimer rule, expiry).
+12. "Trust this device" (an already-paired device): the keys come from the site, so the page shows the fingerprint it
+    sealed to beside the code, and --trust-vault prints the device's own fingerprint before asking; the owner types the
+    code only if they match (the pairing check, repeated). Without it a site could seal to its own key and guess offline.

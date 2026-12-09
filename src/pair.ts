@@ -387,7 +387,7 @@ export async function burnClaim(code: string, apiKeyHmac: string): Promise<boole
  * card, the vault seals its key offer to this device and shows a code, and this asks for it.
  * Root only, like --pair: it writes next to the broker key.
  */
-export async function trustVault(opts: { askCode: () => Promise<string>; now?: () => number }): Promise<{ id: string }> {
+export async function trustVault(opts: { askCode: (fingerprint: string) => Promise<string>; now?: () => number }): Promise<{ id: string }> {
   const rec = readPaired();
   if (!rec) throw new Error('This device is not paired. Run --pair: it includes this step.');
   const identity = loadOrCreateIdentity();
@@ -404,7 +404,10 @@ export async function trustVault(opts: { askCode: () => Promise<string>; now?: (
   try { opened = openBrokerBlob(identity.privateKeyPem, offer); } catch {
     throw new Error('The vault\'s key offer could not be opened on this device. Press "Trust this device" again.');
   }
-  const typed = await opts.askCode();
+  // The owner compares this with the fingerprint the vault shows beside the code (review r2 F1): the
+  // page took this device's keys from the site, so only the comparison proves the offer was sealed to
+  // THIS device and not to a key the site holds (which could then guess the code offline).
+  const typed = await opts.askCode(identity.fingerprint);
   const checked = checkPinOffer(opened, identity.fingerprint, typed, (opts.now ?? Date.now)());
   opened.fill(0);
   if (!checked.ok) throw new Error(`Nothing was changed. ${checked.reason}`);

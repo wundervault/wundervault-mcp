@@ -2116,7 +2116,10 @@ function askLine(prompt: string): Promise<string> {
     // Not echoed (review r1 B1): an agent allowed to read this terminal must not see the code.
     process.stdout.write(prompt);
     let typed = '';
+    let finished = false;
     const done = (value: string) => {
+      if (finished) return;
+      finished = true;
       process.stdin.removeListener('data', onData);
       try { process.stdin.setRawMode(false); } catch { /* not a TTY any more */ }
       process.stdin.pause();
@@ -2126,7 +2129,10 @@ function askLine(prompt: string): Promise<string> {
     const onData = (d: Buffer | string) => {
       for (const ch of String(d)) {
         if (ch === '\r' || ch === '\n') return done(typed);
-        if (ch === '\u0003') { process.stdout.write('\n'); process.exit(130); }   // Ctrl-C
+        if (ch === '\u0003') {   // Ctrl-C: give the terminal back before leaving
+          try { process.stdin.setRawMode(false); } catch { /* gone */ }
+          process.stdout.write('\n'); process.exit(130);
+        }
         if (ch === '\u007f' || ch === '\b') { if (typed) { typed = typed.slice(0, -1); process.stdout.write('\b \b'); } continue; }
         if (typed.length < 32 && ch >= ' ') { typed += ch; process.stdout.write('•'); }
       }
@@ -2135,6 +2141,9 @@ function askLine(prompt: string): Promise<string> {
     process.stdin.setRawMode(true);
     process.stdin.resume();
     process.stdin.on('data', onData);
+    // Input closed or broken mid-prompt: end with what was typed (a wrong code is refused) and restore the terminal.
+    process.stdin.once('end', () => done(typed));
+    process.stdin.once('error', () => done(''));
   });
 }
 
@@ -2341,7 +2350,14 @@ State lives in ${systemRoot()} and is readable only by ${SYSTEM_ACCOUNT}.
     void (async () => {
       const { trustVault } = await import('./pair.js');
       try {
-        const done = await trustVault({ askCode: () => askLine('  Code from your vault (Devices > this device > Trust this device): ') });
+        const done = await trustVault({ askCode: (fp) => {
+          console.log('');
+          console.log(`  This device's fingerprint: ${fp}`);
+          console.log('  Your vault shows a fingerprint beside the code. If they are not exactly the same,');
+          console.log('  press Enter without typing the code: something other than this device got the offer.');
+          console.log('');
+          return askLine('  Code from your vault: ');
+        } });
         console.log('');
         console.log(`  This device now trusts your vault (key ${done.id}). Jobs you approve can run here.`);
         process.exit(0);
