@@ -17,7 +17,9 @@ function page() {
   const store: Record<string, string> = { vault_escrow_key: Buffer.from(MASTER).toString('base64') };
   let sealed: unknown = null;
   const g: Record<string, unknown> = {
-    crypto: crypto.webcrypto, TextEncoder, TextDecoder, Uint8Array, Promise, Error, Object, Array, String, JSON, Date, Math,
+    // Only host objects the page would get from the browser: passing Object/Array in would mix realms
+    // and the library's plain-object checks refuse the sandbox's own literals.
+    crypto: crypto.webcrypto,
     btoa: (s: string) => Buffer.from(s, 'binary').toString('base64'),
     atob: (s: string) => Buffer.from(s, 'base64').toString('binary'),
     sessionStorage: { getItem: (k: string) => store[k] ?? null },
@@ -29,6 +31,9 @@ function page() {
   };
   g.WundervaultCrypto = { brokerFingerprint: async () => FP };
   vm.createContext(g);
+  // A TextEncoder made in the sandbox, so its bytes are the sandbox's own Uint8Array (as in a browser).
+  vm.runInContext(`globalThis.TextEncoder = class { encode(s) { const b = unescape(encodeURIComponent(s));
+    const out = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) out[i] = b.charCodeAt(i); return out; } };`, g);
   vm.runInContext(fs.readFileSync(path.join(SITE!, 'app/static/js/vendor/ownersig.min.js'), 'utf8'), g);
   vm.runInContext(fs.readFileSync(path.join(SITE!, 'app/static/js/owner-sign.js'), 'utf8'), g);
   return { api: (g as any).WVOwnerSign, sealed: () => sealed };
