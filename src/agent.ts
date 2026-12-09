@@ -2176,6 +2176,11 @@ function askYes(prompt: string, def: boolean): Promise<boolean> {
   });
 }
 
+/** The command that turns jobs on here, by full path: under sudo the bare name is not found. */
+function runJobsCommand(): string {
+  return `sudo ${process.execPath} ${process.argv[1] ?? 'wundervault-agent'} --run-jobs`;
+}
+
 /** SPEC-d18: set up (or remove) running jobs on this device, as root, and say what happened. */
 async function jobsHereCommand(fingerprint: string, on: boolean): Promise<boolean> {
   const { cannotRunHere, jobsCaForRoot, turnOnJobsHere, turnOffJobsHere } = await import('./jobs-here.js');
@@ -2201,7 +2206,7 @@ async function jobsHereCommand(fingerprint: string, on: boolean): Promise<boolea
   for (const l of r.lines) console.log('  ' + l);
   console.log(r.ok
     ? `  Done. Your vault can now run jobs on this device (as the account ${r.account}).`
-    : '  Jobs are not on for this device. Fix what is named above, then run: sudo wundervault-agent --run-jobs');
+    : '  Jobs are not on for this device. Fix what is named above, then run: ' + runJobsCommand());
   return r.ok;
 }
 
@@ -2405,7 +2410,7 @@ State lives in ${systemRoot()} and is readable only by ${SYSTEM_ACCOUNT}.
             console.log(`  Jobs are not on for this device: ${String((e as Error).message).split('\n')[0]!.slice(0, 160)}`);
           }
         } else {
-          console.log('  Not now. To turn it on later: sudo wundervault-agent --run-jobs');
+          console.log('  Not now. To turn it on later: ' + runJobsCommand());
         }
         process.exit(0);
       } catch (e) {
