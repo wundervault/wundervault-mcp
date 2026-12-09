@@ -130,3 +130,22 @@ describe('check 50: an order the owner did not sign is refused', () => {
     expect(ownerKeyId(k.pub)).toBe(ownerKeyId(KEYS.pub));
   });
 });
+
+describe('device facts (SPEC-devices C)', () => {
+  it('reports valid SSH host keys without comments, and the pinned owner key id', async () => {
+    const { deviceFacts } = await import('../src/computer-jobs.js');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wv-ssh-'));
+    fs.writeFileSync(path.join(dir, 'ssh_host_ed25519_key.pub'),
+      'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl root@box\n');
+    fs.writeFileSync(path.join(dir, 'ssh_host_rsa_key.pub'), 'garbage\n');
+    const keyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wv-owner-'));
+    process.env.WUNDERVAULT_OWNER_KEY_PATH = path.join(keyDir, 'owner-key.json');
+    try {
+      expect(deviceFacts('2.12.0', dir)).toEqual({
+        host_keys: ['ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl'],
+        owner_key_id: null, helper_version: '2.12.0' });
+      writeOwnerKey(KEYS.pub, Date.now());
+      expect(deviceFacts('2.12.0', dir).owner_key_id).toBe(ownerKeyId(KEYS.pub));
+    } finally { delete process.env.WUNDERVAULT_OWNER_KEY_PATH; }
+  });
+});

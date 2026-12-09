@@ -137,6 +137,31 @@ export class ComputerClient {
   async putJobsCa(binding: { public_key: string; sig: string }): Promise<void> {
     await this.request('PUT', '/computer/jobs-ca', binding);
   }
+
+  /** SPEC-devices C: what this device says about itself (hints for the owner's page). */
+  async putFacts(facts: DeviceFacts): Promise<void> {
+    await this.request('PUT', '/computer/facts', facts);
+  }
+}
+
+export interface DeviceFacts { host_keys: string[]; owner_key_id: string | null; helper_version: string }
+
+/**
+ * This machine's SSH host public keys ("type base64", comment dropped) and the owner key it trusts.
+ * The page links a saved server to this device only when one of these equals the host key the owner
+ * pinned for that server (and the device is one the owner checked); never by name or address.
+ */
+export function deviceFacts(version: string, dir = '/etc/ssh'): DeviceFacts {
+  const host_keys: string[] = [];
+  for (const t of ['ed25519', 'ecdsa', 'rsa']) {
+    try {
+      const line = fs.readFileSync(path.join(dir, `ssh_host_${t}_key.pub`), 'utf8').trim().split(/\s+/);
+      const text = `${line[0]} ${line[1]}`;
+      if (line.length >= 2 && isSshHostKey(text)) host_keys.push(text);
+    } catch { /* not there */ }
+  }
+  const owner = readOwnerKey();
+  return { host_keys, owner_key_id: owner ? owner.id : null, helper_version: version };
 }
 
 // ── the sealed order ────────────────────────────────────────────────────────

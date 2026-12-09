@@ -53,7 +53,7 @@ import {
 import { loadOrCreateIdentity, logSignerFromIdentity, brokerPublicKeyObject } from './broker-key.js';
 import { startPolling, updateSpoolDir } from './broker-update.js';
 import { JobStore, runDue, type JobRoute } from './jobs.js';
-import { ComputerClient, computerRoute, handleComputerOrders, jobsCaBinding, loadOrCreateJobsCa,
+import { ComputerClient, computerRoute, deviceFacts, handleComputerOrders, jobsCaBinding, loadOrCreateJobsCa,
   startComputerLoop, validateStoredComputerJob } from './computer-jobs.js';
 import { BrokerSigner } from './broker-sign.js';
 import { openBrokerBlob } from './broker-key.js';
@@ -831,6 +831,20 @@ class AgentDaemon {
             if (attempt === 1) console.error('[wundervault-agent] Could not publish this computer\'s jobs key yet; retrying every 30 minutes.');
           }
           await new Promise<void>((r) => { const t = setTimeout(r, 30 * 60_000); t.unref?.(); });
+        }
+      })();
+      // SPEC-devices C: report host keys + trusted owner key now and every 6 hours (a --trust-vault
+      // shows up at the next report; the page's "Trusts your vault" reads it). Failures are quiet.
+      // Checked every 5 minutes, sent when something changed (so a --trust-vault shows within minutes)
+      // or every 6 hours anyway.
+      void (async () => {
+        let sent = ''; let sentAt = 0;
+        for (;;) {
+          const facts = deviceFacts(VERSION), text = JSON.stringify(facts);
+          if (text !== sent || Date.now() - sentAt > 6 * 3_600_000) {
+            try { await client.putFacts(facts); sent = text; sentAt = Date.now(); } catch { /* next time */ }
+          }
+          await new Promise<void>((r) => { const t = setTimeout(r, 5 * 60_000); t.unref?.(); });
         }
       })();
     } catch (e) {
