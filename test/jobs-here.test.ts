@@ -49,12 +49,23 @@ describe('turnOnJobsHere (checks 1, 4, 6)', () => {
     expect(passArgv[0]).toBe('run-task'); expect(passArgv[1]).toMatch(/^wv-selftest-[0-9a-f]{8}$/); expect(passArgv[2]).toBe('30');
   });
 
-  it('a FAIL from the script stops before any test login', async () => {
-    let passed = false;
+  it('a FAIL from the script stops before any test login, and undoes whatever went in (r2 F1)', async () => {
+    let passed = false; const calls: string[][] = [];
     const r = await turnOnJobsHere({ script: 'S', fingerprint: FP, ca: ca(),
-      run: async () => ({ code: 2, stdout: 'FAIL wv-agent is in group sudo; jobs need an account without admin groups\n' }),
+      run: async (a) => { calls.push(a); return a[0] === 'jobs-here' ? { code: 2, stdout: 'PASS jobs from computer X allowed\nFAIL could not write /etc/wundervault\n' } : { code: 0, stdout: 'PASS this device no longer runs your jobs\n' }; },
       read: () => HERE, hostKeys: () => [HOST_KEY], pass: async () => { passed = true; return { error: 'x' }; } });
-    expect(r.ok).toBe(false); expect(r.lines.join()).toMatch(/group sudo/); expect(passed).toBe(false);
+    expect(r.ok).toBe(false); expect(r.lines.join()).toMatch(/could not write/); expect(passed).toBe(false);
+    expect(calls.at(-1)).toEqual(['jobs-here-off', 'wv-agent', FP]);
+    expect(r.lines.at(-1)).toMatch(/so it was undone$/);
+  });
+
+  it('says so when the undo itself fails (r2 F2)', async () => {
+    const r = await turnOnJobsHere({ script: 'S', fingerprint: FP, ca: ca(),
+      run: async (a) => a[0] === 'jobs-here' ? { code: 0, stdout: 'PASS ok\n' } : { code: 2, stdout: 'FAIL /home/wv-agent/.ssh/authorized_keys is a link; refusing to touch it\n' },
+      read: () => HERE, hostKeys: () => [HOST_KEY], pass: async () => ({ exitCode: 255, stdout: '', stderr: 'Permission denied' }) });
+    expect(r.ok).toBe(false);
+    expect(r.lines.join('\n')).toMatch(/is a link/);
+    expect(r.lines.at(-1)).toMatch(/could NOT be fully undone/);
   });
 
   for (const [what, res] of [
@@ -70,7 +81,7 @@ describe('turnOnJobsHere (checks 1, 4, 6)', () => {
         run: async (a, s) => { calls.push(a); return okScript(a, s); },
         read: () => HERE, hostKeys: () => [HOST_KEY], pass: async () => { if (res === 'THROW') throw new Error('ENOSPC'); return res as never; } });
       expect(r.ok).toBe(false);
-      expect(r.lines.at(-1)).toMatch(/test login failed, so it was undone/);
+      expect(r.lines.at(-1)).toMatch(/test login failed .*so it was undone/);
       expect(calls.at(-1)).toEqual(['jobs-here-off', 'wv-agent', FP]);
     });
   }
@@ -102,6 +113,9 @@ describe('loopbackGuard (check 10)', () => {
     expect(loopbackGuard({ user: 'wv-agent', host: 'localhost' }, OTHER_KEY, HERE, [HOST_KEY])).toMatch(/device key/);
     expect(loopbackGuard({ user: 'wv-agent', host: '::1' }, OTHER_KEY, HERE, [HOST_KEY])).toMatch(/device key/);
     expect(loopbackGuard({ user: 'wv-agent', host: '127.0.0.1' }, HOST_KEY + ' comment', HERE, [HOST_KEY])).toBeNull();
+    for (const host of ['127.0.0.2', 'LOCALHOST.', 'a.localhost', '::ffff:127.0.0.1', '[::1]', '0.0.0.0']) {
+      expect(loopbackGuard({ user: 'wv-agent', host }, OTHER_KEY, HERE, [HOST_KEY]), host).toMatch(/device key/);
+    }
   });
 
   it('the pass runner refuses a loopback job the guard refuses, before any login', async () => {

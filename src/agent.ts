@@ -2193,7 +2193,7 @@ async function jobsHereCommand(fingerprint: string, on: boolean): Promise<boolea
   }
   const why = cannotRunHere();
   if (why) {
-    console.log(`  ${why} Jobs can run on your other devices.`);
+    console.log(`  ${why} Jobs can run on your other devices. Once it has one: ${runJobsCommand()}`);
     return false;
   }
   let ca;

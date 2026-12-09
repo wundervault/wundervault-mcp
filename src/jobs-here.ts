@@ -162,19 +162,25 @@ export async function turnOnJobsHere(d: JobsHereDeps): Promise<{ ok: boolean; li
   const run = d.run ?? runScriptHere;
   const r = await run(['jobs-here', EVERYDAY_USER, jobsCaLine(d.ca), d.fingerprint], d.script);
   const lines = verdicts(r.stdout);
+  // Any way this ends without proof takes the whole grant back (review d18 r1 F2, r2 F1): the script
+  // may have stopped AFTER the trust line went in. The account stays (it may have been there before).
+  // Said honestly when the undo itself fails (r2 F2).
+  const undo = async (account: string, why: string) => {
+    const off = await run(['jobs-here-off', account, d.fingerprint], d.script);
+    const offLines = verdicts(off.stdout);
+    const undone = off.code === 0 && !offLines.some((l) => l.startsWith('FAIL '));
+    return { ok: false, lines: [...lines, ...(undone ? [] : offLines),
+      undone ? `FAIL ${why}, so it was undone` : `FAIL ${why}, and it could NOT be fully undone; run --run-jobs off`] };
+  };
   if (r.code !== 0 || lines.some((l) => l.startsWith('FAIL '))) {
-    return { ok: false, lines: lines.length ? lines : [`FAIL setup stopped (exit ${r.code})`] };
+    if (!lines.length) lines.push(`FAIL setup stopped (exit ${r.code})`);
+    return undo(EVERYDAY_USER, 'setup did not finish');
   }
   const here = (d.read ?? readJobsHere)();
-  if (!here || here.account !== EVERYDAY_USER) return { ok: false, lines: [...lines, 'FAIL the setup left no record'] };
+  if (!here || here.account !== EVERYDAY_USER) return undo(EVERYDAY_USER, 'the setup left no record');
   const keys = (d.hostKeys ?? ownHostKeys)();
   const hostKey = keys.find((k) => k.startsWith('ssh-ed25519 ')) ?? keys[0];
-  // A failed proof takes the whole grant back (review d18 r1 F2), not only the record: a trust line
-  // no job can use is a line nobody needs. The account stays (it may have been there before).
-  const drop = async (why: string) => {
-    await run(['jobs-here-off', here.account, d.fingerprint], d.script);
-    return { ok: false, lines: [...lines, `FAIL set up, but the test login failed, so it was undone: ${why}`] };
-  };
+  const drop = (why: string) => undo(here.account, `set up, but the test login failed (${why})`);
   if (!hostKey) return drop("this device's SSH server has no host key in /etc/ssh");
   const probe = 'wv-selftest-' + crypto.randomBytes(4).toString('hex');
   let t: Awaited<ReturnType<PassRun>>;
@@ -203,7 +209,13 @@ export async function turnOffJobsHere(d: Pick<JobsHereDeps, 'script' | 'fingerpr
   return { ok: r.code === 0 && !lines.some((l) => l.startsWith('FAIL ')), lines };
 }
 
-const LOOPBACK = new Set(['127.0.0.1', '::1', 'localhost', '[::1]']);
+/** Any spelling of this machine (review d18 r2 B1): all of 127/8, ::1, IPv4-mapped forms, localhost[.]. */
+function isLoopback(host: string): boolean {
+  const h = host.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (h === 'localhost' || h.endsWith('.localhost') || h === '::1' || h === '0:0:0:0:0:0:0:1' || h === '0.0.0.0' || h === '::') return true;
+  const v4 = h.replace(/^::ffff:/, '');
+  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(v4) || /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(h);
+}
 
 /**
  * A job aimed at this device itself must log in with one of THIS device's host keys, to the account
@@ -211,7 +223,7 @@ const LOOPBACK = new Set(['127.0.0.1', '::1', 'localhost', '[::1]']);
  */
 export function loopbackGuard(dest: { user: string; host: string }, hostKey: string,
   here: JobsHere | null, own: string[]): string | null {
-  if (!LOOPBACK.has(dest.host.toLowerCase())) return null;
+  if (!isLoopback(dest.host)) return null;
   if (!here) return 'jobs are not turned on for this device';
   if (dest.user !== here.account || !USER.test(dest.user)) return 'the job names an account this device did not set up for jobs';
   const k = hostKey.trim().split(/\s+/).slice(0, 2).join(' ');
