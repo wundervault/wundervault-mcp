@@ -64,6 +64,31 @@ describe('pinning the owner key with the code (§0.1 rev 5)', () => {
   });
 });
 
+describe('a deleted job is not brought back by its old signed order (review r1, replay)', () => {
+  it('apply after remove is refused while that order could still be valid', async () => {
+    const { JobStore } = await import('../src/jobs.js');
+    const { validateComputerJobOrder, validateStoredComputerJob, COMPUTER_ROUTE_ID } = await import('../src/computer-jobs.js');
+    const now = Date.now();
+    const order = {
+      v: 1, type: 'cjob-set', broker: FP, order_id: 'order_' + crypto.randomBytes(9).toString('base64url'),
+      issued_at: new Date(now).toISOString(), expires_at: new Date(now + 3_600_000).toISOString(),
+      job_id: 'job_' + crypto.randomBytes(9).toString('base64url'), version: 1, name: 'Nightly', recipe: 'run-task', arg: 'x',
+      server: { id: 'srv1', user: 'wv-agent', host: 'backup.example.com', port: 22,
+        host_key: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' },
+      schedule: { kind: 'daily', time: '03:00', tz: 'America/Los_Angeles' }, timeout_s: 60,
+      reply_key: crypto.randomBytes(32).toString('base64'),
+    };
+    const r = validateComputerJobOrder(order, FP, now);
+    if (!r.ok) throw new Error(r.reason);
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'wv-gone-')), 'cj.json');
+    const store = new JobStore(file, validateStoredComputerJob);
+    expect(store.apply(r.job, COMPUTER_ROUTE_ID, new Date(now))).toEqual({ ok: true });
+    store.remove(r.job.job_id);
+    expect(store.apply(r.job, COMPUTER_ROUTE_ID, new Date(now))).toEqual({ ok: false, reason: 'deleted' });
+    expect(new JobStore(file, validateStoredComputerJob).entries()).toEqual([]);   // the file still reads back
+  });
+});
+
 describe('check 50: an order the owner did not sign is refused', () => {
   const text = JSON.stringify({ type: 'cjob-set', hello: 1 });
   const raw = (w: unknown) => Buffer.from(JSON.stringify(w));

@@ -2113,16 +2113,26 @@ function askLine(prompt: string): Promise<string> {
       resolve('');
       return;
     }
+    // Not echoed (review r1 B1): an agent allowed to read this terminal must not see the code.
     process.stdout.write(prompt);
-    let answered = false;
-    const onData = (d: Buffer | string) => {
-      if (answered) return;
-      answered = true;
+    let typed = '';
+    const done = (value: string) => {
       process.stdin.removeListener('data', onData);
+      try { process.stdin.setRawMode(false); } catch { /* not a TTY any more */ }
       process.stdin.pause();
-      resolve(String(d).split('\n')[0]!.trim());
+      process.stdout.write('\n');
+      resolve(value.trim());
+    };
+    const onData = (d: Buffer | string) => {
+      for (const ch of String(d)) {
+        if (ch === '\r' || ch === '\n') return done(typed);
+        if (ch === '\u0003') { process.stdout.write('\n'); process.exit(130); }   // Ctrl-C
+        if (ch === '\u007f' || ch === '\b') { if (typed) { typed = typed.slice(0, -1); process.stdout.write('\b \b'); } continue; }
+        if (typed.length < 32 && ch >= ' ') { typed += ch; process.stdout.write('•'); }
+      }
     };
     process.stdin.setEncoding('utf8');
+    process.stdin.setRawMode(true);
     process.stdin.resume();
     process.stdin.on('data', onData);
   });

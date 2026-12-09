@@ -258,7 +258,12 @@ function atomicJson(file: string, value: unknown): void {
 export class JobStore {
   constructor(private file: string, private validate: JobValidator = validateJobOrder) {}
 
-  private read(): { jobs: Record<string, StoredJob> } {
+  /**
+   * `gone`: a removed job's last version, kept until its last order's expiry has passed, so a relay
+   * that saved an owner-signed order cannot bring a deleted job back by sending it again (review
+   * 2026-12-09, owner-key round 1). Pruned on every write after that time.
+   */
+  private read(): { jobs: Record<string, StoredJob>; gone?: Record<string, { version: number; until: string }> } {
     let value: unknown;
     try {
       value = JSON.parse(fs.readFileSync(this.file, 'utf8'));
@@ -266,7 +271,14 @@ export class JobStore {
       if ((e as NodeJS.ErrnoException).code === 'ENOENT') return { jobs: Object.create(null) };
       throw e;
     }
-    if (!record(value) || !exact(value, ['jobs']) || !record(value.jobs)) throw new Error('invalid job store');
+    if (!record(value) || !record(value.jobs) ||
+        !(exact(value, ['jobs']) || exact(value, ['jobs', 'gone']) && record(value.gone))) throw new Error('invalid job store');
+    const gone: Record<string, { version: number; until: string }> = Object.create(null);
+    for (const [id, g] of Object.entries(record(value.gone) ? value.gone : {})) {
+      if (!ID.test(id) || !record(g) || !exact(g, ['version', 'until']) || !Number.isInteger(g.version) ||
+          !Number.isFinite(isoMs(g.until))) throw new Error('invalid job store');
+      gone[id] = { version: g.version as number, until: g.until as string };
+    }
     const jobs: Record<string, StoredJob> = Object.create(null);
     for (const [id, raw] of Object.entries(value.jobs)) {
       if (!ID.test(id) || !record(raw) || !record(raw.def) ||
@@ -283,7 +295,7 @@ export class JobStore {
           !raw.pending_runs.every(validRun))) throw new Error('invalid job store');
       jobs[id] = { ...raw, def: checked.job } as unknown as StoredJob;
     }
-    return { jobs };
+    return Object.keys(gone).length ? { jobs, gone } : { jobs };
   }
 
   entries(): [string, StoredJob][] { return Object.entries(this.read().jobs); }
@@ -297,6 +309,8 @@ export class JobStore {
     const old = all.jobs[def.job_id];
     if (old && old.agent_id !== agentId) return { ok: false, reason: 'wrong agent' };
     if (old && old.def.version >= def.version) return { ok: false, reason: 'older version' };
+    const tomb = all.gone?.[def.job_id];
+    if (tomb && Date.parse(tomb.until) >= now.getTime() && tomb.version >= def.version) return { ok: false, reason: 'deleted' };
     all.jobs[def.job_id] = {
       def: checked.job, agent_id: agentId, state: old?.state ?? 'active', applied_at: now.toISOString(),
       ...(old?.last_run_at ? { last_run_at: old.last_run_at } : {}),
@@ -317,9 +331,13 @@ export class JobStore {
 
   remove(id: string): void {
     const all = this.read();
-    if (!all.jobs[id]) return;
+    const job = all.jobs[id];
+    if (!job) return;
     delete all.jobs[id];
-    atomicJson(this.file, all);
+    const until = new Date(Math.max(isoMs(job.def.expires_at), Date.now()) + 3600_000).toISOString();
+    const gone = { ...(all.gone ?? {}), [id]: { version: job.def.version, until } };
+    for (const [k, g] of Object.entries(gone)) if (Date.parse(g.until) < Date.now()) delete gone[k];
+    atomicJson(this.file, { jobs: all.jobs, ...(Object.keys(gone).length ? { gone } : {}) });
   }
 
   recordStart(id: string, at: string, slot?: string, runNow = false): void {

@@ -131,7 +131,9 @@ export function writeOwnerKey(k: OwnerKey, nowMs: number): void {
     id: ownerKeyId(k), pinned_at: new Date(nowMs).toISOString(),
   }) + '\n';
   fs.writeFileSync(tmp, body, { mode: 0o644, flag: 'wx' });
-  try { fs.renameSync(tmp, p); } catch (e) { try { fs.unlinkSync(tmp); } catch { /* gone */ } throw e; }
+  // The mode above is masked by root's umask (077 would leave it unreadable to the daemon account):
+  // set it explicitly before it takes the real name (review r1 F2).
+  try { fs.chmodSync(tmp, 0o644); fs.renameSync(tmp, p); } catch (e) { try { fs.unlinkSync(tmp); } catch { /* gone */ } throw e; }
 }
 
 /**
