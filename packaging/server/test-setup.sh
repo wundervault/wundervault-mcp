@@ -289,8 +289,10 @@ out=$(here jobs-here root "$JCA" $JFP); expect "jobs-here refuses root" '[[ $out
 out=$(here jobs-here wv-agent "$JCA" 'x;id'); expect "jobs-here refuses a bad device id" '[[ $out == "FAIL arguments" ]]'
 out=$(here jobs-here 'Bad!' "$JCA" $JFP); expect "jobs-here refuses a bad account name" '[[ $out == "FAIL arguments" ]]'
 out=$(here jobs-here wv-agent 'ssh-rsa AAAA' $JFP); expect "jobs-here refuses a key that is not ed25519" '[[ $out == "FAIL arguments" ]]'
-podman exec "$CT2" sh -c 'useradd -m -s /bin/sh -G '"$ADMG"' sudoer1' >/dev/null
+podman exec "$CT2" sh -c 'useradd -m -s /bin/sh -G '"$ADMG"' sudoer1 && echo sudoer1:pw1234567 | chpasswd' >/dev/null
+shadow_before=$(podman exec "$CT2" grep '^sudoer1:' /etc/shadow)
 out=$(here jobs-here sudoer1 "$JCA" $JFP); expect "jobs-here refuses an existing account with admin rights (check 4)" '[[ $out == *"in group $ADMG"* ]] && ! podman exec "$CT2" grep -qs wundervault-jobs-ca /home/sudoer1/.ssh/authorized_keys'
+expect "...and leaves that account's password exactly as it was (r1 F1)" '[[ $(podman exec "$CT2" grep "^sudoer1:" /etc/shadow) == "$shadow_before" ]]'
 expect "...and leaves no record" '! podman exec "$CT2" test -e /etc/wundervault/jobs-here'
 out=$(here jobs-here wv-agent "$JCA" $JFP)
 expect "jobs-here on a fresh device (check 1)" '[[ $out == *"PASS made the account wv-agent"* && $out == *"PASS this device runs your jobs as wv-agent"* && $out != *FAIL* ]]'
@@ -307,8 +309,11 @@ expect "a real task runs as wv-agent through the dispatcher (check 11, script ha
 out=$(here jobs-here-off wv-agent $JFP)
 expect "jobs-here-off (check 5)" '[[ $out == *"PASS this device no longer runs your jobs"* ]] && ! podman exec "$CT2" test -e /etc/wundervault/jobs-here && podman exec "$CT2" id wv-agent >/dev/null'
 expect "...and a job pass no longer gets in" '! job2 wv-agent "run-task who 60" >/dev/null 2>&1'
-here jobs-here wv-agent "$JCA" $JFP >/dev/null; out=$(here jobs-here-drop)
-expect "jobs-here-drop removes only the record" '[[ $out == "PASS removed" ]] && ! podman exec "$CT2" test -e /etc/wundervault/jobs-here && [[ $(podman exec "$CT2" grep -c "wundervault-jobs-ca:$JFP" /home/wv-agent/.ssh/authorized_keys) == 1 ]]'
+podman exec "$CT2" sh -c 'cp /etc/ssh/sshd_config /root/sshd_config.keep; echo "Port 2222" >> /etc/ssh/sshd_config'
+podman exec "$CT2" sh -c 'useradd -m -s /bin/sh fresh1' >/dev/null
+out=$(here jobs-here fresh1 "$JCA" $JFP)
+expect "SSH server installed but not listening on its port: refused, nothing changed (r1 F2)" '[[ $out == *"is not running"* ]] && ! podman exec "$CT2" test -e /home/fresh1/.ssh/authorized_keys && ! podman exec "$CT2" test -e /etc/wundervault/jobs-here'
+podman exec "$CT2" sh -c 'cp /root/sshd_config.keep /etc/ssh/sshd_config'
 podman exec "$CT2" sh -c 'rm -f /usr/sbin/sshd /usr/bin/sshd'
 out=$(here jobs-here wv-agent "$JCA" $JFP); expect "jobs-here with no SSH server says so (check 3)" '[[ $out == *"has no SSH server"* ]]'
 podman rm -f "$CT2" >/dev/null 2>&1

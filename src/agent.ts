@@ -2183,11 +2183,11 @@ function runJobsCommand(): string {
 
 /** SPEC-d18: set up (or remove) running jobs on this device, as root, and say what happened. */
 async function jobsHereCommand(fingerprint: string, on: boolean): Promise<boolean> {
-  const { cannotRunHere, jobsCaForRoot, turnOnJobsHere, turnOffJobsHere } = await import('./jobs-here.js');
+  const { cannotRunHere, jobsCaForRoot, turnOnJobsHere, turnOffJobsHere, shownLines } = await import('./jobs-here.js');
   const script = bundledScript();
   if (!on) {
     const r = await turnOffJobsHere({ script, fingerprint });
-    for (const l of r.lines) console.log('  ' + l);
+    for (const l of shownLines(r.lines)) console.log('  ' + l.replace(/^(FAIL|NOTE) /, ''));
     console.log(r.ok ? '  This device no longer runs your jobs.' : '  Could not turn jobs off here; nothing else was changed.');
     return r.ok;
   }
@@ -2203,7 +2203,7 @@ async function jobsHereCommand(fingerprint: string, on: boolean): Promise<boolea
   }
   console.log('  Setting up jobs on this device...');
   const r = await turnOnJobsHere({ script, fingerprint, ca, tmpRoot: os.tmpdir() });
-  for (const l of r.lines) console.log('  ' + l);
+  for (const l of shownLines(r.lines)) console.log('  ' + l.replace(/^(FAIL|NOTE) /, ''));
   console.log(r.ok
     ? `  Done. Your vault can now run jobs on this device (as the account ${r.account}).`
     : '  Jobs are not on for this device. Fix what is named above, then run: ' + runJobsCommand());

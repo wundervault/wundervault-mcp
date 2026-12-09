@@ -32,12 +32,10 @@
 #       Remove that computer's jobs line from the everyday account. Nothing else.
 #   jobs-here EVERYDAY_USER JOBS_CA_PUB DEVICE_FP
 #       SPEC-d18: run by the helper on its OWN device (pairing or --run-jobs). The everyday account
-#       is made if missing (locked password, no admin groups), then exactly the allow-jobs work for
+#       is made if missing (no password, no admin groups; an existing one is checked, not changed), then exactly the allow-jobs work for
 #       this device's own jobs key, then /etc/wundervault/jobs-here records the account and the SSH port.
 #   jobs-here-off EVERYDAY_USER DEVICE_FP
 #       stop-jobs for this device on that account and /etc/wundervault/jobs-here removed. The account stays.
-#   jobs-here-drop
-#       Only /etc/wundervault/jobs-here removed (the helper's self-test failed).
 set -eu
 umask 077
 LIB=/usr/local/lib/wundervault
@@ -708,13 +706,20 @@ jobs-here)
   sshd_bin=$(command -v sshd 2>/dev/null || echo /usr/sbin/sshd)
   port=$("$sshd_bin" -T 2>/dev/null | awk '$1 == "port" { print $2; exit }')
   printf '%s' "$port" | grep -Eq '^[1-9][0-9]{0,4}$' && [ "$port" -le 65535 ] || die "could not read the SSH server's port"
-  if ! getent passwd "$everyday" >/dev/null; then
+  # Installed is not enough: an SSH server must answer on that port at 127.0.0.1, where jobs log in
+  # (review d18 r1 F2), or nothing is changed. Asked over the wire, so a socket-started sshd counts.
+  command -v ssh-keyscan >/dev/null 2>&1 || die "this device has no ssh-keyscan (OpenSSH client) to check its SSH server"
+  ssh-keyscan -T 5 -p "$port" 127.0.0.1 2>/dev/null | grep -q . || die "the SSH server is not running (nothing answers on port $port)"
+  if getent passwd "$everyday" >/dev/null; then
+    # Checked BEFORE anything is changed, and an existing account is otherwise left as it is
+    # (review d18 r1 F1): its password, keys and groups are the owner's business.
+    everyday_ok "$everyday"
+  else
+    # New: no password at all (useradd leaves it locked), no admin groups.
     useradd -m -s /bin/sh -c "Wundervault everyday access" "$everyday" || die "could not make the account $everyday"
     ok "made the account $everyday"
+    everyday_ok "$everyday"
   fi
-  # A password login is never how this account is used: locked whether new or old.
-  usermod -L "$everyday" >/dev/null 2>&1 || die "could not lock the password of $everyday"
-  everyday_ok "$everyday"
   allow_jobs "$everyday" "$ca" "$fp"
   # In /etc, readable by the helper's own account (it reports it); writable by root only.
   safe_ancestors /etc/wundervault || die "/etc/wundervault can be changed by someone other than root; refusing"
@@ -734,10 +739,6 @@ jobs-here-off)
   ok "this device no longer runs your jobs"
   report_then_baseline
   ;;
-jobs-here-drop)
-  rm -f /etc/wundervault/jobs-here
-  ok "removed"
-  ;;
 stop-jobs)
   everyday=${1:-}; fp=${2:-}
   user_ok "$everyday" && fp_ok "$fp" || die "arguments"
@@ -746,5 +747,5 @@ stop-jobs)
   if [ "$gone" -gt 0 ]; then ok "jobs from computer $fp stopped on $everyday"; else ok "jobs from computer $fp were not allowed on $everyday"; fi
   report_then_baseline
   ;;
-*) die "unknown step (prepare | finalize | status | remove-key | accept | allow-jobs | stop-jobs | jobs-here | jobs-here-off | jobs-here-drop)";;
+*) die "unknown step (prepare | finalize | status | remove-key | accept | allow-jobs | stop-jobs | jobs-here | jobs-here-off)";;
 esac

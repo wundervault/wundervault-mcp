@@ -62,15 +62,16 @@ describe('turnOnJobsHere (checks 1, 4, 6)', () => {
     ['a shell answered instead of the job runner', { exitCode: 0, stdout: 'hello', stderr: '' }],
     ['some other program said exit 66', { exitCode: 66, stdout: '', stderr: 'nope' }],
     ['the login could not start', { error: 'ssh not found' }],
+    ['starting the test threw', 'THROW'],
   ] as const) {
     it(`a failed proof removes the record: ${what}`, async () => {
       const calls: string[][] = [];
       const r = await turnOnJobsHere({ script: 'S', fingerprint: FP, ca: ca(),
         run: async (a, s) => { calls.push(a); return okScript(a, s); },
-        read: () => HERE, hostKeys: () => [HOST_KEY], pass: async () => res as never });
+        read: () => HERE, hostKeys: () => [HOST_KEY], pass: async () => { if (res === 'THROW') throw new Error('ENOSPC'); return res as never; } });
       expect(r.ok).toBe(false);
-      expect(r.lines.at(-1)).toMatch(/test login failed/);
-      expect(calls.at(-1)).toEqual(['jobs-here-drop']);
+      expect(r.lines.at(-1)).toMatch(/test login failed, so it was undone/);
+      expect(calls.at(-1)).toEqual(['jobs-here-off', 'wv-agent', FP]);
     });
   }
 

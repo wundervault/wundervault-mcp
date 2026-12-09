@@ -149,6 +149,11 @@ function verdicts(out: string): string[] {
   return out.split('\n').filter((l) => /^(PASS|FAIL|NOTE) /.test(l)).slice(0, 40);
 }
 
+/** What the person at the terminal reads: problems and notes, not the setup's internals (review d18 r1 F5). */
+export function shownLines(lines: string[]): string[] {
+  return lines.filter((l) => !l.startsWith('PASS '));
+}
+
 /**
  * Set it up and prove it. Never throws: the result says what happened, in words for the terminal.
  * A failed proof removes the record, so the page never offers a device whose jobs can't get in.
@@ -164,14 +169,23 @@ export async function turnOnJobsHere(d: JobsHereDeps): Promise<{ ok: boolean; li
   if (!here || here.account !== EVERYDAY_USER) return { ok: false, lines: [...lines, 'FAIL the setup left no record'] };
   const keys = (d.hostKeys ?? ownHostKeys)();
   const hostKey = keys.find((k) => k.startsWith('ssh-ed25519 ')) ?? keys[0];
+  // A failed proof takes the whole grant back (review d18 r1 F2), not only the record: a trust line
+  // no job can use is a line nobody needs. The account stays (it may have been there before).
   const drop = async (why: string) => {
-    await run(['jobs-here-drop'], d.script);
-    return { ok: false, lines: [...lines, `FAIL set up, but the test login failed: ${why}`] };
+    await run(['jobs-here-off', here.account, d.fingerprint], d.script);
+    return { ok: false, lines: [...lines, `FAIL set up, but the test login failed, so it was undone: ${why}`] };
   };
   if (!hostKey) return drop("this device's SSH server has no host key in /etc/ssh");
   const probe = 'wv-selftest-' + crypto.randomBytes(4).toString('hex');
-  const t = await (d.pass ?? runPassHere)({ ca: d.ca, account: here.account, port: here.port, hostKey,
-    argv: ['run-task', probe, '30'], tmpRoot: d.tmpRoot ?? os.tmpdir() });
+  let t: Awaited<ReturnType<PassRun>>;
+  // Anything thrown while starting the test (a full disk, no temp folder) is a failed proof too, never
+  // a setup left advertised (review d18 r1 F3).
+  try {
+    t = await (d.pass ?? runPassHere)({ ca: d.ca, account: here.account, port: here.port, hostKey,
+      argv: ['run-task', probe, '30'], tmpRoot: d.tmpRoot ?? os.tmpdir() });
+  } catch (e) {
+    t = { error: (e instanceof Error ? e.message : String(e)).split('\n')[0]!.slice(0, 200) };
+  }
   if ('error' in t) return drop(t.error);
   // The dispatcher's own refusal is the proof that sshd let the pass in and ran only the dispatcher.
   if (t.exitCode !== 66 || !/^wv-job: no such task$/m.test(t.stderr)) {
