@@ -36,7 +36,7 @@ function page() {
     const out = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) out[i] = b.charCodeAt(i); return out; } };`, g);
   vm.runInContext(fs.readFileSync(path.join(SITE!, 'app/static/js/vendor/ownersig.min.js'), 'utf8'), g);
   vm.runInContext(fs.readFileSync(path.join(SITE!, 'app/static/js/owner-sign.js'), 'utf8'), g);
-  return { api: (g as any).WVOwnerSign, sealed: () => sealed };
+  return { api: (g as any).WVOwnerSign, sealed: () => sealed, g };
 }
 
 describe.skipIf(!SITE)('page signs, helper verifies (§0.1 rev 5 cross-check)', () => {
@@ -69,5 +69,22 @@ describe.skipIf(!SITE)('page signs, helper verifies (§0.1 rev 5 cross-check)', 
     expect(counts.size).toBe(31);
     const vals = [...counts.values()];
     expect(Math.min(...vals) / Math.max(...vals)).toBeGreaterThan(0.75);
+  });
+  // SPEC-devices round 1 F1: nothing is sealed or sent for a device whose keys the owner hasn't checked.
+  it('trustDevice seals and sends nothing unless the device record matches', async () => {
+    const p = page();
+    const calls: string[] = [];
+    let ok = false;
+    class NotChecked extends Error { constructor() { super('check first'); this.name = 'NotChecked'; } }
+    p.g.fetch = async (u: string) => { calls.push(String(u)); return { ok: true, status: 200, json: async () => ({}) }; };
+    p.g.WVDeviceRecord = { verified: async () => { if (!ok) throw new NotChecked(); return {}; } };
+    const device = { id: 'dev1', public_key: 'cGs=', kem_public_key: 'a2Vt', kem_sig: 'c2ln' };
+    await expect(p.api.trustDevice(device, {})).rejects.toMatchObject({ name: 'NotChecked' });
+    expect(calls).toEqual([]);
+    expect(p.sealed()).toBeNull();
+    ok = true;
+    const r = await p.api.trustDevice(device, {});
+    expect(calls).toEqual(['/dashboard/brokers/dev1/owner-pin']);
+    expect(r.code).toMatch(/^[2-9A-HJKMNP-Z]{4}-[2-9A-HJKMNP-Z]{4}$/);
   });
 });
