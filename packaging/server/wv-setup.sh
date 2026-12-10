@@ -248,6 +248,15 @@ sshd_admits() {
   # A rule naming wv-jobs with an address (review s1 r1 F2): which address the jobs come from is not
   # known here, so it is said, not judged.
   [ -n "$HOSTRULE" ] && echo "NOTE the SSH server lets $u in only from certain addresses; the computer running jobs must connect from one of them"
+  # Match blocks can say otherwise for other addresses (review s1 r2 F3): said, not judged.
+  if cat /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null | grep -Eqi '^[[:space:]]*match[[:space:]]'; then
+    echo "NOTE the SSH server has Match rules; make sure they let $u in from the computer running jobs"
+  fi
+  # Other ways in than its own key file (review s1 r2 B2): agents must not hold one of them.
+  for _k in authorizedkeyscommand trustedusercakeys authorizedprincipalsfile authorizedprincipalscommand; do
+    _v=$(v "$_k" | tr -d ' ')
+    case $_v in ''|none) ;; *) echo "NOTE the SSH server also lets accounts in through $_k; make sure it gives agents nothing for $u";; esac
+  done
   return 0
 }
 jobs_account() {
@@ -274,10 +283,18 @@ jobs_account() {
     for g in sudo wheel docker adm root lxd libvirt; do
       if id -nG "$JOBS" | tr ' ' '\n' | grep -qx "$g"; then die "$JOBS is in group $g; the jobs account must have no admin groups"; fi
     done
+    # A sudo rule naming it directly, or through some other group (review s1 r2 B1).
+    if command -v sudo >/dev/null 2>&1 && sudo -n -l -U "$JOBS" 2>/dev/null | grep -qi 'may run'; then
+      die "$JOBS may run commands with sudo; the jobs account must have none"
+    fi
     pw=$(getent shadow "$JOBS" 2>/dev/null | cut -d: -f2)
     case $pw in ''|'!'*|'*'*) ;; *) die "$JOBS has a password; the jobs account must have none";; esac
     w=$(work); ak_take "$JOBS" "$(ak_file "$JOBS")" "$w" || { rm -f "$w"; die "could not read $JOBS's keys"; }
     jobs_lines_only "$w" || { rm -f "$w"; die "$JOBS has sign-in keys that are not Wundervault job lines; remove them first"; }
+    rm -f "$w"
+    # sshd also reads authorized_keys2 by default.
+    w=$(work); ak_take "$JOBS" "$(home_of "$JOBS")/.ssh/authorized_keys2" "$w" || { rm -f "$w"; die "could not read $JOBS's keys"; }
+    [ -s "$w" ] && { rm -f "$w"; die "$JOBS has an authorized_keys2 file; remove it first"; }
     rm -f "$w"
   }
   jhome=$(home_of "$JOBS"); [ -d "$jhome" ] && [ ! -L "$jhome" ] || die "$JOBS has no home folder"
@@ -286,6 +303,10 @@ jobs_account() {
   as_user "$JOBS" sh -c 'set -e; umask 077; cd "$1"; for d in wv-export wv-import wv-work; do [ -L "$d" ] && exit 3; [ -d "$d" ] || mkdir -m 700 "$d"; chmod 700 "$d"; done' wv-dirs "$jhome" \
     || die "could not make ~/wv-export, ~/wv-import and ~/wv-work for $JOBS"
   safe_ancestors /etc/wundervault || die "/etc/wundervault can be changed by someone other than root; refusing"
+  # Checked BEFORE install -d, which follows a link and would change its target (review s1 r2 F1).
+  for _p in /etc/wundervault /etc/wundervault/tasks "$TASKS"; do
+    [ -L "$_p" ] && die "$_p is a link; refusing"
+  done
   install -d -o root -g root -m 755 /etc/wundervault /etc/wundervault/tasks "$TASKS"
   # install -d follows a link already there (review s1 r1 F3): the whole path must be root's own folders.
   safe_ancestors "$TASKS" && [ ! -L /etc/wundervault/tasks ] && [ ! -L "$TASKS" ] \
@@ -322,7 +343,9 @@ allow_jobs() {
 # Remove one computer's jobs line from both accounts; $gone = lines removed in all.
 stop_jobs() {
   _total=0
-  for _u in "$1" "$JOBS"; do
+  # wv-jobs first (review s1 r2 F2): a problem with the everyday account's key file must not leave the
+  # jobs account trusting this computer.
+  for _u in "$JOBS" "$1"; do
     getent passwd "$_u" >/dev/null || continue
     ak_drop_tag "$(ak_file "$_u")" "wundervault-jobs-ca:$2" "$_u"
     _total=$((_total + gone))

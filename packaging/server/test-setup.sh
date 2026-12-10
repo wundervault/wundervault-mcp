@@ -295,12 +295,18 @@ podman exec "$CT" sh -c 'mkdir -p /home/wv-jobs/wv-export/site && echo secret-co
 expect "check 6: fetch-file brings back from wv-jobs's own ~/wv-export" '[[ $(jobw "fetch-file site 60" 2>/dev/null) == secret-copy ]]'
 expect "check 4: a job pass as wv-jobs runs nothing but the dispatcher" '[[ $(jobw "id" 2>&1) != *uid=* ]] && ! jobw "sh -c id" 2>/dev/null | grep -q uid='
 expect "check 4: the everyday key cannot sign in as wv-jobs" '! ssh "${O[@]}" -i "$W/daily" wv-jobs@127.0.0.1 true >/dev/null 2>&1'
-podman exec "$CT" sh -c 'mv /etc/wundervault/tasks/wv-jobs /etc/wundervault/tasks/real && ln -s real /etc/wundervault/tasks/wv-jobs'
+podman exec "$CT" sh -c 'mv /etc/wundervault/tasks/wv-jobs /etc/wundervault/tasks/real && chmod 700 /etc/wundervault/tasks/real && ln -s real /etc/wundervault/tasks/wv-jobs'
 out=$(admin "sudo sh -s -- allow-jobs wv-agent '$JCA' $JFP" < "$B" 2>&1)
-expect "r1 F3: allow-jobs refuses a linked tasks folder" '[[ $out == *"/etc/wundervault/tasks/wv-jobs is a link"* ]]'
+expect "r1 F3 / r2 F1: allow-jobs refuses a linked tasks folder, and leaves what it points to alone" '[[ $out == *"/etc/wundervault/tasks/wv-jobs is a link"* && $(podman exec "$CT" stat -c %a /etc/wundervault/tasks/real) == 700 ]]'
+podman exec "$CT" chmod 755 /etc/wundervault/tasks/real
 podman exec "$CT" sh -c 'rm /etc/wundervault/tasks/wv-jobs && mv /etc/wundervault/tasks/real /etc/wundervault/tasks/wv-jobs'
 JFP2=WXYZ-EFGH-JKMN-PQRS-TV02
 podman exec "$CT" useradd -m -s /bin/sh ev2 >/dev/null
+out=$(admin "sudo sh -s -- allow-jobs ev2 '$JCA' $JFP2" < "$B" 2>&1)
+podman exec "$CT" sh -c 'cd /home/ev2/.ssh && mv authorized_keys real && ln -s real authorized_keys'
+out=$(admin "sudo sh -s -- stop-jobs ev2 $JFP2" < "$B" 2>&1)
+expect "r2 F2: a linked everyday key file still lets stop-jobs take the line off wv-jobs" '[[ $out == *"is a link; refusing"* ]] && ! podman exec "$CT" grep -q "wundervault-jobs-ca:$JFP2" /home/wv-jobs/.ssh/authorized_keys'
+podman exec "$CT" sh -c 'rm -f /home/ev2/.ssh/authorized_keys; mv /home/ev2/.ssh/real /home/ev2/.ssh/authorized_keys'
 out=$(admin "sudo sh -s -- allow-jobs ev2 '$JCA' $JFP2" < "$B" 2>&1)
 podman exec "$CT" userdel -r ev2 >/dev/null 2>&1
 out=$(admin "sudo sh -s -- stop-jobs ev2 $JFP2" < "$B" 2>&1)
@@ -350,6 +356,10 @@ out=$(here jobs-here wv-agent "$JCA" $JFP); expect "check 3: an existing wv-jobs
 podman exec "$CT2" sh -c 'userdel -r wv-jobs' >/dev/null 2>&1
 podman exec "$CT2" sh -c 'useradd -m -o -u "$(id -u sudoer1)" -s /bin/sh wv-jobs' >/dev/null 2>&1
 out=$(here jobs-here wv-agent "$JCA" $JFP); expect "r1 B2: a wv-jobs sharing another account's user id is refused" '[[ $out == *"same user id as wv-jobs"* ]]'
+podman exec "$CT2" sh -c 'userdel -r wv-jobs; useradd -m -s /bin/sh wv-jobs; echo "wv-jobs ALL=(ALL) NOPASSWD: /bin/true" > /etc/sudoers.d/wvj; chmod 440 /etc/sudoers.d/wvj' >/dev/null 2>&1
+out=$(here jobs-here wv-agent "$JCA" $JFP); expect "r2 B1: a wv-jobs with its own sudo rule is refused" '[[ $out == *"may run commands with sudo"* ]]'
+podman exec "$CT2" sh -c 'rm -f /etc/sudoers.d/wvj; mkdir -p /home/wv-jobs/.ssh && echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl k2" > /home/wv-jobs/.ssh/authorized_keys2 && chown -R wv-jobs /home/wv-jobs/.ssh' >/dev/null 2>&1
+out=$(here jobs-here wv-agent "$JCA" $JFP); expect "r2: a wv-jobs with an authorized_keys2 file is refused" '[[ $out == *"has an authorized_keys2 file"* ]]'
 podman exec "$CT2" sh -c 'userdel -r wv-jobs; useradd -m -s /usr/sbin/nologin wv-jobs' >/dev/null 2>&1
 out=$(here jobs-here wv-agent "$JCA" $JFP); expect "r1 B1: a wv-jobs whose shell can't run jobs is refused" '[[ $out == *"can'"'"'t run jobs; it needs /bin/sh"* ]]'
 podman exec "$CT2" sh -c 'userdel -r wv-jobs' >/dev/null 2>&1
