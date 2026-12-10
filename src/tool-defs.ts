@@ -5,6 +5,7 @@
  *
  * Budget (test/tool-budget.test.ts): every tool listed ≤ 20 tools and ≤ 4,000 tokens (chars / 4).
  */
+import { SCHEDULE_SCHEMA } from './schedule.js';
 import { DEVICE_JOB_PROPOSAL_SCHEMA } from './device-job-request.js';
 
 /** Which Settings → Tools switch governs each listed tool (vault_help, vault_done, vault_entries_list: none). */
@@ -94,16 +95,7 @@ export const TOOL_DEFS = [
         entry_id: S,
         destination: { type: 'string', description: 'user@host[:port]' },
         argv: { type: 'array', minItems: 1, maxItems: 64, items: { type: 'string', minLength: 1, maxLength: 4096 } },
-        schedule: {
-          oneOf: [
-            { type: 'object', additionalProperties: false, properties: {
-              kind: { type: 'string', enum: ['daily'] }, time: { type: 'string', pattern: '^([01][0-9]|2[0-3]):[0-5][0-9]$' },
-              tz: { type: 'string', minLength: 1, maxLength: 64 } }, required: ['kind', 'time', 'tz'] },
-            { type: 'object', additionalProperties: false, properties: {
-              kind: { type: 'string', enum: ['every'] }, hours: { type: 'integer', minimum: 1, maximum: 24 },
-              tz: { type: 'string', minLength: 1, maxLength: 64 } }, required: ['kind', 'hours', 'tz'] },
-          ],
-        },
+        schedule: SCHEDULE_SCHEMA,
         timeout_s: { type: 'integer', minimum: 10, maximum: 21600, default: 300 },
         grace_minutes: { type: 'integer', minimum: 5, maximum: 1440, default: 30 },
         why: { type: 'string', minLength: 1, maxLength: 300 },

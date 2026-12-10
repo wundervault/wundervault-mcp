@@ -704,3 +704,18 @@ describe('periodMs and timeout-period boundaries', () => {
     },
   );
 });
+
+describe('scheduleText (what an agent sees in vault_jobs)', () => {
+  it('names every kind', async () => {
+    const { scheduleText } = await import('../src/schedule.js');
+    expect(scheduleText({ schedule_kind: 'daily', schedule_time: '06:20', tz: 'UTC' })).toBe('daily at 06:20 (UTC)');
+    expect(scheduleText({ schedule_kind: 'daily', schedule_time: '13:30', schedule_days: 'mon,tue,wed,thu,fri', tz: 'UTC' }))
+      .toBe('mon, tue, wed, thu, fri at 13:30 (UTC)');
+    expect(scheduleText({ schedule_kind: 'every', schedule_hours: 1, tz: 'UTC' })).toBe('every 1 hour (UTC)');
+    expect(scheduleText({ schedule_kind: 'minutes', schedule_every: 15, schedule_offset: 7, tz: 'UTC' }))
+      .toBe('every 15 minutes, from minute 7 of each hour (UTC)');
+    expect(scheduleText({ schedule_kind: 'monthly', schedule_day: 1, schedule_time: '04:30', tz: 'UTC' }))
+      .toBe('monthly on day 1 at 04:30 (UTC)');
+    expect(scheduleText({ schedule_kind: 'weekly' })).toBe('schedule unavailable');
+  });
+});

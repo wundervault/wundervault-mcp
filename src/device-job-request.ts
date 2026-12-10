@@ -2,6 +2,7 @@
  * Device job proposals wait for the owner's passkey approval. Sealing a proposal does
  * not sign an order, create a job, or grant the agent access to a job's results.
  */
+import { SCHEDULE_SCHEMA } from './schedule.js';
 import {
   COMPUTER_JOB_NAME, COMPUTER_MAX_TIMEOUT_S, JOB_ARG, RECIPES,
   validComputerJobTimeout, validateComputerJobSchedule, validJobFile,
@@ -71,28 +72,7 @@ export const DEVICE_JOB_PROPOSAL_SCHEMA = {
         },
       ],
     },
-    schedule: {
-      oneOf: [
-        {
-          type: 'object', additionalProperties: false,
-          properties: {
-            kind: { type: 'string', enum: ['daily'] },
-            time: { type: 'string', pattern: '^([01][0-9]|2[0-3]):[0-5][0-9]$' },
-            tz: { type: 'string', minLength: 1, maxLength: 64 },
-          },
-          required: ['kind', 'time', 'tz'],
-        },
-        {
-          type: 'object', additionalProperties: false,
-          properties: {
-            kind: { type: 'string', enum: ['every'] },
-            hours: { type: 'integer', minimum: 1, maximum: 24 },
-            tz: { type: 'string', minLength: 1, maxLength: 64 },
-          },
-          required: ['kind', 'hours', 'tz'],
-        },
-      ],
-    },
+    schedule: SCHEDULE_SCHEMA,
     timeout_s: { type: 'integer', enum: PROPOSAL_TIMEOUTS, default: DEFAULT_TIMEOUT_S,
       description: 'Seconds: 300, 900, 3600, 10800 or 21600.' },
     file: {

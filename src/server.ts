@@ -1,4 +1,5 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { scheduleText } from './schedule.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
   ListToolsRequestSchema,
@@ -439,11 +440,7 @@ export function createServer(args: { url?: string; secretRequests?: SecretReques
           if (!r.error) {
             const rows = (Array.isArray(r.jobs) ? r.jobs : []) as Array<Record<string, unknown>>;
             const lines = rows.map(row => {
-              const schedule = row.schedule_kind === 'daily'
-                ? `daily at ${row.schedule_time} (${row.tz})`
-                : row.schedule_kind === 'every'
-                  ? `every ${row.schedule_hours} hour${Number(row.schedule_hours) === 1 ? '' : 's'} (${row.tz})`
-                  : 'schedule unavailable';
+              const schedule = scheduleText(row);
               const last = row.last_run && typeof row.last_run === 'object'
                 ? row.last_run as Record<string, unknown> : null;
               const result = last

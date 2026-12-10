@@ -326,3 +326,45 @@ export function dueKind(
   }
   return age > HOUR_MS ? 'catch-up' : 'schedule';
 }
+
+/** SPEC-s2: an agent's one-line view of the site's plain schedule fields (vault_jobs). */
+export function scheduleText(row: Record<string, unknown>): string {
+  const tz = typeof row.tz === 'string' ? row.tz : 'UTC';
+  switch (row.schedule_kind) {
+    case 'daily':
+      return (typeof row.schedule_days === 'string' && row.schedule_days
+        ? `${row.schedule_days.split(',').join(', ')} at ${row.schedule_time}`
+        : `daily at ${row.schedule_time}`) + ` (${tz})`;
+    case 'every':
+      return `every ${row.schedule_hours} hour${Number(row.schedule_hours) === 1 ? '' : 's'} (${tz})`;
+    case 'minutes':
+      return `every ${row.schedule_every} minutes, from minute ${row.schedule_offset} of each hour (${tz})`;
+    case 'monthly':
+      return `monthly on day ${row.schedule_day} at ${row.schedule_time} (${tz})`;
+    default:
+      return 'schedule unavailable';
+  }
+}
+
+/** SPEC-s2: the schedule shape agents may send (tool schemas); validateSchedule is the real check. */
+const TZ_SCHEMA = { type: 'string', minLength: 1, maxLength: 64, description: 'IANA time zone, e.g. Europe/London' } as const;
+const TIME_SCHEMA = { type: 'string', pattern: '^([01][0-9]|2[0-3]):[0-5][0-9]$' } as const;
+export const SCHEDULE_SCHEMA = {
+  oneOf: [
+    { type: 'object', additionalProperties: false, description: 'Every day, or only some days (1 to 6, Monday-first order).',
+      properties: { kind: { type: 'string', enum: ['daily'] }, time: TIME_SCHEMA, tz: TZ_SCHEMA,
+        days: { type: 'array', minItems: 1, maxItems: 6, uniqueItems: true,
+          items: { type: 'string', enum: ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'] } } },
+      required: ['kind', 'time', 'tz'] },
+    { type: 'object', additionalProperties: false, description: 'Every 1 to 24 hours.',
+      properties: { kind: { type: 'string', enum: ['every'] }, hours: { type: 'integer', minimum: 1, maximum: 24 }, tz: TZ_SCHEMA },
+      required: ['kind', 'hours', 'tz'] },
+    { type: 'object', additionalProperties: false, description: 'Every 15 or 30 minutes, from minute `offset` of each hour; missed runs are not made up.',
+      properties: { kind: { type: 'string', enum: ['minutes'] }, every: { type: 'integer', enum: [15, 30] },
+        offset: { type: 'integer', minimum: 0, maximum: 29 }, tz: TZ_SCHEMA },
+      required: ['kind', 'every', 'offset', 'tz'] },
+    { type: 'object', additionalProperties: false, description: 'Once a month, on day 1 to 28.',
+      properties: { kind: { type: 'string', enum: ['monthly'] }, day: { type: 'integer', minimum: 1, maximum: 28 }, time: TIME_SCHEMA, tz: TZ_SCHEMA },
+      required: ['kind', 'day', 'time', 'tz'] },
+  ],
+} as const;
