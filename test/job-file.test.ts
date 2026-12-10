@@ -312,7 +312,9 @@ describe('streaming through the real ssh runner', () => {
     clearInterval(t);
     peak = Math.max(peak, live());
     expect(run).toMatchObject({ ok: true, bytes: 200 * 1024 * 1024, sha256: want });
-    expect(peak - before).toBeLessThan(32 * 1024 * 1024);
+    // 64 MB: a streaming runner sits near 10-34 MB live (GC timing moves it); one that holds the file
+    // reaches 200+ MB (a planted buffering runner measured 208 MB). 32 MB failed at 33.9 MB on 12-10.
+    expect(peak - before).toBeLessThan(64 * 1024 * 1024);
   });
 
   it('a server that never stops is cut at max_bytes and the command is killed (check 12)', async () => {
