@@ -217,14 +217,17 @@ export function loadOrCreateKem(opts: { create?: boolean } = {}): { seed: Uint8A
 export const SECRET_REQUEST_LABEL = 'wundervault-secret-request-v1';
 // The label and reason the owner reads are signed too (review r1 B1): a site that kept a real request could
 // otherwise show it as a request for a different secret.
-export function secretRequestMessage(id: string, publicKey: string, kemPublicKey: string, label: string, why: string): Buffer {
-  return Buffer.from([SECRET_REQUEST_LABEL, id, publicKey, kemPublicKey, label, why].join('\0'), 'utf8');
+// So is how long the helper keeps the file (review r2 B2): the card promises it.
+export function secretRequestMessage(id: string, publicKey: string, kemPublicKey: string, label: string, why: string,
+    deleteAfterMinutes: number): Buffer {
+  return Buffer.from([SECRET_REQUEST_LABEL, id, publicKey, kemPublicKey, label, why, String(deleteAfterMinutes)].join('\0'), 'utf8');
 }
-export function secretRequestBinding(id: string, publicKey: string, kemPublicKey: string, label: string, why: string):
+export function secretRequestBinding(id: string, publicKey: string, kemPublicKey: string, label: string, why: string,
+    deleteAfterMinutes: number):
     { device_fp: string; device_sig: string } | null {
   if (!hasIdentity()) return null;
   const identity = loadOrCreateIdentity();
-  const sig = crypto.sign('sha256', secretRequestMessage(id, publicKey, kemPublicKey, label, why), {
+  const sig = crypto.sign('sha256', secretRequestMessage(id, publicKey, kemPublicKey, label, why, deleteAfterMinutes), {
     key: identity.privateKeyPem,
     dsaEncoding: 'ieee-p1363',
   });
