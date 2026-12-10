@@ -71,9 +71,11 @@ fi
 # How long to wait for another install's lock. Always 120 seconds for a real install; only a
 # test-prefix run (never root, see above) may shorten it, so the suite need not sit through 120 s.
 LOCK_WAIT=120
-if [ "$TEST_MODE" = yes ] && [ -n "${WV_LAYOUT_TEST_LOCK_WAIT:-}" ]; then
+if [ "$TEST_MODE" = yes ] && [ "${WV_LAYOUT_TEST_LOCK_WAIT+x}" = x ]; then
+    # 1-120 whole seconds, no leading zero (sh arithmetic would read 010 as octal).
     case "$WV_LAYOUT_TEST_LOCK_WAIT" in
-        ''|*[!0-9]*) die "bad test lock wait" ;;
+        [1-9]|[1-9][0-9]|1[01][0-9]|120) ;;
+        *) die "bad test lock wait" ;;
     esac
     LOCK_WAIT=$WV_LAYOUT_TEST_LOCK_WAIT
 fi

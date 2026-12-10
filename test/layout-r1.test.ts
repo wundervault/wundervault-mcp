@@ -214,16 +214,22 @@ describe.skipIf(!canRun)('round 1 non-root POSIX layouts', () => {
   it('waits 120 seconds on a real install; only a test-prefix run may shorten it', () => {
     const text = readFileSync(script, 'utf8');
     expect(text).toMatch(/^LOCK_WAIT=120$/m);
-    expect(text).toContain('if [ "$TEST_MODE" = yes ] && [ -n "${WV_LAYOUT_TEST_LOCK_WAIT:-}" ]; then');
+    expect(text).toContain('if [ "$TEST_MODE" = yes ] && [ "${WV_LAYOUT_TEST_LOCK_WAIT+x}" = x ]; then');
+    // Test mode is only ever switched on inside the test-prefix branch, which root is refused.
+    expect(text.match(/TEST_MODE=yes/g)!.length).toBe(1);
+    expect(text).toMatch(/^TEST_MODE=no$/m);
+    expect(text).toContain('[ "$UID_NOW" != 0 ] || die "root cannot use WV_LAYOUT_TEST_PREFIX"');
+    const prefixBlock = text.slice(text.indexOf('if [ "${WV_LAYOUT_TEST_PREFIX+x}" = x ]; then'), text.indexOf('TEST_MODE=yes'));
+    expect(prefixBlock).toContain('root cannot use WV_LAYOUT_TEST_PREFIX');
     expect(text.match(/WV_LAYOUT_TEST_LOCK_WAIT/g)!.length).toBe(3);   // the guard, the check, the use — nowhere else
     expect(text).toContain('lock_deadline=$(( $(/bin/date +%s) + LOCK_WAIT ))');
     expect(text).not.toMatch(/\+ *120 *\)\)/);
   });
 
-  it('refuses a test lock wait that is not a whole number', () => {
+  it.each(['1;x', '', '0', '08', '010', '121', '-1', ' 3'])('refuses the test lock wait %j', bad => {
     const f = fixture();
     try {
-      const r = f.run('3.0.0', { WV_LAYOUT_TEST_LOCK_WAIT: '1;x' });
+      const r = f.run('3.0.0', { WV_LAYOUT_TEST_LOCK_WAIT: bad });
       expect(r.status).not.toBe(0);
       expect(r.stderr).toContain('bad test lock wait');
       expect(existsSync(join(f.installed, 'current'))).toBe(false);
