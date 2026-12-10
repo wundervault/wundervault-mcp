@@ -427,6 +427,9 @@ describe('room for collected copies (owner 12-10)', () => {
 });
 
 describe('stand-in keys in a job (SPEC-stand-in-keys)', () => {
+  it('review r1 F6: a null or non-object order is malformed, not a crash', () => {
+    for (const o of [null, 7, 'x', []]) expect(validateComputerJobOrder(o, 'FP', Date.now())).toEqual({ ok: false, reason: 'malformed' });
+  });
   const SELF = { id: 'srv1', user: 'wv-jobs', host: '127.0.0.1', port: 22, host_key: HOST_KEY };
   const SI = (over: Record<string, unknown> = {}) => ({ profile: 'lse', entry_id: 'ent_' + crypto.randomBytes(6).toString('hex'), name: 'LSE key 2', generation: 3, value: 'lse_real_key_0123456789', ...over });
   const order = (standins: unknown, over: Record<string, unknown> = {}) =>

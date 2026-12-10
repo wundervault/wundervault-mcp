@@ -39,7 +39,7 @@ export interface Profile {
   requestHeaders: Set<string>;
   /** POST bodies: a JSON object with only these fields, each a short string or null. */
   postFields: Set<string>;
-  limits: { requests: number; bytes: number };
+  limits: { requests: number; bytes: number; concurrent: number };
   /** Env names for the task: one key name per stand-in, in order. */
   keyEnv: string[];
 }
@@ -63,9 +63,10 @@ export const LSE_PROFILE: Profile = {
     'from', 'group', 'group_by', 'indicators', 'kind', 'largest', 'limit', 'market', 'max_dte', 'min_dte', 'min_premium',
     'mode', 'offset', 'order', 'pair_id', 'q', 'sort', 'start', 'strike', 'strike_max', 'strike_min', 'symbol', 'ticker',
     'timeframe', 'to', 'type', 'tz', 'underlying']),
-  requestHeaders: new Set(['accept', 'accept-encoding', 'range', 'if-range', 'if-none-match', 'user-agent']),
+  // No accept-encoding (review r1 F2): the gate asks for plain bytes, so it can read and scan every reply.
+  requestHeaders: new Set(['accept', 'range', 'if-range', 'if-none-match', 'user-agent']),
   postFields: new Set(['dataset', 'symbol', 'timeframe', 'start', 'end', 'format']),
-  limits: { requests: 100_000, bytes: 50 * 2 ** 30 },
+  limits: { requests: 100_000, bytes: 50 * 2 ** 30, concurrent: 16 },
   keyEnv: ['LSE_API_KEY', 'LSE_API_KEY_2', 'LSE_API_KEY_3', 'LSE_API_KEY_4'],
 };
 
@@ -149,7 +150,8 @@ export function makeStandin(): string {
 
 /** Every form a key could appear in a header value. */
 function keyForms(value: string): string[] {
-  return [value, Buffer.from(value).toString('base64'), encodeURIComponent(value)].filter((f) => f.length >= 8);
+  // The key itself always counts, however short (review r1 F4); its encodings only when long enough to mean anything.
+  return [value, ...[Buffer.from(value).toString('base64'), encodeURIComponent(value)].filter((f) => f.length >= 8)];
 }
 
 function sameKey(a: string, b: string): boolean {
@@ -209,7 +211,9 @@ export async function startGate(opts: {
   const now = opts.now ?? Date.now;
   const keys = opts.values.map((value) => ({ standin: makeStandin(), value }));
   const stats: GateStats = { ops: {}, refused: {} };
-  let requests = 0; let bytes = 0; let closed = false;
+  let requests = 0; let bytes = 0; let closed = false; let inFlight = 0;
+  // Review r1 B1: everything still open with the provider, so close() can end it.
+  const live = new Set<http.IncomingMessage>();
   const refuse = (res: http.ServerResponse, status: number, reason: string) => {
     stats.refused[reason] = (stats.refused[reason] ?? 0) + 1;
     if (!res.headersSent) res.writeHead(status, { 'content-type': 'text/plain', connection: 'close' });
@@ -227,6 +231,10 @@ export async function startGate(opts: {
       const m = matchRequest(profile, req.method ?? '', req.url ?? '');
       if (!m.ok) return refuse(res, m.status, m.reason);
       if (++requests > profile.limits.requests) return refuse(res, 429, 'request limit for this run');
+      if (bytes >= profile.limits.bytes) return refuse(res, 429, 'download limit for this run');   // review r1 F3
+      if (inFlight >= profile.limits.concurrent) return refuse(res, 429, 'too many requests at once'); // review r1 B3
+      inFlight++;
+      try {
       let body: string | undefined;
       if (m.op.method === 'POST') {
         const chunks: Buffer[] = []; let n = 0;
@@ -241,10 +249,16 @@ export async function startGate(opts: {
         if (profile.requestHeaders.has(k) && typeof v === 'string' && v.length <= 512 && !CTRL.test(v)) headers[k] = v;
       }
       headers[profile.keyHeader] = real;
+      headers['accept-encoding'] = 'identity';
       if (body !== undefined) { headers['content-type'] = 'application/json'; headers['content-length'] = String(Buffer.byteLength(body)); }
       const dest = profile.hosts[m.api];
       const up = await upstream({ host: dest.host, port: dest.port, method: m.op.method,
         path: m.path + (m.query ? '?' + m.query : ''), headers, ...(body !== undefined ? { body } : {}) });
+      if (closed) { up.destroy(); return refuse(res, 401, 'run ended'); }
+      live.add(up); up.once('close', () => live.delete(up));
+      // A reply the gate cannot read (compressed anyway) is not passed on: it could not be checked for the key.
+      const enc = String(up.headers['content-encoding'] ?? 'identity').toLowerCase();
+      if (enc !== 'identity') { up.destroy(); return refuse(res, 502, 'the provider sent a compressed reply'); }
       const forms = keyForms(real);
       const status = up.statusCode ?? 502;
       const out: Record<string, string> = {};
@@ -269,6 +283,7 @@ export async function startGate(opts: {
         } catch { /* not JSON after all: passed as is */ }
         const b = Buffer.from(text);
         bytes += b.length; rec.bytes += b.length;
+        if (bytes > profile.limits.bytes) return refuse(res, 429, 'download limit for this run');   // review r1 F3
         out['content-length'] = String(b.length);
         res.writeHead(status, out);
         return res.end(b);
@@ -283,9 +298,14 @@ export async function startGate(opts: {
         tail = look.subarray(Math.max(0, look.length - (k.length - 1)));
         bytes += chunk.length; rec.bytes += chunk.length;
         if (bytes > profile.limits.bytes || now() > opts.deadlineMs) { up.destroy(); res.destroy(); return; }
-        if (!res.write(chunk)) await new Promise((r) => res.once('drain', r));
+        // Review r1 B1: a task that stops reading and goes away must not leave this waiting forever.
+        if (!res.write(chunk)) {
+          await new Promise<void>((r) => { res.once('drain', r); res.once('close', r); });
+          if (res.destroyed || closed) { up.destroy(); return; }
+        }
       }
       res.end();
+      } finally { inFlight--; }
     } catch (e) {
       refuse(res, 502, 'the provider could not be reached');
       void e;
@@ -302,6 +322,7 @@ export async function startGate(opts: {
     port, env, standins: keys.map((k) => k.standin), stats,
     close: async () => {
       closed = true;
+      for (const up of live) up.destroy();
       server.closeAllConnections();
       await new Promise<void>((r) => server.close(() => r()));
       for (const k of keys) { k.value = ''; k.standin = ''; }

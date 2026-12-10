@@ -237,8 +237,9 @@ const SEALED_KEYS = ['v', 'type', 'broker', 'order_id', 'issued_at', 'expires_at
  */
 export function validateComputerJobOrder(o: unknown, fingerprint: string, nowMs: number):
   { ok: true; job: JobDefinition } | { ok: false; reason: string } {
-  const optional = ['file', 'standins'].filter((k) => Object.hasOwn(o as object, k));
-  if (!record(o) || !exact(o, [...SEALED_KEYS, ...optional]) || o.v !== 1 || o.type !== 'cjob-set') {
+  if (!record(o)) return { ok: false, reason: 'malformed' };      // review r1 F6: before anything reads it
+  const optional = ['file', 'standins'].filter((k) => Object.hasOwn(o, k));
+  if ( !exact(o, [...SEALED_KEYS, ...optional]) || o.v !== 1 || o.type !== 'cjob-set') {
     return { ok: false, reason: 'malformed' };
   }
   if (o.broker !== fingerprint) return { ok: false, reason: 'wrong computer' };
@@ -440,7 +441,9 @@ export function passRunner(store: JobStore, deps: PassDeps): ServerRunner {
         });
         if (gate) {
           const s = await gate.close(); gate = null;
-          const ops = Object.entries(s.ops).map(([k, v]) => `${k} ${v.count}`).join(', ') || 'none';
+          // Review r1 F5: per operation, how many, with what answers, and how much came back.
+          const ops = Object.entries(s.ops).map(([k, v]) => `${k} ${v.count} (${Object.entries(v.statuses)
+            .map(([c, n]) => `${c}×${n}`).join(' ')}, ${v.bytes} bytes)`).join(', ') || 'none';
           const no = Object.entries(s.refused).map(([k, v]) => `${k} ${v}`).join(', ');
           r.stderr = `${r.stderr}${r.stderr && !r.stderr.endsWith('\n') ? '\n' : ''}stand-in keys: ${ops}${no ? `; refused: ${no}` : ''}\n`;
         }

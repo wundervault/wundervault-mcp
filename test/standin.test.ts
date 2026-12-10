@@ -100,7 +100,7 @@ describe('the gate', () => {
     expect(sent.host).toBe('api.londonstrategicedge.com');
     expect(sent.path).toBe('/vault/reference');
     expect(sent.headers['x-api-key']).toBe(REAL);
-    expect(Object.keys(sent.headers).sort()).toEqual(['accept', 'x-api-key']);
+    expect(Object.keys(sent.headers).sort()).toEqual(['accept', 'accept-encoding', 'x-api-key']);
     expect(JSON.stringify(sent)).not.toContain(g.standins[0]);
   });
   it('v3 goes to the download host; each stand-in maps to its own key', async () => {
@@ -180,7 +180,7 @@ describe('the gate', () => {
   });
   it('check 7: the request limit stops the run with 429', async () => {
     const r = recorder(() => ({}));
-    const g = await startGate({ profile: { ...LSE_PROFILE, limits: { requests: 2, bytes: 1e9 } }, values: [REAL], upstream: r.up, deadlineMs: Date.now() + 60_000 });
+    const g = await startGate({ profile: { ...LSE_PROFILE, limits: { requests: 2, bytes: 1e9, concurrent: 16 } }, values: [REAL], upstream: r.up, deadlineMs: Date.now() + 60_000 });
     gates.push(g);
     expect((await call(g, '/vault/usage')).status).toBe(200);
     expect((await call(g, '/vault/usage')).status).toBe(200);
@@ -195,6 +195,63 @@ describe('the gate', () => {
     expect(s.ops['vault/candles']!.count).toBe(1);
     expect(s.refused['operation not allowed']).toBe(1);
     expect(JSON.stringify(s)).not.toMatch(/AAPL|lse_real/);
+  });
+  it('review r1 F2: the gate asks for plain bytes and refuses a compressed reply', async () => {
+    const r = recorder(() => ({ headers: { 'content-type': 'application/json', 'content-encoding': 'gzip' }, body: 'xx' }));
+    const g = await gate(r.up);
+    const out = await call(g, '/v3/jobs/j1', { headers: { 'Accept-Encoding': 'gzip' } });
+    expect(r.seen[0]!.headers['accept-encoding']).toBe('identity');
+    expect(out.status).toBe(502);
+    expect(out.body).not.toContain('xx');
+  });
+  it('review r1 F4: a short key in a header is still removed', async () => {
+    const r = recorder(() => ({ headers: { 'content-type': 'text/plain', etag: 'abc123' }, body: 'ok' }));
+    const g = await gate(r.up, ['abc123']);
+    const out = await call(g, '/vault/usage');
+    expect(out.headers.etag).toBeUndefined();
+  });
+  it('review r1 F3: once the download budget is spent nothing more goes out, the buffered reply included', async () => {
+    const r = recorder(() => ({ body: JSON.stringify({ id: 'j1', status: 'done' }) }));
+    const g = await startGate({ profile: { ...LSE_PROFILE, limits: { requests: 100, bytes: 1, concurrent: 16 } }, values: [REAL], upstream: r.up, deadlineMs: Date.now() + 60_000 });
+    gates.push(g);
+    expect((await call(g, '/v3/jobs/j1')).status).toBe(429);
+    expect((await call(g, '/vault/usage')).status).toBe(429);
+    expect(r.seen).toHaveLength(1);
+  });
+  it('review r1 B3: too many requests at once get 429 without reaching LSE', async () => {
+    let release!: () => void; const wait = new Promise<void>((ok) => { release = ok; });
+    const r = recorder(() => ({}));
+    const slow: Upstream = async (q) => { await wait; return r.up(q); };
+    const g = await startGate({ profile: { ...LSE_PROFILE, limits: { requests: 100, bytes: 1e9, concurrent: 2 } }, values: [REAL], upstream: slow, deadlineMs: Date.now() + 60_000 });
+    gates.push(g);
+    const a = call(g, '/vault/usage'); const b = call(g, '/vault/usage');
+    await new Promise((ok) => setTimeout(ok, 100));
+    expect((await call(g, '/vault/usage')).status).toBe(429);
+    release();
+    expect((await a).status).toBe(200); expect((await b).status).toBe(200);
+    expect(r.seen).toHaveLength(2);
+  });
+  it('review r1 B1: closing the run ends a download the task stopped reading', async () => {
+    let upstreamClosed = false;
+    const big: Upstream = async () => {
+      const srv = http.createServer((_q, s) => {
+        s.writeHead(200, { 'content-type': 'application/octet-stream' });
+        const chunk = Buffer.alloc(1 << 16, 1); const pump = () => { while (s.write(chunk)); }; s.on('drain', pump); pump();
+        s.on('close', () => { upstreamClosed = true; srv.close(); });
+      });
+      await new Promise<void>((ok) => srv.listen(0, '127.0.0.1', ok));
+      const port = (srv.address() as { port: number }).port;
+      return await new Promise((resolve, reject) => { const q = http.request({ host: '127.0.0.1', port, path: '/' }, resolve); q.on('error', reject); q.end(); });
+    };
+    const g = await gate(big);
+    await new Promise<void>((ok) => {
+      const q = http.request({ host: '127.0.0.1', port: g.port, path: '/v3/jobs/j1/file', headers: { 'X-API-Key': g.standins[0]! } }, (res) => { res.pause(); ok(); });
+      q.end();
+    });
+    await new Promise((ok) => setTimeout(ok, 200));
+    await g.close(); gates = [];
+    for (let i = 0; i < 50 && !upstreamClosed; i++) await new Promise((ok) => setTimeout(ok, 20));
+    expect(upstreamClosed).toBe(true);
   });
   it('refuses 0 or 5 keys', async () => {
     await expect(startGate({ profile: LSE_PROFILE, values: [], deadlineMs: 0 })).rejects.toThrow();
