@@ -208,6 +208,27 @@ export function loadOrCreateKem(opts: { create?: boolean } = {}): { seed: Uint8A
   return { seed, publicKey };
 }
 
+/**
+ * Sign a secret request's one-time keys with this device's paired identity (owner 12-09,
+ * SPEC-checked-devices-only B). The owner's page checks this against the device record it sealed
+ * when the owner checked this device, so a site that swaps in its own keys gets nothing typed to it.
+ * Null when this machine has no identity (never paired): the page then refuses to answer.
+ */
+export const SECRET_REQUEST_LABEL = 'wundervault-secret-request-v1';
+export function secretRequestMessage(id: string, publicKey: string, kemPublicKey: string): Buffer {
+  return Buffer.from([SECRET_REQUEST_LABEL, id, publicKey, kemPublicKey].join('\0'), 'utf8');
+}
+export function secretRequestBinding(id: string, publicKey: string, kemPublicKey: string):
+    { device_fp: string; device_sig: string } | null {
+  if (!hasIdentity()) return null;
+  const identity = loadOrCreateIdentity();
+  const sig = crypto.sign('sha256', secretRequestMessage(id, publicKey, kemPublicKey), {
+    key: identity.privateKeyPem,
+    dsaEncoding: 'ieee-p1363',
+  });
+  return { device_fp: identity.fingerprint, device_sig: sig.toString('base64') };
+}
+
 /** Bind the ML-KEM public half to the P-256 identity the owner paired. */
 export function kemBinding(): { kem_public_key: string; kem_sig: string } {
   const identity = loadOrCreateIdentity();

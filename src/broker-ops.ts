@@ -46,6 +46,7 @@ import path from 'node:path';
 import { AgentVaultAPI, approvalNotGivenMessage, ADMIN_ACCESS_REQUIRED, adminAccessRequiredMessage } from './api-client.js';
 import { adminCertificate } from './ssh-cert.js';
 import { signerFromIdentity, type BrokerSigner } from './broker-sign.js';
+import { secretRequestBinding } from './broker-key.js';
 import { decryptSecretContent, loadEncryptionKey } from './crypto.js';
 import {
   modeAllowsSshBroker, modeAllowsHttpBroker, wrongModeMessage,
@@ -271,6 +272,7 @@ export class BrokerOps {
   }
 
   private readonly cloudflareOrigin: string;
+  private readonly requestBinder: (id: string, publicKey: string, kemPublicKey: string) => { device_fp: string; device_sig: string } | null;
 
   constructor(
     public readonly agentName: string,
@@ -294,8 +296,11 @@ export class BrokerOps {
       outboxDir?: string;
       /** Tests only: a local stand-in for api.cloudflare.com (vault_send_secret). */
       cloudflareOrigin?: string;
+      /** Tests only: signs a secret request's keys (default: this machine's paired identity). */
+      requestBinder?: (id: string, publicKey: string, kemPublicKey: string) => { device_fp: string; device_sig: string } | null;
     } = {},
   ) {
+    this.requestBinder = opts.requestBinder ?? secretRequestBinding;
     this.cloudflareOrigin = opts.cloudflareOrigin ?? CLOUDFLARE_ORIGIN;
     this.recipes = opts.newKeyRecipes ?? new NewKeyRecipes();
     this.outbox = new NewKeyOutbox(opts.outboxDir ?? path.join(systemRoot(), 'new-key-outbox'));
@@ -1631,8 +1636,15 @@ export class BrokerOps {
       let r: Record<string, unknown> | OpError;
       try {
         if (action === 'create') {
+          const publicKey = String(args.public_key ?? ''), kemPublicKey = String(args.kem_public_key ?? '');
+          // 12-09: the post-quantum key was dropped here since 2.10.0, so the site refused every request
+          // as "helper too old". Forward it, and sign both keys with this device's identity so the owner's
+          // page can check them against the device record (SPEC-checked-devices-only B).
+          const binding = kemPublicKey ? this.requestBinder(id, publicKey, kemPublicKey) : null;
           r = await this.api.createSecretRequest({
-            id, label: String(args.label ?? ''), why: String(args.why ?? ''), public_key: String(args.public_key ?? ''),
+            id, label: String(args.label ?? ''), why: String(args.why ?? ''), public_key: publicKey,
+            ...(kemPublicKey ? { kem_public_key: kemPublicKey } : {}),
+            ...(binding ?? {}),
             ...(Number.isInteger(args.delete_after_minutes) ? { delete_after_minutes: args.delete_after_minutes as number } : {}),
           });
           r = { ...r, vault_url: this.api.vaultUrl };
