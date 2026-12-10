@@ -8,6 +8,7 @@ import {
   COMPUTER_ROUTE_ID, ComputerClient, computerRoute, ed25519Identity, handleComputerOrders, jobsCaBinding, jobsCaLine,
   loadOrCreateJobsCa, openComputerJobOrder, orderReplyAad, passRunner, sealReply, validateComputerJobOrder,
   validateStoredComputerJob, type FetchLike,
+  jobRoomGb,
 } from '../src/computer-jobs.js';
 import { BrokerSigner } from '../src/broker-sign.js';
 import { JobStore, runDue, type JobRun } from '../src/jobs.js';
@@ -413,4 +414,14 @@ const ct = process.env.WV_CJOBS_CONTAINER ?? 'wv-admin-test';
     const after = await passRunner(store, pdeps).serverRun({ entryId: taskJob.job.job_id, destination: taskJob.job.destination, purpose: 'x', argv: () => [...taskJob.job.argv] });
     expect('error' in after || after.exitCode !== 0).toBe(true);
   }, 120_000);
+});
+
+describe('room for collected copies (owner 12-10)', () => {
+  it('whole GB free after the reserve; never negative; null when the drive can\'t be read', () => {
+    const G = 1024 ** 3;
+    // 100 GB drive: reserve is max(1 GB, 5 GB) = 5 GB.
+    expect(jobRoomGb('/x', () => ({ free: 30.7 * G, total: 100 * G }))).toBe(25);
+    expect(jobRoomGb('/x', () => ({ free: 3 * G, total: 100 * G }))).toBe(0);
+    expect(jobRoomGb('/x', () => { throw new Error('EACCES'); })).toBeNull();
+  });
 });

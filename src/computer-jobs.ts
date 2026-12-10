@@ -18,8 +18,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { JobStore, type JobDefinition, type JobRoute, type JobRun, type JobStatus, type JobValidator,
-  validJobFile, type StoredJob } from './jobs.js';
+  validJobFile, diskReserve, diskSpace, type StoredJob } from './jobs.js';
 import { canonicalDestination, type ServerRunner } from './server-setup.js';
+import { systemRoot } from './paths.js';
 import { runSshWithAgent, startAgent, type LoadedIdentity } from './ssh-agent.js';
 import { jobCertificate } from './ssh-cert.js';
 import { isSshHostKey, knownHostsLine, normalizeSshTarget } from './ssh-pin.js';
@@ -171,14 +172,17 @@ export class ComputerClient {
 
 export interface DeviceFacts { host_keys: string[]; owner_key_id: string | null; helper_version: string;
   /** SPEC-d18: jobs run on this device itself (the account and SSH port it set up), or null. */
-  jobs_here: JobsHere | null }
+  jobs_here: JobsHere | null;
+  /** Whole GB free for collected copies, after the reserve always kept (owner 12-10: the job form checks it). */
+  job_room_gb: number | null }
 
 /**
  * This machine's SSH host public keys ("type base64", comment dropped) and the owner key it trusts.
  * The page links a saved server to this device only when one of these equals the host key the owner
  * pinned for that server (and the device is one the owner checked); never by name or address.
  */
-export function deviceFacts(version: string, dir = '/etc/ssh', here: () => JobsHere | null = readJobsHere): DeviceFacts {
+export function deviceFacts(version: string, dir = '/etc/ssh', here: () => JobsHere | null = readJobsHere,
+  room: () => number | null = () => jobRoomGb(path.join(systemRoot(), 'computer-job-output'))): DeviceFacts {
   const host_keys: string[] = [];
   for (const t of ['ed25519', 'ecdsa', 'rsa']) {
     try {
@@ -188,7 +192,15 @@ export function deviceFacts(version: string, dir = '/etc/ssh', here: () => JobsH
     } catch { /* not there */ }
   }
   const owner = readOwnerKey();
-  return { host_keys, owner_key_id: owner ? owner.id : null, helper_version: version, jobs_here: here() };
+  return { host_keys, owner_key_id: owner ? owner.id : null, helper_version: version, jobs_here: here(), job_room_gb: room() };
+}
+
+/** Whole GB a collected file may use on this drive: free space less the reserve runs never cross. */
+export function jobRoomGb(dir: string, space = diskSpace): number | null {
+  try {
+    const { free, total } = space(dir);
+    return Math.max(0, Math.floor((free - diskReserve(total)) / 1024 ** 3));
+  } catch { return null; }
 }
 
 // ── the sealed order ────────────────────────────────────────────────────────

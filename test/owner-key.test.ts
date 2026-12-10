@@ -141,9 +141,9 @@ describe('device facts (SPEC-devices C)', () => {
     const keyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wv-owner-'));
     process.env.WUNDERVAULT_OWNER_KEY_PATH = path.join(keyDir, 'owner-key.json');
     try {
-      expect(deviceFacts('2.12.0', dir)).toEqual({
+      expect(deviceFacts('2.12.0', dir, () => null, () => 7)).toEqual({
         host_keys: ['ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl'],
-        owner_key_id: null, helper_version: '2.12.0', jobs_here: null });
+        owner_key_id: null, helper_version: '2.12.0', jobs_here: null, job_room_gb: 7 });
       writeOwnerKey(KEYS.pub, Date.now());
       expect(deviceFacts('2.12.0', dir).owner_key_id).toBe(ownerKeyId(KEYS.pub));
     } finally { delete process.env.WUNDERVAULT_OWNER_KEY_PATH; }
