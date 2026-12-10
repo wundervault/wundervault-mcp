@@ -144,8 +144,10 @@ export function validateDeviceJobProposal(
   if (typeof o.task !== 'string' || !JOB_ARG.test(o.task)) {
     return { ok: false, reason: 'task must be 1 to 48 lowercase letters, digits, underscores or hyphens, starting with a letter or digit' };
   }
-  if (typeof o.why !== 'string' || !/^[^\p{Cc}]{1,300}$/u.test(o.why) || !o.why.trim()) {
-    return { ok: false, reason: 'why must be 1 to 300 characters, without control characters' };
+  // No control or invisible formatting characters (bidi overrides, zero-width): the owner's browser refuses
+  // them too, so a request it can't review is never sent (review d19 r1 F4).
+  if (typeof o.why !== 'string' || !/^[^\p{Cc}\p{Cf}]{1,300}$/u.test(o.why) || !o.why.trim()) {
+    return { ok: false, reason: 'why must be 1 to 300 characters, without control or invisible formatting characters' };
   }
   const device = Object.hasOwn(o, 'device') ? o.device : 'this';
   if (device !== 'this' && !fingerprint(device)) {

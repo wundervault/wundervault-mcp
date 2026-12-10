@@ -295,3 +295,18 @@ test('the new tool shares the jobs switch, needs an SSH key like vault_jobs, and
   assert.match(TOOL_HELP.vault_device_job_request!, /passkey/);
   assert.match(TOOL_HELP.vault_jobs!, /devices/);
 });
+
+// Review d19 r1 F4/F5: what the helper sends, the owner's browser can open; the help's own examples are accepted.
+test('why refuses invisible formatting characters; the help examples validate', () => {
+  for (const bad of ['a​b', 'a‮b', 'a⁦b', 'a­b']) {
+    assert.equal(validateDeviceJobProposal({ name: 'n', what: 'run-task', task: 't',
+      schedule: { kind: 'daily', time: '09:00', tz: 'UTC' }, why: bad }).ok, false, JSON.stringify(bad));
+  }
+  const help = TOOL_HELP.vault_device_job_request;
+  const examples = [...help.matchAll(/^\{.*\}$/gm)].map((m) => JSON.parse(m[0]));
+  assert.equal(examples.length, 2);
+  for (const ex of examples) {
+    const got = validateDeviceJobProposal(ex);
+    assert.ok(got.ok, JSON.stringify(got));
+  }
+});
