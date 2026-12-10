@@ -353,6 +353,26 @@ stop_jobs() {
   gone=$_total
 }
 
+# SPEC-replace-a-computer: one computer's jobs access moves to the computer that replaces it.
+# Replace, never append: the new line goes in first (allow_jobs; a failure there exits before
+# anything is taken off), then the old computer's line comes off both accounts, then both files are
+# read back and must hold no line tagged with the old computer.
+swap_jobs() {
+  everyday=$1; ca=$2; newfp=$3; oldfp=$4
+  allow_jobs "$everyday" "$ca" "$newfp"
+  stop_jobs "$everyday" "$oldfp"
+  for _u in "$JOBS" "$everyday"; do
+    getent passwd "$_u" >/dev/null || continue
+    _c=$(work)
+    ak_take "$_u" "$(ak_file "$_u")" "$_c" || { rm -f "$_c"; die "could not read back the key file of $_u"; }
+    if awk -v tag="wundervault-jobs-ca:$oldfp" '$NF == tag { found = 1 } END { exit !found }' "$_c"; then
+      rm -f "$_c"; die "computer $oldfp is still allowed on $_u"
+    fi
+    rm -f "$_c"
+  done
+  ok "jobs from computer $oldfp moved to computer $newfp on $everyday and $JOBS"
+}
+
 case $step in
 prepare)
   admin=${1:-}; everyday=${2:-}; ca=${3:-}; daily=${4:-}; emergency=${5:-}; logs=${6:-}
@@ -530,6 +550,14 @@ jobs-here-off)
   ok "this device no longer runs your jobs"
   report_then_baseline
   ;;
+swap-jobs)
+  everyday=${1:-}; ca=${2:-}; newfp=${3:-}; oldfp=${4:-}
+  user_ok "$everyday" && key_ok "$ca" && fp_ok "$newfp" && fp_ok "$oldfp" || die "arguments"
+  [ "$newfp" != "$oldfp" ] || die "a computer can't replace itself"
+  everyday_ok "$everyday"
+  swap_jobs "$everyday" "$ca" "$newfp" "$oldfp"
+  report_then_baseline
+  ;;
 stop-jobs)
   everyday=${1:-}; fp=${2:-}
   user_ok "$everyday" && fp_ok "$fp" || die "arguments"
@@ -538,5 +566,5 @@ stop-jobs)
   if [ "$gone" -gt 0 ]; then ok "jobs from computer $fp stopped on $everyday"; else ok "jobs from computer $fp were not allowed on $everyday"; fi
   report_then_baseline
   ;;
-*) die "unknown step (prepare | finalize | status | remove-key | accept | allow-jobs | stop-jobs | jobs-here | jobs-here-off)";;
+*) die "unknown step (prepare | finalize | status | remove-key | accept | allow-jobs | swap-jobs | stop-jobs | jobs-here | jobs-here-off)";;
 esac

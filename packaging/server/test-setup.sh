@@ -311,6 +311,37 @@ out=$(admin "sudo sh -s -- allow-jobs ev2 '$JCA' $JFP2" < "$B" 2>&1)
 podman exec "$CT" userdel -r ev2 >/dev/null 2>&1
 out=$(admin "sudo sh -s -- stop-jobs ev2 $JFP2" < "$B" 2>&1)
 expect "r1 F4: stop-jobs still takes the line off wv-jobs when the everyday account is gone" '[[ $out != *FAIL* ]] && ! podman exec "$CT" grep -q "wundervault-jobs-ca:$JFP2" /home/wv-jobs/.ssh/authorized_keys && podman exec "$CT" grep -q "wundervault-jobs-ca:$JFP" /home/wv-jobs/.ssh/authorized_keys'
+# ── SPEC-replace-a-computer: swap-jobs moves one computer's jobs line to another ─────────────
+ssh-keygen -q -t ed25519 -N '' -C jobsca3 -f "$W/jobsca3"; JCA3=$(cut -d' ' -f1,2 "$W/jobsca3.pub"); JFP3=NEWC-EFGH-JKMN-PQRS-TV03
+jcert3() { ssh-keygen -q -s "$W/jobsca3" -I "wv-job test" -n wv-job -V "-1m:+5m" -O clear "$W/run.pub"; }
+hasl() { podman exec "$CT" grep -q "wundervault-jobs-ca:$2" "/home/$1/.ssh/authorized_keys"; }
+out=$(admin "sudo sh -s -- swap-jobs wv-agent '$JCA3' $JFP $JFP" < "$B" 2>&1)
+expect "swap-jobs refuses a computer replacing itself" '[[ $out == *"can'"'"'t replace itself"* ]] && hasl wv-agent $JFP'
+out=$(admin "sudo sh -s -- swap-jobs wv-agent '$CA' $JFP3 $JFP" < "$B" 2>&1)
+expect "swap-jobs refuses the admin key as the new jobs key; old line kept" '[[ $out == *"FAIL that is the admin or emergency key"* ]] && hasl wv-agent $JFP && hasl wv-jobs $JFP && ! hasl wv-agent $JFP3'
+out=$(admin "sudo sh -s -- swap-jobs opc '$JCA3' $JFP3 $JFP" < "$B" 2>&1)
+expect "swap-jobs refuses the admin account" '[[ $out == *"FAIL that is the admin account"* ]] && hasl wv-jobs $JFP'
+out=$(admin "sudo sh -s -- swap-jobs wv-agent '$JCA3' $JFP3 'x;id'" < "$B" 2>&1)
+expect "swap-jobs refuses a bad old computer id" '[[ $out == "FAIL arguments" ]]'
+podman exec "$CT" sh -c 'mv /etc/wundervault/tasks/wv-jobs /etc/wundervault/tasks/real && ln -s real /etc/wundervault/tasks/wv-jobs'
+out=$(admin "sudo sh -s -- swap-jobs wv-agent '$JCA3' $JFP3 $JFP" < "$B" 2>&1)
+expect "swap-jobs: when the new line can't go in, the old one is not taken off" '[[ $out == *FAIL* ]] && hasl wv-agent $JFP && hasl wv-jobs $JFP && ! hasl wv-jobs $JFP3'
+podman exec "$CT" sh -c 'rm /etc/wundervault/tasks/wv-jobs && mv /etc/wundervault/tasks/real /etc/wundervault/tasks/wv-jobs'
+# Mutation check: a script that adds the new line but never takes the old one off must FAIL.
+grep -v '^  stop_jobs "\$everyday" "\$oldfp"$' "$B" > "$W/mutant.sh"
+expect "mutant really lacks the drop" '[[ $(grep -c "stop_jobs \"\$everyday\" \"\$oldfp\"" "$W/mutant.sh") == 0 && $(grep -c "stop_jobs \"\$everyday\" \"\$oldfp\"" "$B") == 1 ]]'
+out=$(admin "sudo sh -s -- swap-jobs wv-agent '$JCA3' $JFP3 $JFP" < "$W/mutant.sh" 2>&1)
+expect "an appending swap is caught by the read-back: FAIL, not PASS" '[[ $out == *"FAIL computer $JFP is still allowed on wv-jobs"* && $out != *"moved to computer"* ]]'
+out=$(admin "sudo sh -s -- swap-jobs wv-agent '$JCA3' $JFP3 $JFP" < "$B" 2>&1)
+expect "swap-jobs" '[[ $out == *"PASS jobs from computer $JFP moved to computer $JFP3 on wv-agent and wv-jobs"* && $out != *FAIL* ]]'
+expect "after swap-jobs: exactly one new line on each account, no old line anywhere" '[[ $(podman exec "$CT" grep -c "wundervault-jobs-ca:$JFP3" /home/wv-agent/.ssh/authorized_keys) == 1 && $(podman exec "$CT" grep -c "wundervault-jobs-ca:$JFP3" /home/wv-jobs/.ssh/authorized_keys) == 1 ]] && ! hasl wv-agent $JFP && ! hasl wv-jobs $JFP'
+jcert wv-job
+expect "after swap-jobs the old computer's job pass is refused" '! job "run-task hello 60" >/dev/null 2>&1 && ! jobw "run-task whoami 60" >/dev/null 2>&1'
+jcert3
+expect "...and the new computer's job pass gets in" '[[ $(job "run-task hello 60" 2>/dev/null) == hello* && $(jobw "run-task whoami 60" 2>/dev/null) == wv-jobs* ]]'
+expect "...the everyday key still works and its line is untouched" '[[ $(daily "id -un") == wv-agent && $(podman exec "$CT" grep -c wundervault-everyday /home/wv-agent/.ssh/authorized_keys) == 1 ]]'
+out=$(admin "sudo sh -s -- swap-jobs wv-agent '$JCA' $JFP $JFP3" < "$B" 2>&1)
+expect "swap-jobs back (for the stop-jobs checks below)" '[[ $out != *FAIL* ]] && hasl wv-agent $JFP && ! hasl wv-agent $JFP3 && ! hasl wv-jobs $JFP3'
 jcert wv-job
 out=$(admin "sudo sh -s -- stop-jobs wv-agent $JFP" < "$B" 2>&1)
 expect "stop-jobs" '[[ $out == *"PASS jobs from computer $JFP stopped on wv-agent"* && $out != *FAIL* ]]'

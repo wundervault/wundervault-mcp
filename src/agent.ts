@@ -897,7 +897,7 @@ class AgentDaemon {
               ? await runSetup(route.ops, order, script, records)
               : order.type === 'list-keys'
                 ? await runListKeys(route.ops, records.get(order.entry_id), order.destination)
-                : order.type === 'allow-jobs' || order.type === 'stop-jobs'
+                : order.type === 'allow-jobs' || order.type === 'stop-jobs' || order.type === 'swap-jobs'
                   ? await runJobsAccess(route.ops, order, script)
                   : await runRemoveOrAccept(route.ops, order, script);
           } catch (e) {

@@ -16,7 +16,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { normalizeSshTarget } from './ssh-pin.js';
 
-export const SERVER_ORDER_TYPES = ['setup', 'remove-key', 'accept', 'list-keys', 'allow-jobs', 'stop-jobs'] as const;
+export const SERVER_ORDER_TYPES = ['setup', 'remove-key', 'accept', 'list-keys', 'allow-jobs', 'stop-jobs', 'swap-jobs'] as const;
 export type ServerOrderType = typeof SERVER_ORDER_TYPES[number];
 
 interface Base { order_id: string; entry_id: string; destination: string }
@@ -28,7 +28,9 @@ export type ServerOrder =
   | Base & { type: 'list-keys' }
   // SPEC-computer-jobs §4: let one computer's jobs in on the everyday account, or shut them out.
   | Base & { type: 'allow-jobs'; everyday_user: string; jobs_ca: string; computer: string }
-  | Base & { type: 'stop-jobs'; everyday_user: string; computer: string };
+  | Base & { type: 'stop-jobs'; everyday_user: string; computer: string }
+  // SPEC-replace-a-computer: `computer`'s line goes in and `replaces`' line comes off, in one run.
+  | Base & { type: 'swap-jobs'; everyday_user: string; jobs_ca: string; computer: string; replaces: string };
 
 const ID = /^[A-Za-z0-9_-]{8,64}$/;
 const USER = /^[a-z_][a-z0-9_-]{0,31}$/;
@@ -44,6 +46,7 @@ const FIELDS: Record<ServerOrderType, string[]> = {
   'list-keys': [],
   'allow-jobs': ['everyday_user', 'jobs_ca', 'computer'],
   'stop-jobs': ['everyday_user', 'computer'],
+  'swap-jobs': ['everyday_user', 'jobs_ca', 'computer', 'replaces'],
 };
 
 function isoMs(v: unknown): number {
@@ -93,6 +96,15 @@ export function validateServerOrder(
     }
     return { ok: true, order: { ...base, type, everyday_user: o.everyday_user, everyday_entry_id: o.everyday_entry_id,
       everyday_pub: o.everyday_pub, emergency_pub: o.emergency_pub, logs: o.logs } };
+  }
+  if (type === 'swap-jobs') {
+    if (typeof o.everyday_user !== 'string' || !USER.test(o.everyday_user) || o.everyday_user === dest.user ||
+        o.everyday_user === 'root' || typeof o.computer !== 'string' || !COMPUTER_FP.test(o.computer) ||
+        typeof o.replaces !== 'string' || !COMPUTER_FP.test(o.replaces) || o.replaces === o.computer ||
+        typeof o.jobs_ca !== 'string' || !PUB.test(o.jobs_ca)) {
+      return { ok: false, reason: 'malformed' };
+    }
+    return { ok: true, order: { ...base, type, everyday_user: o.everyday_user, jobs_ca: o.jobs_ca, computer: o.computer, replaces: o.replaces } };
   }
   if (type === 'allow-jobs' || type === 'stop-jobs') {
     if (typeof o.everyday_user !== 'string' || !USER.test(o.everyday_user) || o.everyday_user === dest.user ||
@@ -275,13 +287,17 @@ export async function runRemoveOrAccept(ops: ServerRunner, o: Extract<ServerOrde
 }
 
 /** Allow or stop one computer's jobs on the everyday account (root, inside admin access). */
-export async function runJobsAccess(ops: ServerRunner, o: Extract<ServerOrder, { type: 'allow-jobs' | 'stop-jobs' }>, script: string):
+export async function runJobsAccess(ops: ServerRunner, o: Extract<ServerOrder, { type: 'allow-jobs' | 'stop-jobs' | 'swap-jobs' }>, script: string):
   Promise<{ ok: boolean; lines: string[] }> {
   const admin = canonicalDestination(o.destination)!.user;
   const sudo = admin === 'root' ? [] : ['sudo', '-n'];
-  const argv = o.type === 'allow-jobs' ? ['allow-jobs', o.everyday_user, o.jobs_ca, o.computer] : ['stop-jobs', o.everyday_user, o.computer];
+  const argv = o.type === 'allow-jobs' ? ['allow-jobs', o.everyday_user, o.jobs_ca, o.computer]
+    : o.type === 'swap-jobs' ? ['swap-jobs', o.everyday_user, o.jobs_ca, o.computer, o.replaces]
+      : ['stop-jobs', o.everyday_user, o.computer];
   const r = await ops.serverRun({ entryId: o.entry_id, destination: o.destination,
-    purpose: o.type === 'allow-jobs' ? `Allow jobs from computer ${o.computer}` : `Stop jobs from computer ${o.computer}`,
+    purpose: o.type === 'allow-jobs' ? `Allow jobs from computer ${o.computer}`
+      : o.type === 'swap-jobs' ? `Move jobs from computer ${o.replaces} to computer ${o.computer}`
+        : `Stop jobs from computer ${o.computer}`,
     argv: () => [...sudo, 'sh', '-s', '--', ...argv], input: script });
   if ('error' in r || r.exitCode !== 0) return { ok: false, lines: [...('error' in r ? [] : verdictLines(r.stdout)), failOf(r, o.type)] };
   return { ok: true, lines: verdictLines(r.stdout) };
