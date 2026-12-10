@@ -587,11 +587,18 @@ sshd_admits() {
   groups=$(id -nG "$u" 2>/dev/null)
   in_list() { # NAME PATTERNS...: NAME matches one pattern (user@host patterns: the user part)
     _n=$1; shift
-    for _p in "$@"; do _p=${_p%%@*}; case $_n in $_p) return 0;; esac; done; return 1
+    for _p in "$@"; do
+      case $_p in *@*) case $_n in ${_p%%@*}) HOSTRULE=1;; esac;; esac
+      _p=${_p%%@*}; case $_n in $_p) return 0;; esac
+    done; return 1
   }
+  HOSTRULE=
   any_group() { _l=$1; for _g in $groups; do set -f; set -- $_l; set +f; in_list "$_g" "$@" && return 0; done; return 1; }
   v() { printf '%s\n' "$conf" | awk -v k="$1" '$1 == k { $1 = ""; print }' | tr '\n' ' '; }
   du=$(v denyusers); dg=$(v denygroups); au=$(v allowusers); ag=$(v allowgroups)
+  # A deny rule with an address shuts wv-jobs out only from there: said below, not judged.
+  case " $du " in *"$u@"*) HOSTRULE=1;; esac
+  du=$(set -f; for _p in $du; do case $_p in *@*) ;; *) printf "%s " "$_p";; esac; done)
   set -f
   # shellcheck disable=SC2086
   if [ -n "${du# }" ] && in_list "$u" $du; then set +f; return 1; fi
@@ -602,12 +609,30 @@ sshd_admits() {
   if [ -n "${au# }" ] && ! in_list "$u" $au; then set +f; return 1; fi
   set +f
   if [ -n "${ag# }" ] && ! any_group "$ag"; then return 1; fi
+  # A rule naming wv-jobs with an address (review s1 r1 F2): which address the jobs come from is not
+  # known here, so it is said, not judged.
+  [ -n "$HOSTRULE" ] && echo "NOTE the SSH server lets $u in only from certain addresses; the computer running jobs must connect from one of them"
   return 0
 }
 jobs_account() {
-  if getent passwd "$JOBS" >/dev/null; then
-    # An existing one is checked, never changed (its keys and password are not ours to touch).
+  if ! getent passwd "$JOBS" >/dev/null; then
+    # An empty skeleton (review s1 r1 F1): nothing from /etc/skel, which could hold someone's keys.
+    sk=$(mktemp -d "$STATE/.skel.XXXXXX")
+    useradd -m -k "$sk" -s /bin/sh -c "Wundervault jobs (agents can't sign in)" "$JOBS" || { rmdir "$sk"; die "could not make the account $JOBS"; }
+    rmdir "$sk"
+    ok "made the jobs account $JOBS (no password, no admin groups)"
+  fi
+  # Made just now or there before: the same checks either way, and an existing one is never changed
+  # (its keys and password are not ours to touch).
+  {
     [ "$(id -u "$JOBS")" != 0 ] || die "$JOBS has user id 0; refusing"
+    # Its own user id (review s1 r1 B2): an account sharing it could read everything it can.
+    [ "$(getent passwd | awk -F: -v u="$(id -u "$JOBS")" '$3 == u' | wc -l | tr -d ' ')" = 1 ] \
+      || die "another account has the same user id as $JOBS; refusing"
+    # A shell sshd can run the dispatcher with (review s1 r1 B1; a nologin shell stops it).
+    jsh=$(getent passwd "$JOBS" | cut -d: -f7)
+    case $jsh in */nologin|*/false|'') die "$JOBS's shell ($jsh) can't run jobs; it needs /bin/sh";; esac
+    [ -x "$jsh" ] || die "$JOBS's shell ($jsh) does not exist"
     [ -f "$STATE/admin_user" ] && [ "$(cat "$STATE/admin_user")" = "$JOBS" ] && die "$JOBS is the admin account; refusing"
     for g in sudo wheel docker adm root lxd libvirt; do
       if id -nG "$JOBS" | tr ' ' '\n' | grep -qx "$g"; then die "$JOBS is in group $g; the jobs account must have no admin groups"; fi
@@ -617,10 +642,7 @@ jobs_account() {
     w=$(work); ak_take "$JOBS" "$(ak_file "$JOBS")" "$w" || { rm -f "$w"; die "could not read $JOBS's keys"; }
     jobs_lines_only "$w" || { rm -f "$w"; die "$JOBS has sign-in keys that are not Wundervault job lines; remove them first"; }
     rm -f "$w"
-  else
-    useradd -m -s /bin/sh -c "Wundervault jobs (agents can't sign in)" "$JOBS" || die "could not make the account $JOBS"
-    ok "made the jobs account $JOBS (no password, no admin groups)"
-  fi
+  }
   jhome=$(home_of "$JOBS"); [ -d "$jhome" ] && [ ! -L "$jhome" ] || die "$JOBS has no home folder"
   [ "$(stat -c %u -- "$jhome")" = "$(id -u "$JOBS")" ] || die "$JOBS's home belongs to someone else"
   chmod 700 "$jhome"
@@ -628,6 +650,9 @@ jobs_account() {
     || die "could not make ~/wv-export, ~/wv-import and ~/wv-work for $JOBS"
   safe_ancestors /etc/wundervault || die "/etc/wundervault can be changed by someone other than root; refusing"
   install -d -o root -g root -m 755 /etc/wundervault /etc/wundervault/tasks "$TASKS"
+  # install -d follows a link already there (review s1 r1 F3): the whole path must be root's own folders.
+  safe_ancestors "$TASKS" && [ ! -L /etc/wundervault/tasks ] && [ ! -L "$TASKS" ] \
+    || die "$TASKS is a link or can be changed by someone other than root; refusing"
   ok "the jobs account $JOBS is ready: its tasks live in $TASKS (root only can change them)"
   sshd_admits "$JOBS" || die "the SSH server's AllowUsers/AllowGroups/DenyUsers/DenyGroups keep $JOBS out; add it there, then run this again"
 }
@@ -848,7 +873,7 @@ jobs-here-off)
 stop-jobs)
   everyday=${1:-}; fp=${2:-}
   user_ok "$everyday" && fp_ok "$fp" || die "arguments"
-  getent passwd "$everyday" >/dev/null || die "no such account"
+  # The everyday account may be gone (review s1 r1 F4): the line on wv-jobs is still taken off.
   stop_jobs "$everyday" "$fp"
   if [ "$gone" -gt 0 ]; then ok "jobs from computer $fp stopped on $everyday"; else ok "jobs from computer $fp were not allowed on $everyday"; fi
   report_then_baseline

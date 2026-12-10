@@ -185,23 +185,28 @@ export async function turnOnJobsHere(d: JobsHereDeps): Promise<{ ok: boolean; li
   const hostKey = keys.find((k) => k.startsWith('ssh-ed25519 ')) ?? keys[0];
   const drop = (why: string) => undo(here.account, `set up, but the test login failed (${why})`);
   if (!hostKey) return drop("this device's SSH server has no host key in /etc/ssh");
-  const probe = 'wv-selftest-' + crypto.randomBytes(4).toString('hex');
-  let t: Awaited<ReturnType<PassRun>>;
-  // Anything thrown while starting the test (a full disk, no temp folder) is a failed proof too, never
-  // a setup left advertised (review d18 r1 F3).
-  try {
-    t = await (d.pass ?? runPassHere)({ ca: d.ca, account: here.account, port: here.port, hostKey,
-      argv: ['run-task', probe, '30'], tmpRoot: d.tmpRoot ?? os.tmpdir() });
-  } catch (e) {
-    t = { error: (e instanceof Error ? e.message : String(e)).split('\n')[0]!.slice(0, 200) };
+  // Both accounts are proved (review s1 r1 B1): new jobs default to the jobs account, so a pass must get
+  // in there too.
+  for (const account of [here.account, JOBS_ACCOUNT]) {
+    const probe = 'wv-selftest-' + crypto.randomBytes(4).toString('hex');
+    let t: Awaited<ReturnType<PassRun>>;
+    // Anything thrown while starting the test (a full disk, no temp folder) is a failed proof too, never
+    // a setup left advertised (review d18 r1 F3).
+    try {
+      t = await (d.pass ?? runPassHere)({ ca: d.ca, account, port: here.port, hostKey,
+        argv: ['run-task', probe, '30'], tmpRoot: d.tmpRoot ?? os.tmpdir() });
+    } catch (e) {
+      t = { error: (e instanceof Error ? e.message : String(e)).split('\n')[0]!.slice(0, 200) };
+    }
+    const as = account === here.account ? '' : ` as ${account}`;
+    if ('error' in t) return drop(t.error + as);
+    // The dispatcher's own refusal is the proof that sshd let the pass in and ran only the dispatcher.
+    if (t.exitCode !== 66 || !/^wv-job: no such task$/m.test(t.stderr)) {
+      const said = (t.stderr.trim().split('\n').pop() ?? '').slice(0, 160);
+      return drop((said ? `${said} (exit ${t.exitCode})` : `exit ${t.exitCode}`) + as);
+    }
   }
-  if ('error' in t) return drop(t.error);
-  // The dispatcher's own refusal is the proof that sshd let the pass in and ran only the dispatcher.
-  if (t.exitCode !== 66 || !/^wv-job: no such task$/m.test(t.stderr)) {
-    const said = (t.stderr.trim().split('\n').pop() ?? '').slice(0, 160);
-    return drop(said ? `${said} (exit ${t.exitCode})` : `exit ${t.exitCode}`);
-  }
-  return { ok: true, lines: [...lines, 'PASS a test job pass got in and reached only the job runner'], account: here.account };
+  return { ok: true, lines: [...lines, 'PASS a test job pass got in, on both accounts, and reached only the job runner'], account: here.account };
 }
 
 export async function turnOffJobsHere(d: Pick<JobsHereDeps, 'script' | 'fingerprint' | 'run' | 'read'>): Promise<{ ok: boolean; lines: string[] }> {

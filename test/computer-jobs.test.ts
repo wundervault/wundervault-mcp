@@ -380,12 +380,11 @@ const ct = process.env.WV_CJOBS_CONTAINER ?? 'wv-admin-test';
 
     const byId = new Map(posted.map(([id, r]) => [id, r]));
     const f = byId.get(fetchJob.job.job_id)!; const t = byId.get(taskJob.job.job_id)!;
-    expect(f.ok).toBe(true);
-    expect(f.bytes).toBe(300000);
+    expect(f).toMatchObject({ ok: true, bytes: 300000 });
     const kept = fs.readdirSync(path.join(out, fetchJob.job.job_id)).filter((n) => n.endsWith('.file'));
     expect(kept.length).toBe(1);
     expect(crypto.createHash('sha256').update(fs.readFileSync(path.join(out, fetchJob.job.job_id, kept[0]!))).digest('hex')).toBe(want);
-    expect(t.ok).toBe(true);
+    expect(t).toMatchObject({ ok: true });
     const text = fs.readdirSync(path.join(out, taskJob.job.job_id)).filter((n) => n.endsWith('.out'));
     expect(fs.readFileSync(path.join(out, taskJob.job.job_id, text[0]!), 'utf8')).toBe('model-fetch ran in /home/wv-agent/wv-tasks/model-fetch.work\n');
     // Nothing is left behind: no socket folders, no key files.

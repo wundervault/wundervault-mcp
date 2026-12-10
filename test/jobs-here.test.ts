@@ -38,15 +38,28 @@ describe('turnOnJobsHere (checks 1, 4, 6)', () => {
     args[0] === 'jobs-here' ? { code: 0, stdout: 'PASS made the account wv-agent\nPASS this device runs your jobs as wv-agent\n' } : { code: 0, stdout: 'PASS removed\n' };
 
   it('sends the step with this device\'s jobs key line and fingerprint, then proves it with a pass', async () => {
-    const k = ca(); const calls: string[][] = []; let passArgv: string[] = [];
+    const k = ca(); const calls: string[][] = []; let passArgv: string[] = []; const accounts: string[] = [];
     const r = await turnOnJobsHere({ script: 'S', fingerprint: FP, ca: k,
       run: async (a, s) => { calls.push(a); expect(s).toBe('S'); return okScript(a, s); },
       read: () => HERE, hostKeys: () => [HOST_KEY],
-      pass: async (o) => { passArgv = o.argv; expect(o.hostKey).toBe(HOST_KEY); expect(o.account).toBe('wv-agent');
+      pass: async (o) => { passArgv = o.argv; expect(o.hostKey).toBe(HOST_KEY); accounts.push(o.account);
         return { exitCode: 66, stdout: '', stderr: 'wv-job: no such task\n' }; } });
     expect(r.ok).toBe(true);
+    expect(accounts).toEqual(['wv-agent', 'wv-jobs']);   // §1 r1 B1: both accounts proved
     expect(calls).toEqual([['jobs-here', 'wv-agent', jobsCaLine(k), FP]]);
     expect(passArgv[0]).toBe('run-task'); expect(passArgv[1]).toMatch(/^wv-selftest-[0-9a-f]{8}$/); expect(passArgv[2]).toBe('30');
+  });
+
+  it('a pass refused on wv-jobs alone undoes the whole grant (§1 r1 B1)', async () => {
+    const calls: string[][] = [];
+    const r = await turnOnJobsHere({ script: 'S', fingerprint: FP, ca: ca(),
+      run: async (a, s) => { calls.push(a); return okScript(a, s); },
+      read: () => HERE, hostKeys: () => [HOST_KEY],
+      pass: async (o) => o.account === 'wv-jobs' ? { exitCode: 255, stdout: '', stderr: 'Permission denied (publickey)' }
+        : { exitCode: 66, stdout: '', stderr: 'wv-job: no such task\n' } });
+    expect(r.ok).toBe(false);
+    expect(r.lines.at(-1)).toMatch(/as wv-jobs.*so it was undone$/);
+    expect(calls.at(-1)).toEqual(['jobs-here-off', 'wv-agent', FP]);
   });
 
   it('a FAIL from the script stops before any test login, and undoes whatever went in (r2 F1)', async () => {

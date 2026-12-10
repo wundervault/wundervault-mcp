@@ -289,6 +289,16 @@ podman exec "$CT" sh -c 'mkdir -p /home/wv-jobs/wv-export/site && echo secret-co
 expect "check 6: fetch-file brings back from wv-jobs's own ~/wv-export" '[[ $(jobw "fetch-file site 60" 2>/dev/null) == secret-copy ]]'
 expect "check 4: a job pass as wv-jobs runs nothing but the dispatcher" '[[ $(jobw "id" 2>&1) != *uid=* ]] && ! jobw "sh -c id" 2>/dev/null | grep -q uid='
 expect "check 4: the everyday key cannot sign in as wv-jobs" '! ssh "${O[@]}" -i "$W/daily" wv-jobs@127.0.0.1 true >/dev/null 2>&1'
+podman exec "$CT" sh -c 'mv /etc/wundervault/tasks/wv-jobs /etc/wundervault/tasks/real && ln -s real /etc/wundervault/tasks/wv-jobs'
+out=$(admin "sudo sh -s -- allow-jobs wv-agent '$JCA' $JFP" < "$B" 2>&1)
+expect "r1 F3: allow-jobs refuses a linked tasks folder" '[[ $out == *"/etc/wundervault/tasks/wv-jobs is a link"* ]]'
+podman exec "$CT" sh -c 'rm /etc/wundervault/tasks/wv-jobs && mv /etc/wundervault/tasks/real /etc/wundervault/tasks/wv-jobs'
+JFP2=WXYZ-EFGH-JKMN-PQRS-TV02
+podman exec "$CT" useradd -m -s /bin/sh ev2 >/dev/null
+out=$(admin "sudo sh -s -- allow-jobs ev2 '$JCA' $JFP2" < "$B" 2>&1)
+podman exec "$CT" userdel -r ev2 >/dev/null 2>&1
+out=$(admin "sudo sh -s -- stop-jobs ev2 $JFP2" < "$B" 2>&1)
+expect "r1 F4: stop-jobs still takes the line off wv-jobs when the everyday account is gone" '[[ $out != *FAIL* ]] && ! podman exec "$CT" grep -q "wundervault-jobs-ca:$JFP2" /home/wv-jobs/.ssh/authorized_keys && podman exec "$CT" grep -q "wundervault-jobs-ca:$JFP" /home/wv-jobs/.ssh/authorized_keys'
 jcert wv-job
 out=$(admin "sudo sh -s -- stop-jobs wv-agent $JFP" < "$B" 2>&1)
 expect "stop-jobs" '[[ $out == *"PASS jobs from computer $JFP stopped on wv-agent"* && $out != *FAIL* ]]'
@@ -315,11 +325,14 @@ out=$(here jobs-here root "$JCA" $JFP); expect "jobs-here refuses root" '[[ $out
 out=$(here jobs-here wv-agent "$JCA" 'x;id'); expect "jobs-here refuses a bad device id" '[[ $out == "FAIL arguments" ]]'
 out=$(here jobs-here 'Bad!' "$JCA" $JFP); expect "jobs-here refuses a bad account name" '[[ $out == "FAIL arguments" ]]'
 out=$(here jobs-here wv-agent 'ssh-rsa AAAA' $JFP); expect "jobs-here refuses a key that is not ed25519" '[[ $out == "FAIL arguments" ]]'
+podman exec "$CT2" sh -c 'mkdir -p /etc/skel/.ssh && echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl skel" > /etc/skel/.ssh/authorized_keys'
 podman exec "$CT2" sh -c 'useradd -m -s /bin/sh -G '"$ADMG"' sudoer1 && echo sudoer1:pw1234567 | chpasswd' >/dev/null
 shadow_before=$(podman exec "$CT2" grep '^sudoer1:' /etc/shadow)
 out=$(here jobs-here sudoer1 "$JCA" $JFP); expect "jobs-here refuses an existing account with admin rights (check 4)" '[[ $out == *"in group $ADMG"* ]] && ! podman exec "$CT2" grep -qs wundervault-jobs-ca /home/sudoer1/.ssh/authorized_keys'
 expect "...and leaves that account's password exactly as it was (r1 F1)" '[[ $(podman exec "$CT2" grep "^sudoer1:" /etc/shadow) == "$shadow_before" ]]'
 expect "...and leaves no record" '! podman exec "$CT2" test -e /etc/wundervault/jobs-here'
+expect "r1 F1: a new wv-jobs gets nothing from /etc/skel (no inherited key)" '! podman exec "$CT2" grep -qs skel /home/wv-jobs/.ssh/authorized_keys'
+podman exec "$CT2" rm -rf /etc/skel/.ssh
 # (wv-jobs may exist already: the refusals above run jobs-here, which makes it first.)
 podman exec "$CT2" sh -c '{ id wv-jobs || useradd -m -s /bin/sh wv-jobs; } && mkdir -p /home/wv-jobs/.ssh && echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl planted" > /home/wv-jobs/.ssh/authorized_keys && chown -R wv-jobs /home/wv-jobs/.ssh' >/dev/null
 out=$(here jobs-here wv-agent "$JCA" $JFP)
@@ -329,10 +342,20 @@ out=$(here jobs-here wv-agent "$JCA" $JFP); expect "check 3: an existing wv-jobs
 podman exec "$CT2" sh -c 'passwd -l wv-jobs >/dev/null; usermod -aG '"$ADMG"' wv-jobs'
 out=$(here jobs-here wv-agent "$JCA" $JFP); expect "check 3: an existing wv-jobs with admin rights is refused" '[[ $out == *"wv-jobs is in group $ADMG"* ]]'
 podman exec "$CT2" sh -c 'userdel -r wv-jobs' >/dev/null 2>&1
+podman exec "$CT2" sh -c 'useradd -m -o -u "$(id -u sudoer1)" -s /bin/sh wv-jobs' >/dev/null 2>&1
+out=$(here jobs-here wv-agent "$JCA" $JFP); expect "r1 B2: a wv-jobs sharing another account's user id is refused" '[[ $out == *"same user id as wv-jobs"* ]]'
+podman exec "$CT2" sh -c 'userdel -r wv-jobs; useradd -m -s /usr/sbin/nologin wv-jobs' >/dev/null 2>&1
+out=$(here jobs-here wv-agent "$JCA" $JFP); expect "r1 B1: a wv-jobs whose shell can't run jobs is refused" '[[ $out == *"can'"'"'t run jobs; it needs /bin/sh"* ]]'
+podman exec "$CT2" sh -c 'userdel -r wv-jobs' >/dev/null 2>&1
 podman exec "$CT2" sh -c 'cp /etc/ssh/sshd_config /root/sshd_config.allow; echo "AllowUsers wv-agent opc" >> /etc/ssh/sshd_config; kill -HUP 1'; sleep 1
 out=$(here jobs-here wv-agent "$JCA" $JFP)
 expect "check 9: AllowUsers without wv-jobs: FAIL naming it, nothing reported done" '[[ $out == *"keep wv-jobs out"* && $out != *"runs your jobs"* ]] && ! podman exec "$CT2" test -e /etc/wundervault/jobs-here'
 podman exec "$CT2" sh -c 'cp /root/sshd_config.allow /etc/ssh/sshd_config; kill -HUP 1'; sleep 1
+podman exec "$CT2" sh -c 'echo "AllowUsers wv-agent opc wv-jobs@10.0.0.*" >> /etc/ssh/sshd_config; kill -HUP 1'; sleep 1
+out=$(here jobs-here wv-agent "$JCA" $JFP)
+expect "r1 F2: a rule naming wv-jobs with an address is said (NOTE), not judged" '[[ $out == *"NOTE the SSH server lets wv-jobs in only from certain addresses"* && $out != *"keep wv-jobs out"* ]]'
+here jobs-here-off wv-agent $JFP >/dev/null
+podman exec "$CT2" sh -c 'cp /root/sshd_config.allow /etc/ssh/sshd_config; kill -HUP 1; userdel -r wv-agent' >/dev/null 2>&1; sleep 1
 out=$(here jobs-here wv-agent "$JCA" $JFP)
 expect "jobs-here on a fresh device (check 1)" '[[ $out == *"PASS made the account wv-agent"* && $out == *"PASS this device runs your jobs as wv-agent"* && $out != *FAIL* ]]'
 expect "...the account: password locked, no admin groups" '[[ $(podman exec "$CT2" passwd -S wv-agent | cut -d" " -f2) =~ ^(L|LK)$ && $(podman exec "$CT2" id -nG wv-agent) == wv-agent ]]'
