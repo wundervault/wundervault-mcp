@@ -1302,7 +1302,7 @@ export class BrokerOps {
       });
       if (!refused || refused.code !== 'WAITING') this.pendingSends.delete(waitKey);
       if (!refused && ids.length && !bundleId) {
-        return err('Refused: the approval for the "Ask me first" secrets could not be used. Nothing was sent.', 'BAD_APPROVAL');
+        return err('Refused: the approval for the "Ask every time" secrets could not be used. Nothing was sent.', 'BAD_APPROVAL');
       }
       if (refused) {
         this.record({ kind: 'call', outcome: 'refused', agent: this.agentName, entry_id: using, reason: purpose,
