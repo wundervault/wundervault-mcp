@@ -425,3 +425,87 @@ describe('room for collected copies (owner 12-10)', () => {
     expect(jobRoomGb('/x', () => { throw new Error('EACCES'); })).toBeNull();
   });
 });
+
+describe('stand-in keys in a job (SPEC-stand-in-keys)', () => {
+  const SELF = { id: 'srv1', user: 'wv-jobs', host: '127.0.0.1', port: 22, host_key: HOST_KEY };
+  const SI = (over: Record<string, unknown> = {}) => ({ profile: 'lse', entry_id: 'ent_' + crypto.randomBytes(6).toString('hex'), name: 'LSE key 2', generation: 3, value: 'lse_real_key_0123456789', ...over });
+  const order = (standins: unknown, over: Record<string, unknown> = {}) =>
+    sealed({ recipe: 'run-task', arg: 'lse-flow', file: undefined, server: SELF, standins, ...over });
+
+  it('a run-task on this device with 1-4 stand-ins: kept, and the dispatcher word is run-task-keys', () => {
+    const r = validateComputerJobOrder(order([SI(), SI({ name: 'LSE key 3' })]), FP, Date.now());
+    if (!r.ok) throw new Error(r.reason);
+    expect(r.job.argv[0]).toBe('run-task-keys');
+    expect(r.job.computer!.standins).toHaveLength(2);
+    // The store re-checks it on every read.
+    expect(validateStoredComputerJob(JSON.parse(JSON.stringify(r.job)), FP, Date.now()).ok).toBe(true);
+  });
+  it.each([
+    ['another server', order([SI()], { server: { ...SELF, host: 'backup.example.com' } })],
+    ['a file job', order([SI()], { recipe: 'fetch-file', arg: 'backups', file: { max_bytes: 1000, keep: 1 } })],
+    ['no stand-ins', order([])],
+    ['five', order([SI(), SI(), SI(), SI(), SI()])],
+    ['the same entry twice', (() => { const a = SI(); return order([a, { ...a }]); })()],
+    ['an unknown profile', order([SI({ profile: 'stripe' })])],
+    ['an extra field', order([{ ...SI(), url: 'https://evil' }])],
+    ['a missing value', order([(() => { const x: Record<string, unknown> = SI(); delete x.value; return x; })()])],
+    ['a value with a newline', order([SI({ value: 'a\nb' })])],
+    ['generation 0', order([SI({ generation: 0 })])],
+    ['not a list', order(SI())],
+  ])('refuses %s', (_name, o) => {
+    expect(validateComputerJobOrder(o, FP, Date.now()).ok).toBe(false);
+  });
+  it('a stored job with stand-ins removed, or with the word changed, is refused when read back', () => {
+    const r = validateComputerJobOrder(order([SI()]), FP, Date.now());
+    if (!r.ok) throw new Error(r.reason);
+    const noKeys = JSON.parse(JSON.stringify(r.job)); delete noKeys.computer.standins;
+    expect(validateStoredComputerJob(noKeys, FP, Date.now()).ok).toBe(false);
+    const plain = JSON.parse(JSON.stringify(r.job)); plain.argv[0] = 'run-task';
+    expect(validateStoredComputerJob(plain, FP, Date.now()).ok).toBe(false);
+  });
+  it('each run: the task gets one line with a live stand-in; the gate swaps in the real key; it is gone after', async () => {
+    const store = new JobStore(path.join(tmp(), 'cj.json'), validateStoredComputerJob);
+    const r = validateComputerJobOrder(order([SI()]), FP, Date.now());
+    if (!r.ok) throw new Error(r.reason);
+    store.apply(r.job, COMPUTER_ROUTE_ID, new Date());
+    const sent: Array<{ host: string; headers: Record<string, string> }> = [];
+    const http = await import('node:http');
+    const upstream = async (u: { host: string; headers: Record<string, string> }) => {
+      sent.push(u);
+      const srv = http.createServer((_q, s) => { s.writeHead(200, { 'content-type': 'application/json' }); s.end('[]'); });
+      await new Promise<void>((ok) => srv.listen(0, '127.0.0.1', ok));
+      return await new Promise<import('node:http').IncomingMessage>((ok) => http.get({ host: '127.0.0.1', port: (srv.address() as { port: number }).port }, (res) => { res.on('close', () => srv.close()); ok(res); }));
+    };
+    let line = ''; let port = 0; let during = 0;
+    const runner = passRunner(store, {
+      ca: () => loadOrCreateJobsCa(tmp()), upstream: upstream as never,
+      local: () => ({ here: { account: 'wv-agent', port: 22 }, own: [HOST_KEY] }),
+      run: async (o) => {
+        line = o.input ?? '';
+        const m = /^WV1 lse (\d+) (wvsk_[A-Za-z0-9_-]{43})\n$/.exec(line);
+        if (!m) return { exitCode: 1, stdout: '', stderr: 'no line' };
+        port = Number(m[1]);
+        during = await new Promise<number>((ok) => http.get({ host: '127.0.0.1', port, path: '/vault/usage', headers: { 'x-api-key': m[2] } }, (res) => { res.resume(); res.on('end', () => ok(res.statusCode!)); }));
+        return { exitCode: 0, stdout: 'done', stderr: '' };
+      },
+    });
+    const res = await runner.serverRun({ entryId: r.job.job_id, destination: r.job.destination, purpose: 'x', argv: () => [...r.job.argv] });
+    expect(during).toBe(200);
+    expect(sent[0]!.headers['x-api-key']).toBe('lse_real_key_0123456789');
+    expect(line).not.toContain('lse_real_key');
+    expect('stderr' in res && res.stderr).toContain('stand-in keys: vault/usage 1');
+    await expect(new Promise((ok, no) => { const q = http.get({ host: '127.0.0.1', port, path: '/vault/usage' }, ok); q.on('error', no); })).rejects.toThrow();
+  });
+  it('a stand-in job whose destination is no longer this device is refused before anything starts', async () => {
+    const store = new JobStore(path.join(tmp(), 'cj.json'), validateStoredComputerJob);
+    const r = validateComputerJobOrder(order([SI()]), FP, Date.now());
+    if (!r.ok) throw new Error(r.reason);
+    store.apply(r.job, COMPUTER_ROUTE_ID, new Date());
+    let ran = false;
+    const runner = passRunner(store, { ca: () => loadOrCreateJobsCa(tmp()),
+      local: () => ({ here: null, own: [] }), run: async () => { ran = true; return { exitCode: 0, stdout: '', stderr: '' }; } });
+    const res = await runner.serverRun({ entryId: r.job.job_id, destination: r.job.destination, purpose: 'x', argv: () => [...r.job.argv] });
+    expect('error' in res).toBe(true);
+    expect(ran).toBe(false);
+  });
+});

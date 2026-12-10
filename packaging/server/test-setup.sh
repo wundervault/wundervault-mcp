@@ -263,6 +263,27 @@ out=$(job "run-task hello 60" 2>&1); out2=$(job "run-task leaver 60" 2>&1); rc=$
 expect "a task that leaves something running does not keep its lock (r1 B1)" '[[ $rc == 0 && $out2 == *left* ]]'
 podman exec "$CT" pkill -u wv-agent sleep >/dev/null 2>&1
 jcert wv-admin
+# --- stand-in keys (SPEC-stand-in-keys): run-task-keys reads ONE line from stdin -----------------------------
+SK1=wvsk_$(printf 'A%.0s' $(seq 43)); SK2=wvsk_$(printf 'b%.0s' $(seq 42))-
+out=$(printf 'WV1 lse 4567 %s\n' "$SK1" | job "run-task-keys hello 60" 2>/dev/null)
+expect "run-task-keys: the task gets the stand-in address and key" '[[ $out == *"LSE_API_KEY=$SK1"* && $out == *"LSE_DATA_URL=http://127.0.0.1:4567"* && $out == *"LSE_VAULT_URL=http://127.0.0.1:4567/vault"* && $out == *"WV_STANDIN_URL=http://127.0.0.1:4567"* && $out != *LSE_API_KEY_2* ]]'
+out=$(printf 'WV1 lse 4567 %s %s\n' "$SK1" "$SK2" | job "run-task-keys hello 60" 2>/dev/null)
+expect "run-task-keys: a second stand-in is LSE_API_KEY_2" '[[ $out == *"LSE_API_KEY=$SK1"* && $out == *"LSE_API_KEY_2=$SK2"* ]]'
+daily 'printf "#!/bin/sh\nsleep 1\nps -eo args= > /tmp/wv-ps-\$\$\ngrep -c -F -- \"\$LSE_API_KEY\" /tmp/wv-ps-\$\$\nrm -f /tmp/wv-ps-\$\$\nhead -c 5 | wc -c\n" > ~/wv-tasks/pscheck && chmod 700 ~/wv-tasks/pscheck'
+out=$(printf 'WV1 lse 4567 %s\n' "$SK1" | job "run-task-keys pscheck 60" 2>/dev/null)
+expect "run-task-keys: the stand-in is in no process's arguments while the task runs; the task's stdin is empty" '[[ $(echo "$out" | sed -n 1p) == 0 && $(echo "$out" | sed -n 2p) == 0 ]]'
+daily 'printf "#!/bin/sh\necho RAN\n" > ~/wv-tasks/marker && chmod 700 ~/wv-tasks/marker'
+for badline in "" "WV1 lse 4567" "WV2 lse 4567 $SK1" "WV1 other 4567 $SK1" "WV1 lse 80 $SK1" "WV1 lse 99999 $SK1" \
+    "WV1 lse 4567 wvsk_short" "WV1 lse 4567  $SK1" "WV1 lse 4567 $SK1 $SK1 $SK1 $SK1 $SK1" "WV1 lse 4567 $SK1;id" \
+    "WV1 lse 4567 $SK1
+WV1 lse 4567 $SK1"; do
+  out=$(printf '%s\n' "$badline" | job "run-task-keys marker 60" 2>&1); rc=$?
+  expect "run-task-keys refuses line '$(printf '%s' "$badline" | head -c 40 | tr '\n' '|')': exit 65, task not run" '[[ $rc == 65 && $out != *RAN* && $out == *"bad stand-in keys"* || $rc == 65 && $out == *"no stand-in keys"* && $out != *RAN* ]]'
+done
+out=$(job "run-task-keys marker 60" </dev/null 2>&1); rc=$?
+expect "run-task-keys with nothing on stdin: exit 65, task not run" '[[ $rc == 65 && $out != *RAN* ]]'
+out=$(printf 'WV1 lse 4567 %s\n' "$SK1" | job "run-task hello 60" 2>/dev/null)
+expect "plain run-task ignores stdin and gets no stand-in variables" '[[ $out == hello* && $out != *LSE_* && $out != *WV_STANDIN* ]]'
 expect "a jobs-key certificate for wv-admin is refused on the everyday account" '! job "run-task hello 60" >/dev/null 2>&1'
 expect "...and on the admin account" '! ssh "${O[@]}" -i "$W/run" -o CertificateFile="$W/run-cert.pub" opc@127.0.0.1 true >/dev/null 2>&1'
 jcert wv-job

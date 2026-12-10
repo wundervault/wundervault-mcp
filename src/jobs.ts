@@ -43,7 +43,12 @@ export interface ComputerJobFields {
   server_id: string;
   host_key: string;
   reply_key: string;
+  /** SPEC-stand-in-keys: keys the task uses through stand-ins. `value` never leaves this device. */
+  standins?: StandinRef[];
 }
+
+/** One approved key for a task: the profile it may be used with, and the value the owner sealed here. */
+export interface StandinRef { profile: string; entry_id: string; name: string; generation: number; value: string }
 
 /** Checks a definition: the sealed order on apply, the stored copy on every read. */
 export type JobValidator = (o: unknown, fingerprint: string, nowMs: number) =>

@@ -18,14 +18,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { JobStore, type JobDefinition, type JobRoute, type JobRun, type JobStatus, type JobValidator,
-  validJobFile, diskReserve, diskSpace, type StoredJob } from './jobs.js';
+  validJobFile, diskReserve, diskSpace, type StoredJob, type StandinRef } from './jobs.js';
 import { canonicalDestination, type ServerRunner } from './server-setup.js';
 import { systemRoot } from './paths.js';
 import { periodMs, validateSchedule } from './schedule.js';
 import { runSshWithAgent, startAgent, type LoadedIdentity } from './ssh-agent.js';
 import { jobCertificate } from './ssh-cert.js';
 import { isSshHostKey, knownHostsLine, normalizeSshTarget } from './ssh-pin.js';
-import { JOBS_ACCOUNT, loopbackGuard, ownHostKeys, readJobsHere, type JobsHere } from './jobs-here.js';
+import { JOBS_ACCOUNT, isLoopback, loopbackGuard, ownHostKeys, readJobsHere, type JobsHere } from './jobs-here.js';
+import { MAX_STANDINS, PROFILES, dispatcherLine, startGate, type Gate, type Upstream } from './standin.js';
 export { JOBS_ACCOUNT };
 
 export const COMPUTER_ROUTE_ID = 'computer-jobs';
@@ -206,6 +207,26 @@ function isoMs(v: unknown): number {
     ? Date.parse(v) : NaN;
 }
 
+const STANDIN_KEYS = ['profile', 'entry_id', 'name', 'generation', 'value'];
+const STANDIN_NAME = /^[^\u0000-\u001f\u007f]{1,80}$/;
+
+/** 1-4 stand-ins, distinct entries, a known profile, a printable value; null when anything is off. */
+export function validStandins(v: unknown): StandinRef[] | null {
+  if (!Array.isArray(v) || v.length < 1 || v.length > MAX_STANDINS) return null;
+  const out: StandinRef[] = [];
+  for (const x of v) {
+    if (!record(x) || !exact(x, STANDIN_KEYS) || typeof x.profile !== 'string' || !Object.hasOwn(PROFILES, x.profile) ||
+        typeof x.entry_id !== 'string' || !ID.test(x.entry_id) || typeof x.name !== 'string' || !STANDIN_NAME.test(x.name) ||
+        !Number.isInteger(x.generation) || (x.generation as number) < 1 || (x.generation as number) > 1e9 ||
+        typeof x.value !== 'string' || x.value.length < 1 || x.value.length > 4096 || /[\u0000-\u001f\u007f]/.test(x.value)) {
+      return null;
+    }
+    if (out.some((y) => y.entry_id === x.entry_id) || out.some((y) => y.profile !== x.profile)) return null;
+    out.push({ profile: x.profile, entry_id: x.entry_id, name: x.name, generation: x.generation as number, value: x.value });
+  }
+  return out;
+}
+
 const SEALED_KEYS = ['v', 'type', 'broker', 'order_id', 'issued_at', 'expires_at', 'job_id', 'version', 'name',
   'recipe', 'arg', 'server', 'schedule', 'timeout_s', 'reply_key'];
 
@@ -216,7 +237,8 @@ const SEALED_KEYS = ['v', 'type', 'broker', 'order_id', 'issued_at', 'expires_at
  */
 export function validateComputerJobOrder(o: unknown, fingerprint: string, nowMs: number):
   { ok: true; job: JobDefinition } | { ok: false; reason: string } {
-  if (!record(o) || !(exact(o, SEALED_KEYS) || exact(o, [...SEALED_KEYS, 'file'])) || o.v !== 1 || o.type !== 'cjob-set') {
+  const optional = ['file', 'standins'].filter((k) => Object.hasOwn(o as object, k));
+  if (!record(o) || !exact(o, [...SEALED_KEYS, ...optional]) || o.v !== 1 || o.type !== 'cjob-set') {
     return { ok: false, reason: 'malformed' };
   }
   if (o.broker !== fingerprint) return { ok: false, reason: 'wrong computer' };
@@ -260,6 +282,12 @@ export function validateComputerJobOrder(o: unknown, fingerprint: string, nowMs:
   if (schedule.schedule.kind === 'minutes' && (o.timeout_s as number) * 1000 >= periodMs(schedule.schedule)) {
     return { ok: false, reason: 'timeout_s must be shorter than the time between runs' };
   }
+  const standins = Object.hasOwn(o, 'standins') ? validStandins(o.standins) : undefined;
+  if (standins === null) return { ok: false, reason: 'bad stand-in keys' };
+  // Stand-ins only for a task on this device itself: the stand-in listens on 127.0.0.1 (spec scope).
+  if (standins && (o.recipe !== 'run-task' || !isLoopback(s.host))) {
+    return { ok: false, reason: 'stand-in keys are only for a task on this device' };
+  }
   let reply: Buffer;
   try { reply = Buffer.from(String(o.reply_key), 'base64'); } catch { return { ok: false, reason: 'malformed' }; }
   if (typeof o.reply_key !== 'string' || reply.length !== 32 || reply.toString('base64') !== o.reply_key) {
@@ -272,11 +300,11 @@ export function validateComputerJobOrder(o: unknown, fingerprint: string, nowMs:
       order_id: o.order_id as string, issued_at: o.issued_at as string, expires_at: o.expires_at as string,
       job_id: o.job_id as string, version: o.version as number, name: o.name,
       entry_id: o.job_id as string, destination: dest.text,
-      argv: [o.recipe as string, o.arg, String(o.timeout_s)],
+      argv: [standins ? 'run-task-keys' : o.recipe as string, o.arg, String(o.timeout_s)],
       schedule: schedule.schedule, timeout_s: o.timeout_s,
       ...(file ? { file } : {}),
       computer: { recipe: o.recipe as 'fetch-file' | 'run-task', arg: o.arg, server_id: s.id,
-        host_key: s.host_key as string, reply_key: o.reply_key },
+        host_key: s.host_key as string, reply_key: o.reply_key, ...(standins ? { standins } : {}) },
     },
   };
 }
@@ -293,6 +321,7 @@ export const validateStoredComputerJob: JobValidator = (def, fingerprint, nowMs)
     recipe: c.recipe, arg: c.arg, server: { id: c.server_id, user: dest.user, host: dest.host, port: dest.port, host_key: c.host_key },
     schedule: def.schedule, timeout_s: def.timeout_s, reply_key: c.reply_key,
     ...(def.file !== undefined ? { file: def.file } : {}),
+    ...(c.standins !== undefined ? { standins: c.standins } : {}),
   };
   const checked = validateComputerJobOrder(sealed, fingerprint, nowMs);
   if (!checked.ok) return checked;
@@ -349,6 +378,8 @@ export interface PassDeps {
   run?: typeof runSshWithAgent;
   /** SPEC-d18: what this device set up for its own jobs, and its own host keys (tests inject). */
   local?: () => { here: JobsHere | null; own: string[] };
+  /** SPEC-stand-in-keys: where the gate sends requests (tests inject a recording provider). */
+  upstream?: Upstream;
 }
 
 /**
@@ -370,6 +401,14 @@ export function passRunner(store: JobStore, deps: PassDeps): ServerRunner {
       const local = deps.local ? deps.local() : { here: readJobsHere(), own: ownHostKeys() };
       const refused = loopbackGuard(dest, def.computer.host_key, local.here, local.own);
       if (refused) return { error: refused };
+      // Stand-ins: checked again here (the stored job is re-read, never trusted), only on this device.
+      const standins = def.computer.standins;
+      if (standins && (def.computer.recipe !== 'run-task' || !isLoopback(dest.host) || def.argv[0] !== 'run-task-keys' ||
+          standins.length < 1 || standins.length > MAX_STANDINS || !PROFILES[standins[0]!.profile])) {
+        return { error: 'stand-in keys are only for a task on this device' };
+      }
+      if (!standins && def.argv[0] === 'run-task-keys') return { error: 'the job does not match what the owner approved' };
+      let gate: Gate | null = null;
       const runKey = ed25519Identity(crypto.generateKeyPairSync('ed25519').privateKey, 'wundervault-job-run');
       const runId = crypto.randomBytes(16).toString('base64url');
       const certBlob = jobCertificate(runKey, deps.ca(), {
@@ -381,20 +420,35 @@ export function passRunner(store: JobStore, deps: PassDeps): ServerRunner {
       const handle = startAgent({ ...runKey, certBlob, certOnly: true }, undefined, dest.host,
         { dir, pinnedHostKey: def.computer.host_key, pinnedUser: dest.user });
       try {
+        const profile = standins ? PROFILES[standins[0]!.profile]! : null;
+        if (standins && profile) {
+          gate = await startGate({ profile, values: standins.map((x) => x.value),
+            deadlineMs: (deps.now ?? Date.now)() + def.timeout_s * 1000 + 45_000,
+            ...(deps.upstream ? { upstream: deps.upstream } : {}) });
+        }
         const knownHostsPath = path.join(dir, 'known_hosts');
         const target = normalizeSshTarget(`${dest.user}@${dest.host}:${dest.port}`)!;
         fs.writeFileSync(knownHostsPath, knownHostsLine(target, def.computer.host_key) + '\n', { mode: 0o600, flag: 'wx' });
         const destination = dest.port === 22 ? `${dest.user}@${dest.host}` : `${dest.user}@${dest.host}:${dest.port}`;
         // The server ends the run at its time limit; this side waits a little longer for that.
-        return await (deps.run ?? runSshWithAgent)({
+        const r = await (deps.run ?? runSshWithAgent)({
           op: { kind: 'ssh', destination, remoteArgv: [...def.argv] },
           socketPath: handle.socketPath, publicKeyPath: handle.publicKeyPath, knownHostsPath,
           timeoutMs: def.timeout_s * 1000 + 45_000,
           ...(args.onStdout ? { onStdout: args.onStdout } : {}),
+          ...(gate && profile ? { input: dispatcherLine(profile, gate) } : {}),
         });
+        if (gate) {
+          const s = await gate.close(); gate = null;
+          const ops = Object.entries(s.ops).map(([k, v]) => `${k} ${v.count}`).join(', ') || 'none';
+          const no = Object.entries(s.refused).map(([k, v]) => `${k} ${v}`).join(', ');
+          r.stderr = `${r.stderr}${r.stderr && !r.stderr.endsWith('\n') ? '\n' : ''}stand-in keys: ${ops}${no ? `; refused: ${no}` : ''}\n`;
+        }
+        return r;
       } catch (e) {
         return { error: (e instanceof Error ? e.message : String(e)).split('\n')[0]!.slice(0, 200) };
       } finally {
+        if (gate) { try { await gate.close(); } catch { /* gone */ } }
         try { handle.close(); } catch { /* gone */ }
         fs.rmSync(dir, { recursive: true, force: true });
       }

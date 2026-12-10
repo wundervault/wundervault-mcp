@@ -218,7 +218,7 @@ export async function turnOffJobsHere(d: Pick<JobsHereDeps, 'script' | 'fingerpr
 }
 
 /** Any spelling of this machine (review d18 r2 B1): all of 127/8, ::1, IPv4-mapped forms, localhost[.]. */
-function isLoopback(host: string): boolean {
+export function isLoopback(host: string): boolean {
   const h = host.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
   if (h === 'localhost' || h.endsWith('.localhost') || h === '::1' || h === '0:0:0:0:0:0:0:1' || h === '0.0.0.0' || h === '::') return true;
   const v4 = h.replace(/^::ffff:/, '');
