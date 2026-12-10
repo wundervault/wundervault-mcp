@@ -262,8 +262,8 @@ job "run-task leaver 60" >/dev/null 2>&1
 out=$(job "run-task hello 60" 2>&1); out2=$(job "run-task leaver 60" 2>&1); rc=$?
 expect "a task that leaves something running does not keep its lock (r1 B1)" '[[ $rc == 0 && $out2 == *left* ]]'
 podman exec "$CT" pkill -u wv-agent sleep >/dev/null 2>&1
-jcert wv-admin
 # --- stand-in keys (SPEC-stand-in-keys): run-task-keys reads ONE line from stdin -----------------------------
+jcert wv-job
 SK1=wvsk_$(printf 'A%.0s' $(seq 43)); SK2=wvsk_$(printf 'b%.0s' $(seq 42))-
 out=$(printf 'WV1 lse 4567 %s\n' "$SK1" | job "run-task-keys hello 60" 2>/dev/null)
 expect "run-task-keys: the task gets the stand-in address and key" '[[ $out == *"LSE_API_KEY=$SK1"* && $out == *"LSE_DATA_URL=http://127.0.0.1:4567"* && $out == *"LSE_VAULT_URL=http://127.0.0.1:4567/vault"* && $out == *"WV_STANDIN_URL=http://127.0.0.1:4567"* && $out != *LSE_API_KEY_2* ]]'
@@ -284,6 +284,7 @@ out=$(job "run-task-keys marker 60" </dev/null 2>&1); rc=$?
 expect "run-task-keys with nothing on stdin: exit 65, task not run" '[[ $rc == 65 && $out != *RAN* ]]'
 out=$(printf 'WV1 lse 4567 %s\n' "$SK1" | job "run-task hello 60" 2>/dev/null)
 expect "plain run-task ignores stdin and gets no stand-in variables" '[[ $out == hello* && $out != *LSE_* && $out != *WV_STANDIN* ]]'
+jcert wv-admin
 expect "a jobs-key certificate for wv-admin is refused on the everyday account" '! job "run-task hello 60" >/dev/null 2>&1'
 expect "...and on the admin account" '! ssh "${O[@]}" -i "$W/run" -o CertificateFile="$W/run-cert.pub" opc@127.0.0.1 true >/dev/null 2>&1'
 jcert wv-job
