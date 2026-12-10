@@ -127,10 +127,10 @@ describe('the gate', () => {
     await g.close();
     await expect(call({ ...g, port, standins: [sk] } as Gate, '/vault/reference')).rejects.toThrow();
   });
-  it('past the deadline: 401', async () => {
+  it('past the deadline: 429 (spec check 7)', async () => {
     const r = recorder(() => ({}));
     const g = await gate(r.up, [REAL], Date.now() - 1);
-    expect((await call(g, '/vault/reference')).status).toBe(401);
+    expect((await call(g, '/vault/reference')).status).toBe(429);
     expect(r.seen).toHaveLength(0);
   });
   it('a refused path or method sends nothing', async () => {
@@ -252,6 +252,51 @@ describe('the gate', () => {
     await g.close(); gates = [];
     for (let i = 0; i < 50 && !upstreamClosed; i++) await new Promise((ok) => setTimeout(ok, 20));
     expect(upstreamClosed).toBe(true);
+  });
+  it('review r2 F1: no part of an echoed key reaches the task, even split across a pause', async () => {
+    const split: Upstream = async () => {
+      const srv = http.createServer((_q, s) => {
+        s.writeHead(200, { 'content-type': 'text/plain' });
+        s.write('ok ' + REAL.slice(0, -1));
+        setTimeout(() => { s.end(REAL.slice(-1) + ' end'); }, 150);
+        s.on('close', () => srv.close());
+      });
+      await new Promise<void>((ok) => srv.listen(0, '127.0.0.1', ok));
+      const port = (srv.address() as { port: number }).port;
+      return await new Promise((resolve, reject) => { const q = http.request({ host: '127.0.0.1', port, path: '/' }, resolve); q.on('error', reject); q.end(); });
+    };
+    const g = await gate(split);
+    const got = await new Promise<string>((resolve) => {
+      const c: Buffer[] = [];
+      const q = http.request({ host: '127.0.0.1', port: g.port, path: '/vault/reference', headers: { 'X-API-Key': g.standins[0]! } }, (res) => {
+        res.on('data', (d) => c.push(d)); res.on('close', () => resolve(Buffer.concat(c).toString())); res.on('error', () => resolve(Buffer.concat(c).toString()));
+      });
+      q.on('error', () => resolve(Buffer.concat(c).toString())); q.end();
+    });
+    expect(got).not.toContain(REAL.slice(0, 8));
+  });
+  it('review r2 F1: a base64 copy of the key in a body is cut too', async () => {
+    const r = recorder(() => ({ headers: { 'content-type': 'text/plain' }, body: 'x ' + Buffer.from(REAL).toString('base64') + ' y' }));
+    const g = await gate(r.up);
+    const out = await call(g, '/vault/reference').catch(() => ({ body: '' }));
+    expect(out.body).not.toContain(Buffer.from(REAL).toString('base64').slice(0, 12));
+  });
+  it('review r2 F2: a request still waiting to go out when the run ends is never sent', async () => {
+    let signal: AbortSignal | undefined; let started!: () => void; const go = new Promise<void>((ok) => { started = ok; });
+    const sent: string[] = [];
+    const waiting: Upstream = async (q) => {
+      signal = q.signal; started();
+      await new Promise((ok) => setTimeout(ok, 300));
+      if (q.signal?.aborted) throw new Error('run ended');
+      sent.push(q.path); throw new Error('unreachable in this test');
+    };
+    const g = await gate(waiting);
+    const pending = call(g, '/vault/usage').catch(() => null);
+    await go;
+    await g.close(); gates = [];
+    await pending; await new Promise((ok) => setTimeout(ok, 350));
+    expect(signal?.aborted).toBe(true);
+    expect(sent).toHaveLength(0);
   });
   it('refuses 0 or 5 keys', async () => {
     await expect(startGate({ profile: LSE_PROFILE, values: [], deadlineMs: 0 })).rejects.toThrow();

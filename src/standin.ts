@@ -163,6 +163,8 @@ function sameKey(a: string, b: string): boolean {
 
 export interface UpstreamRequest {
   host: string; port: number; method: string; path: string; headers: Record<string, string>; body?: string;
+  /** Aborted when the run ends (review r2 F2): nothing is sent after that. */
+  signal?: AbortSignal;
 }
 /** Sends one request to the provider and returns its response unread. Injectable for tests. */
 export type Upstream = (r: UpstreamRequest) => Promise<http.IncomingMessage>;
@@ -170,11 +172,13 @@ export type Upstream = (r: UpstreamRequest) => Promise<http.IncomingMessage>;
 /** The real connection: DNS once, internal addresses refused, the name's certificate required, no agent reuse. */
 export const pinnedUpstream: Upstream = async (r) => {
   const pinned = await resolvePinned(r.host);
+  if (r.signal?.aborted) throw new Error('run ended');
   return await new Promise((resolve, reject) => {
     const req = https.request({
       host: r.host, port: r.port, method: r.method, path: r.path, headers: r.headers,
       lookup: pinnedLookup(pinned.address, pinned.family) as unknown as typeof dnsLookup,
       servername: r.host, rejectUnauthorized: true, agent: false, timeout: 60_000,
+      ...(r.signal ? { signal: r.signal } : {}),
     }, resolve);
     req.on('timeout', () => req.destroy(new Error('the provider did not answer in time')));
     req.on('error', reject);
@@ -214,6 +218,7 @@ export async function startGate(opts: {
   let requests = 0; let bytes = 0; let closed = false; let inFlight = 0;
   // Review r1 B1: everything still open with the provider, so close() can end it.
   const live = new Set<http.IncomingMessage>();
+  const ended = new AbortController();
   const refuse = (res: http.ServerResponse, status: number, reason: string) => {
     stats.refused[reason] = (stats.refused[reason] ?? 0) + 1;
     if (!res.headersSent) res.writeHead(status, { 'content-type': 'text/plain', connection: 'close' });
@@ -222,7 +227,8 @@ export async function startGate(opts: {
 
   const server = http.createServer(async (req, res) => {
     try {
-      if (closed || now() > opts.deadlineMs) return refuse(res, 401, 'run ended');
+      if (closed) return refuse(res, 401, 'run ended');
+      if (now() > opts.deadlineMs) return refuse(res, 429, 'time limit for this run');   // spec check 7 (review r2 F3)
       // Which stand-in, compared in constant time against each. Not a stand-in of this run: 401.
       const presented = req.headers[profile.keyHeader];
       const real = typeof presented === 'string'
@@ -253,7 +259,7 @@ export async function startGate(opts: {
       if (body !== undefined) { headers['content-type'] = 'application/json'; headers['content-length'] = String(Buffer.byteLength(body)); }
       const dest = profile.hosts[m.api];
       const up = await upstream({ host: dest.host, port: dest.port, method: m.op.method,
-        path: m.path + (m.query ? '?' + m.query : ''), headers, ...(body !== undefined ? { body } : {}) });
+        path: m.path + (m.query ? '?' + m.query : ''), headers, ...(body !== undefined ? { body } : {}), signal: ended.signal });
       if (closed) { up.destroy(); return refuse(res, 401, 'run ended'); }
       live.add(up); up.once('close', () => live.delete(up));
       // A reply the gate cannot read (compressed anyway) is not passed on: it could not be checked for the key.
@@ -289,21 +295,30 @@ export async function startGate(opts: {
         return res.end(b);
       }
       res.writeHead(status, out);
-      // Streamed. The key is looked for across chunk edges; if it shows up the connection is cut.
-      const k = Buffer.from(real); let tail = Buffer.alloc(0);
+      // Streamed. The key is looked for in every form across chunk edges, and the last bytes that could
+      // still be the start of it are held back until the next chunk (review r2 F1): if it shows up the
+      // connection is cut and no part of it was sent.
+      const ks = forms.map((f) => Buffer.from(f));
+      const hold = Math.max(...ks.map((x) => x.length)) - 1;
+      let held = Buffer.alloc(0);
+      const send = async (b: Buffer): Promise<boolean> => {
+        if (!b.length || res.write(b)) return true;
+        // Review r1 B1: a task that stops reading and goes away must not leave this waiting forever.
+        await new Promise<void>((r) => { res.once('drain', r); res.once('close', r); });
+        if (res.destroyed || closed) { up.destroy(); return false; }
+        return true;
+      };
       for await (const c of up) {
         const chunk = c as Buffer;
-        const look = Buffer.concat([tail, chunk]);
-        if (look.includes(k)) { stats.refused['the provider echoed the key'] = (stats.refused['the provider echoed the key'] ?? 0) + 1; up.destroy(); res.destroy(); return; }
-        tail = look.subarray(Math.max(0, look.length - (k.length - 1)));
+        const look = Buffer.concat([held, chunk]);
+        if (ks.some((x) => look.includes(x))) { stats.refused['the provider echoed the key'] = (stats.refused['the provider echoed the key'] ?? 0) + 1; up.destroy(); res.destroy(); return; }
         bytes += chunk.length; rec.bytes += chunk.length;
         if (bytes > profile.limits.bytes || now() > opts.deadlineMs) { up.destroy(); res.destroy(); return; }
-        // Review r1 B1: a task that stops reading and goes away must not leave this waiting forever.
-        if (!res.write(chunk)) {
-          await new Promise<void>((r) => { res.once('drain', r); res.once('close', r); });
-          if (res.destroyed || closed) { up.destroy(); return; }
-        }
+        const cut = Math.max(0, look.length - hold);
+        held = look.subarray(cut);
+        if (!(await send(look.subarray(0, cut)))) return;
       }
+      if (!(await send(held))) return;
       res.end();
       } finally { inFlight--; }
     } catch (e) {
@@ -312,6 +327,7 @@ export async function startGate(opts: {
     }
   });
   server.headersTimeout = 30_000;
+  server.maxConnections = 64;               // review r2 B1: sockets from anyone on this machine, before any key check
   server.requestTimeout = 60_000;
   await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
   const port = (server.address() as { port: number }).port;
@@ -322,6 +338,7 @@ export async function startGate(opts: {
     port, env, standins: keys.map((k) => k.standin), stats,
     close: async () => {
       closed = true;
+      ended.abort();
       for (const up of live) up.destroy();
       server.closeAllConnections();
       await new Promise<void>((r) => server.close(() => r()));

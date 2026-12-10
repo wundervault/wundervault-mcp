@@ -449,7 +449,16 @@ export function passRunner(store: JobStore, deps: PassDeps): ServerRunner {
         }
         return r;
       } catch (e) {
-        return { error: (e instanceof Error ? e.message : String(e)).split('\n')[0]!.slice(0, 200) };
+        let msg = (e instanceof Error ? e.message : String(e)).split('\n')[0]!.slice(0, 200);
+        // Review r2 B3: what the stand-in did is kept even when the run failed this way.
+        if (gate) {
+          try {
+            const s = await gate.close(); gate = null;
+            const n = Object.values(s.ops).reduce((t, v) => t + v.count, 0);
+            msg += ` (stand-in keys: ${n} request${n === 1 ? '' : 's'} made)`;
+          } catch { /* gone */ }
+        }
+        return { error: msg };
       } finally {
         if (gate) { try { await gate.close(); } catch { /* gone */ } }
         try { handle.close(); } catch { /* gone */ }
