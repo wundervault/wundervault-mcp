@@ -68,6 +68,16 @@ else
     [ "$UID_NOW" = 0 ] || die "run as root"
 fi
 
+# How long to wait for another install's lock. Always 120 seconds for a real install; only a
+# test-prefix run (never root, see above) may shorten it, so the suite need not sit through 120 s.
+LOCK_WAIT=120
+if [ "$TEST_MODE" = yes ] && [ -n "${WV_LAYOUT_TEST_LOCK_WAIT:-}" ]; then
+    case "$WV_LAYOUT_TEST_LOCK_WAIT" in
+        ''|*[!0-9]*) die "bad test lock wait" ;;
+    esac
+    LOCK_WAIT=$WV_LAYOUT_TEST_LOCK_WAIT
+fi
+
 ROOT=$PREFIX/opt/wundervault
 SPOOL=$PREFIX/var/lib/wundervault-update
 UNIT_DIR=$PREFIX/etc/systemd/system
@@ -391,10 +401,10 @@ take_lock() {
     )
     trap release_lock 0
     trap 'exit 1' 1 2 15
-    lock_deadline=$(( $(/bin/date +%s) + 120 ))
+    lock_deadline=$(( $(/bin/date +%s) + LOCK_WAIT ))
     while ! /bin/ln "$LOCK_TEMP" "$ROOT/state/lock" 2>/dev/null; do
         lock_now=$(/bin/date +%s)
-        [ "$lock_now" -lt "$lock_deadline" ] || die "updater lock held for 120 seconds"
+        [ "$lock_now" -lt "$lock_deadline" ] || die "updater lock held for $LOCK_WAIT seconds"
         # A stale-lock decision is only a snapshot. Serialize breakers, then compare both the
         # inode and exact bytes again before unlinking; another installer may already hold it.
         "$NODE" --input-type=commonjs - "$ROOT/state/lock" "$LOCK_TEMP" <<'JS'
