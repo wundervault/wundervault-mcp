@@ -14,9 +14,9 @@ const KEM = Buffer.alloc(1184, 9).toString('base64');
 
 function device() {
   const { privateKey, publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
-  const binder = (id: string, pk: string, kem: string) => ({
+  const binder = (id: string, pk: string, kem: string, label: string, why: string) => ({
     device_fp: 'ABCD-EFGH-JKMN-PQRS',
-    device_sig: crypto.sign('sha256', secretRequestMessage(id, pk, kem), { key: privateKey, dsaEncoding: 'ieee-p1363' })
+    device_sig: crypto.sign('sha256', secretRequestMessage(id, pk, kem, label, why), { key: privateKey, dsaEncoding: 'ieee-p1363' })
       .toString('base64'),
   });
   return { publicKey, binder };
@@ -33,8 +33,8 @@ function opsWith(binder: ReturnType<typeof device>['binder'] | (() => null)) {
   return { ops, sent };
 }
 
-const verifies = (publicKey: crypto.KeyObject, id: string, pk: string, kem: string, sig: string) =>
-  crypto.verify('sha256', secretRequestMessage(id, pk, kem), { key: publicKey, dsaEncoding: 'ieee-p1363' },
+const verifies = (publicKey: crypto.KeyObject, id: string, pk: string, kem: string, sig: string, label = 'Token', why = 'deploy') =>
+  crypto.verify('sha256', secretRequestMessage(id, pk, kem, label, why), { key: publicKey, dsaEncoding: 'ieee-p1363' },
     Buffer.from(sig, 'base64'));
 
 describe('secret request relay', () => {
@@ -52,10 +52,13 @@ describe('secret request relay', () => {
     expect(verifies(d.publicKey, ID.replace('a', 'b'), PUB, KEM, body.device_sig)).toBe(false);
     expect(verifies(d.publicKey, ID, Buffer.alloc(65, 5).toString('base64'), KEM, body.device_sig)).toBe(false);
     expect(verifies(d.publicKey, ID, PUB, Buffer.alloc(1184, 8).toString('base64'), body.device_sig)).toBe(false);
+    // Review r1 B1: the words the owner reads are signed too.
+    expect(verifies(d.publicKey, ID, PUB, KEM, body.device_sig, 'Bank password')).toBe(false);
+    expect(verifies(d.publicKey, ID, PUB, KEM, body.device_sig, 'Token', 'something else')).toBe(false);
   });
 
   it('a field boundary cannot be moved: the parts are separated (check 5)', () => {
-    expect(secretRequestMessage('ab', 'c', 'd').equals(secretRequestMessage('a', 'bc', 'd'))).toBe(false);
+    expect(secretRequestMessage('ab', 'c', 'd', 'e', 'f').equals(secretRequestMessage('a', 'bc', 'd', 'e', 'f'))).toBe(false);
   });
 
   it('a machine with no identity sends no signature, and the site decides (old-helper path)', async () => {

@@ -272,7 +272,7 @@ export class BrokerOps {
   }
 
   private readonly cloudflareOrigin: string;
-  private readonly requestBinder: (id: string, publicKey: string, kemPublicKey: string) => { device_fp: string; device_sig: string } | null;
+  private readonly requestBinder: (id: string, publicKey: string, kemPublicKey: string, label: string, why: string) => { device_fp: string; device_sig: string } | null;
 
   constructor(
     public readonly agentName: string,
@@ -297,7 +297,7 @@ export class BrokerOps {
       /** Tests only: a local stand-in for api.cloudflare.com (vault_send_secret). */
       cloudflareOrigin?: string;
       /** Tests only: signs a secret request's keys (default: this machine's paired identity). */
-      requestBinder?: (id: string, publicKey: string, kemPublicKey: string) => { device_fp: string; device_sig: string } | null;
+      requestBinder?: (id: string, publicKey: string, kemPublicKey: string, label: string, why: string) => { device_fp: string; device_sig: string } | null;
     } = {},
   ) {
     this.requestBinder = opts.requestBinder ?? secretRequestBinding;
@@ -1640,9 +1640,10 @@ export class BrokerOps {
           // 12-09: the post-quantum key was dropped here since 2.10.0, so the site refused every request
           // as "helper too old". Forward it, and sign both keys with this device's identity so the owner's
           // page can check them against the device record (SPEC-checked-devices-only B).
-          const binding = kemPublicKey ? this.requestBinder(id, publicKey, kemPublicKey) : null;
+          const label = String(args.label ?? ''), why = String(args.why ?? '');
+          const binding = kemPublicKey ? this.requestBinder(id, publicKey, kemPublicKey, label, why) : null;
           r = await this.api.createSecretRequest({
-            id, label: String(args.label ?? ''), why: String(args.why ?? ''), public_key: publicKey,
+            id, label, why, public_key: publicKey,
             ...(kemPublicKey ? { kem_public_key: kemPublicKey } : {}),
             ...(binding ?? {}),
             ...(Number.isInteger(args.delete_after_minutes) ? { delete_after_minutes: args.delete_after_minutes as number } : {}),

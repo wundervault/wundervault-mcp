@@ -215,14 +215,16 @@ export function loadOrCreateKem(opts: { create?: boolean } = {}): { seed: Uint8A
  * Null when this machine has no identity (never paired): the page then refuses to answer.
  */
 export const SECRET_REQUEST_LABEL = 'wundervault-secret-request-v1';
-export function secretRequestMessage(id: string, publicKey: string, kemPublicKey: string): Buffer {
-  return Buffer.from([SECRET_REQUEST_LABEL, id, publicKey, kemPublicKey].join('\0'), 'utf8');
+// The label and reason the owner reads are signed too (review r1 B1): a site that kept a real request could
+// otherwise show it as a request for a different secret.
+export function secretRequestMessage(id: string, publicKey: string, kemPublicKey: string, label: string, why: string): Buffer {
+  return Buffer.from([SECRET_REQUEST_LABEL, id, publicKey, kemPublicKey, label, why].join('\0'), 'utf8');
 }
-export function secretRequestBinding(id: string, publicKey: string, kemPublicKey: string):
+export function secretRequestBinding(id: string, publicKey: string, kemPublicKey: string, label: string, why: string):
     { device_fp: string; device_sig: string } | null {
   if (!hasIdentity()) return null;
   const identity = loadOrCreateIdentity();
-  const sig = crypto.sign('sha256', secretRequestMessage(id, publicKey, kemPublicKey), {
+  const sig = crypto.sign('sha256', secretRequestMessage(id, publicKey, kemPublicKey, label, why), {
     key: identity.privateKeyPem,
     dsaEncoding: 'ieee-p1363',
   });
