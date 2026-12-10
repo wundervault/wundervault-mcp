@@ -272,7 +272,7 @@ export class BrokerOps {
   }
 
   private readonly cloudflareOrigin: string;
-  private readonly requestBinder: (id: string, publicKey: string, kemPublicKey: string, label: string, why: string, deleteAfterMinutes: number) => { device_fp: string; device_sig: string } | null;
+  private readonly requestBinder: (id: string, publicKey: string, kemPublicKey: string, label: string, why: string, deleteAfterMinutes: number, agentName: string) => { device_fp: string; device_sig: string } | null;
 
   constructor(
     public readonly agentName: string,
@@ -297,7 +297,7 @@ export class BrokerOps {
       /** Tests only: a local stand-in for api.cloudflare.com (vault_send_secret). */
       cloudflareOrigin?: string;
       /** Tests only: signs a secret request's keys (default: this machine's paired identity). */
-      requestBinder?: (id: string, publicKey: string, kemPublicKey: string, label: string, why: string, deleteAfterMinutes: number) => { device_fp: string; device_sig: string } | null;
+      requestBinder?: (id: string, publicKey: string, kemPublicKey: string, label: string, why: string, deleteAfterMinutes: number, agentName: string) => { device_fp: string; device_sig: string } | null;
     } = {},
   ) {
     this.requestBinder = opts.requestBinder ?? secretRequestBinding;
@@ -1643,7 +1643,7 @@ export class BrokerOps {
           const label = String(args.label ?? ''), why = String(args.why ?? '');
           // Always sent, so what the site stores is exactly what was signed (its own default is also 60).
           const minutes = Number.isInteger(args.delete_after_minutes) ? args.delete_after_minutes as number : 60;
-          const binding = kemPublicKey ? this.requestBinder(id, publicKey, kemPublicKey, label, why, minutes) : null;
+          const binding = kemPublicKey ? this.requestBinder(id, publicKey, kemPublicKey, label, why, minutes, this.agentName) : null;
           r = await this.api.createSecretRequest({
             id, label, why, public_key: publicKey,
             ...(kemPublicKey ? { kem_public_key: kemPublicKey } : {}),

@@ -14,9 +14,9 @@ const KEM = Buffer.alloc(1184, 9).toString('base64');
 
 function device() {
   const { privateKey, publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
-  const binder = (id: string, pk: string, kem: string, label: string, why: string, mins: number) => ({
+  const binder = (id: string, pk: string, kem: string, label: string, why: string, mins: number, agent: string) => ({
     device_fp: 'ABCD-EFGH-JKMN-PQRS',
-    device_sig: crypto.sign('sha256', secretRequestMessage(id, pk, kem, label, why, mins), { key: privateKey, dsaEncoding: 'ieee-p1363' })
+    device_sig: crypto.sign('sha256', secretRequestMessage(id, pk, kem, label, why, mins, agent), { key: privateKey, dsaEncoding: 'ieee-p1363' })
       .toString('base64'),
   });
   return { publicKey, binder };
@@ -33,8 +33,8 @@ function opsWith(binder: ReturnType<typeof device>['binder'] | (() => null)) {
   return { ops, sent };
 }
 
-const verifies = (publicKey: crypto.KeyObject, id: string, pk: string, kem: string, sig: string, label = 'Token', why = 'deploy', mins = 60) =>
-  crypto.verify('sha256', secretRequestMessage(id, pk, kem, label, why, mins), { key: publicKey, dsaEncoding: 'ieee-p1363' },
+const verifies = (publicKey: crypto.KeyObject, id: string, pk: string, kem: string, sig: string, label = 'Token', why = 'deploy', mins = 60, agent = 'Tester') =>
+  crypto.verify('sha256', secretRequestMessage(id, pk, kem, label, why, mins, agent), { key: publicKey, dsaEncoding: 'ieee-p1363' },
     Buffer.from(sig, 'base64'));
 
 describe('secret request relay', () => {
@@ -58,10 +58,12 @@ describe('secret request relay', () => {
     // Review r2 B2: and how long the file is kept; the default is sent so the site stores what was signed.
     expect(body.delete_after_minutes).toBe(60);
     expect(verifies(d.publicKey, ID, PUB, KEM, body.device_sig, 'Token', 'deploy', 1)).toBe(false);
+    // Owner 12-10: and the name of the agent asking.
+    expect(verifies(d.publicKey, ID, PUB, KEM, body.device_sig, 'Token', 'deploy', 60, 'Trusted helper')).toBe(false);
   });
 
   it('a field boundary cannot be moved: the parts are separated (check 5)', () => {
-    expect(secretRequestMessage('ab', 'c', 'd', 'e', 'f', 60).equals(secretRequestMessage('a', 'bc', 'd', 'e', 'f', 60))).toBe(false);
+    expect(secretRequestMessage('ab', 'c', 'd', 'e', 'f', 60, 'g').equals(secretRequestMessage('a', 'bc', 'd', 'e', 'f', 60, 'g'))).toBe(false);
   });
 
   it('a machine with no identity sends no signature, and the site decides (old-helper path)', async () => {
