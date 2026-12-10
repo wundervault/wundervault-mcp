@@ -113,6 +113,9 @@ describe('loopbackGuard (check 10)', () => {
     expect(loopbackGuard({ user: 'wv-agent', host: 'localhost' }, OTHER_KEY, HERE, [HOST_KEY])).toMatch(/device key/);
     expect(loopbackGuard({ user: 'wv-agent', host: '::1' }, OTHER_KEY, HERE, [HOST_KEY])).toMatch(/device key/);
     expect(loopbackGuard({ user: 'wv-agent', host: '127.0.0.1' }, HOST_KEY + ' comment', HERE, [HOST_KEY])).toBeNull();
+    // §1: the jobs account jobs-here made is accepted too; root never.
+    expect(loopbackGuard({ user: 'wv-jobs', host: '127.0.0.1' }, HOST_KEY, HERE, [HOST_KEY])).toBeNull();
+    expect(loopbackGuard({ user: 'root', host: '127.0.0.1' }, HOST_KEY, HERE, [HOST_KEY])).toMatch(/account/);
     for (const host of ['127.0.0.2', 'LOCALHOST.', 'a.localhost', '::ffff:127.0.0.1', '[::1]', '0.0.0.0']) {
       expect(loopbackGuard({ user: 'wv-agent', host }, OTHER_KEY, HERE, [HOST_KEY]), host).toMatch(/device key/);
     }

@@ -29,7 +29,7 @@ function sealed(over: Record<string, unknown> = {}): Record<string, unknown> {
     issued_at: new Date(now).toISOString(), expires_at: new Date(now + 3_600_000).toISOString(),
     job_id: 'job_' + crypto.randomBytes(9).toString('base64url'), version: 1, name: 'Nightly backup',
     recipe: 'fetch-file', arg: 'backups',
-    server: { id: 'srv1', user: 'wv-agent', host: 'backup.example.com', port: 22, host_key: HOST_KEY },
+    server: { id: 'srv1', user: 'wv-jobs', host: 'backup.example.com', port: 22, host_key: HOST_KEY },
     schedule: { kind: 'daily', time: '03:00', tz: 'America/Los_Angeles' }, timeout_s: 3600,
     file: { max_bytes: 1_000_000, keep: 7 }, reply_key: crypto.randomBytes(32).toString('base64'),
     ...over,
@@ -44,10 +44,10 @@ describe('computer job orders (SPEC-computer-jobs §6, checks 8-9)', () => {
     expect(r.ok).toBe(true);
     if (!r.ok) return;
     expect(r.job.argv).toEqual(['fetch-file', 'backups', '3600']);
-    expect(r.job.destination).toBe('wv-agent@backup.example.com');
+    expect(r.job.destination).toBe('wv-jobs@backup.example.com');
     expect(r.job.entry_id).toBe(r.job.job_id);
-    const port = validateComputerJobOrder(sealed({ server: { id: 'srv1', user: 'wv-agent', host: '10.0.0.5', port: 2222, host_key: HOST_KEY } }), FP, Date.now());
-    expect(port.ok && port.job.destination).toBe('wv-agent@10.0.0.5:2222');
+    const port = validateComputerJobOrder(sealed({ server: { id: 'srv1', user: 'wv-jobs', host: '10.0.0.5', port: 2222, host_key: HOST_KEY } }), FP, Date.now());
+    expect(port.ok && port.job.destination).toBe('wv-jobs@10.0.0.5:2222');
   });
 
   const refusals: [string, Record<string, unknown>, string?][] = [
@@ -65,7 +65,9 @@ describe('computer job orders (SPEC-computer-jobs §6, checks 8-9)', () => {
     ['a run-task with a file', { recipe: 'run-task', arg: 'model-fetch' }],
     ['a fetch-file without a file', { file: undefined }],
     ['an extra key', { argv: ['sh', '-c', 'id'] }],
-    ['a bad host key', { server: { id: 'srv1', user: 'wv-agent', host: 'h', port: 22, host_key: 'ssh-ed25519 AAAA' } }],
+    ['a bad host key', { server: { id: 'srv1', user: 'wv-jobs', host: 'h', port: 22, host_key: 'ssh-ed25519 AAAA' } }],
+    // §1: a file job signs in only as the jobs account, never the everyday one agents read.
+    ['a file job for the everyday account', { server: { id: 'srv1', user: 'wv-agent', host: 'backup.example.com', port: 22, host_key: HOST_KEY } }],
     ['root', { server: { id: 'srv1', user: 'Root!', host: 'h', port: 22, host_key: HOST_KEY } }],
     ['a short reply key', { reply_key: crypto.randomBytes(16).toString('base64') }],
     ['a control character in the name', { name: 'a\u0007b' }],
@@ -104,7 +106,7 @@ describe('computer job orders (SPEC-computer-jobs §6, checks 8-9)', () => {
     raw.jobs[r.job.job_id].def.destination = 'root@backup.example.com';
     fs.writeFileSync(file, JSON.stringify(raw));
     expect(() => store.get(r.job.job_id)).toThrow('invalid job store');
-    raw.jobs[r.job.job_id].def.destination = 'wv-agent@backup.example.com';
+    raw.jobs[r.job.job_id].def.destination = 'wv-jobs@backup.example.com';
     raw.jobs[r.job.job_id].def.computer.recipe = 'shell';
     fs.writeFileSync(file, JSON.stringify(raw));
     expect(() => store.get(r.job.job_id)).toThrow('invalid job store');
@@ -170,7 +172,7 @@ describe('job pass (check 10)', () => {
     let ran = false;
     const runner = passRunner(store, { ca: () => loadOrCreateJobsCa(tmp()), run: async () => { ran = true; return { exitCode: 0, stdout: '', stderr: '' }; } });
     const a = await runner.serverRun({ entryId: r.job.job_id, destination: r.job.destination, purpose: 'x', argv: () => ['run-task', 'x', '60'] });
-    const b = await runner.serverRun({ entryId: r.job.job_id, destination: 'wv-agent@elsewhere.example.com', purpose: 'x', argv: () => [...r.job.argv] });
+    const b = await runner.serverRun({ entryId: r.job.job_id, destination: 'wv-jobs@elsewhere.example.com', purpose: 'x', argv: () => [...r.job.argv] });
     const c = await runner.serverRun({ entryId: 'job_unknown1', destination: r.job.destination, purpose: 'x', argv: () => [...r.job.argv] });
     expect([a, b, c].every((x) => 'error' in x)).toBe(true);
     expect(ran).toBe(false);
@@ -348,16 +350,19 @@ const ct = process.env.WV_CJOBS_CONTAINER ?? 'wv-admin-test';
     const ca = loadOrCreateJobsCa(dir);
     const allow = pod(['exec', '-i', ct, 'sh', '-s', '--', 'allow-jobs', 'wv-agent', jobsCaLine(ca), FP], fs.readFileSync(script, 'utf8'));
     expect(allow).toContain(`PASS jobs from computer ${FP} allowed on wv-agent`);
+    // §1: the backup is in the jobs account's ~/wv-export; the agent-readable task in the everyday one's ~/wv-tasks.
+    pod(['exec', '-u', 'wv-jobs', ct, 'sh', '-c',
+      'mkdir -p ~/wv-export/backups && rm -f ~/wv-export/backups/* && head -c 300000 /dev/urandom > ~/wv-export/backups/db.dump']);
     pod(['exec', '-u', 'wv-agent', ct, 'sh', '-c',
-      'mkdir -p ~/wv-export/backups ~/wv-tasks && rm -f ~/wv-export/backups/* && head -c 300000 /dev/urandom > ~/wv-export/backups/db.dump && ' +
-      'printf "#!/bin/sh\\necho model-fetch ran in \\$(pwd)\\n" > ~/wv-tasks/model-fetch && chmod 700 ~/wv-tasks/model-fetch']);
-    const want = crypto.createHash('sha256').update(Buffer.from(pod(['exec', '-u', 'wv-agent', ct, 'sh', '-c', 'base64 -w0 ~/wv-export/backups/db.dump']), 'base64')).digest('hex');
+      'mkdir -p ~/wv-tasks && printf "#!/bin/sh\\necho model-fetch ran in \\$(pwd)\\n" > ~/wv-tasks/model-fetch && chmod 700 ~/wv-tasks/model-fetch']);
+    const want = crypto.createHash('sha256').update(Buffer.from(pod(['exec', '-u', 'wv-jobs', ct, 'sh', '-c', 'base64 -w0 ~/wv-export/backups/db.dump']), 'base64')).digest('hex');
     const hostKey = pod(['exec', ct, 'cat', '/etc/ssh/ssh_host_ed25519_key.pub']).trim().split(' ').slice(0, 2).join(' ');
 
     const store = new JobStore(path.join(dir, 'cj.json'), validateStoredComputerJob);
-    const server = { id: 'srv1', user: 'wv-agent', host, port, host_key: hostKey };
+    const server = { id: 'srv1', user: 'wv-jobs', host, port, host_key: hostKey };
+    const everyday = { ...server, user: 'wv-agent' };
     const fetchJob = validateComputerJobOrder(sealed({ server }), FP, Date.now());
-    const taskJob = validateComputerJobOrder(sealed({ server, recipe: 'run-task', arg: 'model-fetch', timeout_s: 60, file: undefined, name: 'Model downloads' }), FP, Date.now());
+    const taskJob = validateComputerJobOrder(sealed({ server: everyday, recipe: 'run-task', arg: 'model-fetch', timeout_s: 60, file: undefined, name: 'Model downloads' }), FP, Date.now());
     if (!fetchJob.ok || !taskJob.ok) throw new Error('setup');
     store.apply(fetchJob.job, COMPUTER_ROUTE_ID, new Date());
     store.apply(taskJob.job, COMPUTER_ROUTE_ID, new Date());
@@ -387,7 +392,7 @@ const ct = process.env.WV_CJOBS_CONTAINER ?? 'wv-admin-test';
     expect(fs.readdirSync(dir).filter((n) => n.startsWith('wv-job-'))).toEqual([]);
 
     // A server that shows another identity is refused (pinned host key).
-    const wrong = sealed({ server: { ...server, host_key: HOST_KEY }, recipe: 'run-task', arg: 'model-fetch', timeout_s: 60, file: undefined });
+    const wrong = sealed({ server: { ...everyday, host_key: HOST_KEY }, recipe: 'run-task', arg: 'model-fetch', timeout_s: 60, file: undefined });
     const w = validateComputerJobOrder(wrong, FP, Date.now());
     if (!w.ok) throw new Error(w.reason);
     store.apply(w.job, COMPUTER_ROUTE_ID, new Date());

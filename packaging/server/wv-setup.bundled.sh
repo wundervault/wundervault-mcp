@@ -28,8 +28,9 @@
 #       everyday account, and trust one computer's jobs key on the EVERYDAY account only, as a
 #       certificate authority for principal wv-job, restricted to the dispatcher. Re-running
 #       replaces that computer's line. Never the admin account; never a key setup protects.
+#       §1: also makes (or checks) the jobs account wv-jobs and trusts the same line there.
 #   stop-jobs EVERYDAY_USER COMPUTER_FP
-#       Remove that computer's jobs line from the everyday account. Nothing else.
+#       Remove that computer's jobs line from the everyday account and wv-jobs. Nothing else.
 #   jobs-here EVERYDAY_USER JOBS_CA_PUB DEVICE_FP
 #       SPEC-d18: run by the helper on its OWN device (pairing or --run-jobs). The everyday account
 #       is made if missing (no password, no admin groups; an existing one is checked, not changed), then exactly the allow-jobs work for
@@ -360,7 +361,8 @@ install_job_program() {
 # exactly three words, each checked against its own pattern. Nothing is evaluated.
 #
 #   fetch-file NAME LIMIT   the newest plain file in ~/wv-export/NAME/ is written to stdout
-#   run-task NAME LIMIT     ~/wv-tasks/NAME runs in ~/wv-tasks/NAME.work/ with a clean environment
+#   run-task NAME LIMIT     ~/wv-tasks/NAME runs in ~/wv-tasks/NAME.work/ with a clean environment;
+#                           as wv-jobs (§1): /etc/wundervault/tasks/wv-jobs/NAME (root-owned) in ~/wv-work/NAME/
 #
 # LIMIT is seconds (1-21600): the run is ended HERE when it passes, because the certificate's
 # expiry stops new logins only, never a command already running. One run per (type, name) at a
@@ -424,11 +426,31 @@ fetch-file)
   exit $?
   ;;
 run-task)
+  if [ "$(id -un)" = wv-jobs ]; then
+    # §1: the jobs account runs only tasks root installed (SPEC-s1-jobs-account): the task and every
+    # folder above it root-owned, not writable by group or others, never a link. A task in its own home
+    # is never run: anything this account can write, a job running as it could change (Astra 1).
+    task=/etc/wundervault/tasks/wv-jobs/$name
+    d=$task
+    while :; do
+      [ -L "$d" ] && refuse "no such task" 66
+      [ -e "$d" ] || refuse "no such task" 66
+      [ "$(stat -c %u -- "$d")" = 0 ] || refuse "no such task" 66
+      case $(stat -c %A -- "$d") in ?????w*|????????w*) refuse "no such task" 66;; esac
+      [ "$d" = / ] && break
+      d=$(dirname -- "$d")
+    done
+    [ -f "$task" ] && [ -x "$task" ] || refuse "no such task" 66
+    base=$home/wv-work
+    own_dir "$base" || refuse "no work folder" 66
+    work=$base/$name
+  else
   base=$home/wv-tasks
   own_dir "$base" || refuse "no tasks folder" 66
   task=$base/$name
   [ -f "$task" ] && [ ! -L "$task" ] && [ -x "$task" ] && [ "$(stat -c %u -- "$task")" = "$me" ] || refuse "no such task" 66
   work=$base/$name.work
+  fi
   [ -e "$work" ] || mkdir -m 700 -- "$work" || refuse "cannot make the work folder" 73
   own_dir "$work" || refuse "the work folder is not this account's" 73
   cd "$work" || refuse "cannot enter the work folder" 73
@@ -543,6 +565,73 @@ ak_add() {
   rm -f "$w" "$orig"
 }
 
+# §1 (SPEC-s1-jobs-account): the jobs account. Agents never sign in to it; only job passes do.
+JOBS=wv-jobs
+TASKS=/etc/wundervault/tasks/$JOBS
+# Every line of FILE is a Wundervault jobs line (tag wundervault-jobs-ca:<fp>, the fixed options), or none.
+jobs_lines_only() {
+  awk -v lib="$LIB" '
+    /^[[:space:]]*$/ || /^[[:space:]]*#/ { next }
+    {
+      tag = $NF
+      if (tag !~ /^wundervault-jobs-ca:[0-9A-Z]{4}(-[0-9A-Z]{4}){4}$/) bad = 1
+      want = "cert-authority,principals=\"wv-job\",restrict,command=\"" lib "/wv-job\""
+      if ($1 != want || $2 != "ssh-ed25519" || NF != 4) bad = 1
+    }
+    END { exit bad }' "$1"
+}
+# The SSH server lets USER in (AllowUsers/AllowGroups/DenyUsers/DenyGroups), as far as sshd -T says.
+sshd_admits() {
+  u=$1; bin=$(command -v sshd 2>/dev/null || echo /usr/sbin/sshd)
+  conf=$("$bin" -T -C "user=$u,host=localhost,addr=127.0.0.1" 2>/dev/null) || { echo "NOTE could not read the SSH server's settings to check that $u can sign in"; return 0; }
+  groups=$(id -nG "$u" 2>/dev/null)
+  in_list() { # NAME PATTERNS...: NAME matches one pattern (user@host patterns: the user part)
+    _n=$1; shift
+    for _p in "$@"; do _p=${_p%%@*}; case $_n in $_p) return 0;; esac; done; return 1
+  }
+  any_group() { _l=$1; for _g in $groups; do set -f; set -- $_l; set +f; in_list "$_g" "$@" && return 0; done; return 1; }
+  v() { printf '%s\n' "$conf" | awk -v k="$1" '$1 == k { $1 = ""; print }' | tr '\n' ' '; }
+  du=$(v denyusers); dg=$(v denygroups); au=$(v allowusers); ag=$(v allowgroups)
+  set -f
+  # shellcheck disable=SC2086
+  if [ -n "${du# }" ] && in_list "$u" $du; then set +f; return 1; fi
+  set +f
+  if [ -n "${dg# }" ] && any_group "$dg"; then return 1; fi
+  set -f
+  # shellcheck disable=SC2086
+  if [ -n "${au# }" ] && ! in_list "$u" $au; then set +f; return 1; fi
+  set +f
+  if [ -n "${ag# }" ] && ! any_group "$ag"; then return 1; fi
+  return 0
+}
+jobs_account() {
+  if getent passwd "$JOBS" >/dev/null; then
+    # An existing one is checked, never changed (its keys and password are not ours to touch).
+    [ "$(id -u "$JOBS")" != 0 ] || die "$JOBS has user id 0; refusing"
+    [ -f "$STATE/admin_user" ] && [ "$(cat "$STATE/admin_user")" = "$JOBS" ] && die "$JOBS is the admin account; refusing"
+    for g in sudo wheel docker adm root lxd libvirt; do
+      if id -nG "$JOBS" | tr ' ' '\n' | grep -qx "$g"; then die "$JOBS is in group $g; the jobs account must have no admin groups"; fi
+    done
+    pw=$(getent shadow "$JOBS" 2>/dev/null | cut -d: -f2)
+    case $pw in ''|'!'*|'*'*) ;; *) die "$JOBS has a password; the jobs account must have none";; esac
+    w=$(work); ak_take "$JOBS" "$(ak_file "$JOBS")" "$w" || { rm -f "$w"; die "could not read $JOBS's keys"; }
+    jobs_lines_only "$w" || { rm -f "$w"; die "$JOBS has sign-in keys that are not Wundervault job lines; remove them first"; }
+    rm -f "$w"
+  else
+    useradd -m -s /bin/sh -c "Wundervault jobs (agents can't sign in)" "$JOBS" || die "could not make the account $JOBS"
+    ok "made the jobs account $JOBS (no password, no admin groups)"
+  fi
+  jhome=$(home_of "$JOBS"); [ -d "$jhome" ] && [ ! -L "$jhome" ] || die "$JOBS has no home folder"
+  [ "$(stat -c %u -- "$jhome")" = "$(id -u "$JOBS")" ] || die "$JOBS's home belongs to someone else"
+  chmod 700 "$jhome"
+  as_user "$JOBS" sh -c 'set -e; umask 077; cd "$1"; for d in wv-export wv-import wv-work; do [ -L "$d" ] && exit 3; [ -d "$d" ] || mkdir -m 700 "$d"; chmod 700 "$d"; done' wv-dirs "$jhome" \
+    || die "could not make ~/wv-export, ~/wv-import and ~/wv-work for $JOBS"
+  safe_ancestors /etc/wundervault || die "/etc/wundervault can be changed by someone other than root; refusing"
+  install -d -o root -g root -m 755 /etc/wundervault /etc/wundervault/tasks "$TASKS"
+  ok "the jobs account $JOBS is ready: its tasks live in $TASKS (root only can change them)"
+  sshd_admits "$JOBS" || die "the SSH server's AllowUsers/AllowGroups/DenyUsers/DenyGroups keep $JOBS out; add it there, then run this again"
+}
+
 # The allow-jobs work, shared by allow-jobs (admin window) and jobs-here (the device itself).
 allow_jobs() {
   everyday=$1; ca=$2; fp=$3
@@ -550,6 +639,8 @@ allow_jobs() {
   if [ -f "$STATE/protected-keys" ] && grep -qxF -- "$blob" "$STATE/protected-keys"; then
     die "that is the admin or emergency key; a jobs key must be its own"
   fi
+  # The jobs account first: if it can't be used, nothing else is changed.
+  jobs_account
   install_job_program
   ok "job dispatcher installed ($LIB/wv-job)"
   ehome=$(home_of "$everyday"); [ -d "$ehome" ] || die "everyday home missing"
@@ -561,6 +652,20 @@ allow_jobs() {
   ak_drop_tag "$file" "$tag" "$everyday"
   ak_add "$file" "cert-authority,principals=\"wv-job\",restrict,command=\"$LIB/wv-job\" $ca $tag" "$everyday"
   ok "jobs from computer $fp allowed on $everyday (job passes only; no shell, no forwarding)"
+  jfile=$(ak_file "$JOBS")
+  ak_drop_tag "$jfile" "$tag" "$JOBS"
+  ak_add "$jfile" "cert-authority,principals=\"wv-job\",restrict,command=\"$LIB/wv-job\" $ca $tag" "$JOBS"
+  ok "jobs from computer $fp allowed on $JOBS (results only you can read)"
+}
+# Remove one computer's jobs line from both accounts; $gone = lines removed in all.
+stop_jobs() {
+  _total=0
+  for _u in "$1" "$JOBS"; do
+    getent passwd "$_u" >/dev/null || continue
+    ak_drop_tag "$(ak_file "$_u")" "wundervault-jobs-ca:$2" "$_u"
+    _total=$((_total + gone))
+  done
+  gone=$_total
 }
 
 case $step in
@@ -710,6 +815,9 @@ jobs-here)
   # (review d18 r1 F2), or nothing is changed. Asked over the wire, so a socket-started sshd counts.
   command -v ssh-keyscan >/dev/null 2>&1 || die "this device has no ssh-keyscan (OpenSSH client) to check its SSH server"
   ssh-keyscan -T 5 -p "$port" 127.0.0.1 2>/dev/null | grep -q . || die "the SSH server is not running (nothing answers on port $port)"
+  # The jobs account is checked (and made) before the everyday account: if it is refused, the device
+  # gets no new account at all (§1).
+  jobs_account
   if getent passwd "$everyday" >/dev/null; then
     # Checked BEFORE anything is changed, and an existing account is otherwise left as it is
     # (review d18 r1 F1): its password, keys and groups are the owner's business.
@@ -733,9 +841,7 @@ jobs-here-off)
   everyday=${1:-}; fp=${2:-}
   user_ok "$everyday" && fp_ok "$fp" || die "arguments"
   rm -f /etc/wundervault/jobs-here
-  if getent passwd "$everyday" >/dev/null; then
-    ak_drop_tag "$(ak_file "$everyday")" "wundervault-jobs-ca:$fp" "$everyday"
-  fi
+  stop_jobs "$everyday" "$fp"
   ok "this device no longer runs your jobs"
   report_then_baseline
   ;;
@@ -743,7 +849,7 @@ stop-jobs)
   everyday=${1:-}; fp=${2:-}
   user_ok "$everyday" && fp_ok "$fp" || die "arguments"
   getent passwd "$everyday" >/dev/null || die "no such account"
-  ak_drop_tag "$(ak_file "$everyday")" "wundervault-jobs-ca:$fp" "$everyday"
+  stop_jobs "$everyday" "$fp"
   if [ "$gone" -gt 0 ]; then ok "jobs from computer $fp stopped on $everyday"; else ok "jobs from computer $fp were not allowed on $everyday"; fi
   report_then_baseline
   ;;

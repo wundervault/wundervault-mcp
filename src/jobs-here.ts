@@ -27,6 +27,9 @@ export const JOBS_HERE_FILE = '/etc/wundervault/jobs-here';
 export const EVERYDAY_USER = 'wv-agent';
 const USER = /^[a-z_][a-z0-9_-]{0,31}$/;
 
+/** §1 (SPEC-s1-jobs-account): the account only job passes sign in to (no agent key, root-installed tasks). */
+export const JOBS_ACCOUNT = 'wv-jobs';
+
 export interface JobsHere { account: string; port: number }
 
 /** The record, or null when there is none or it does not parse exactly. */
@@ -225,7 +228,10 @@ export function loopbackGuard(dest: { user: string; host: string }, hostKey: str
   here: JobsHere | null, own: string[]): string | null {
   if (!isLoopback(dest.host)) return null;
   if (!here) return 'jobs are not turned on for this device';
-  if (dest.user !== here.account || !USER.test(dest.user)) return 'the job names an account this device did not set up for jobs';
+  // §1: jobs-here also made the jobs account, so a job may sign in as either.
+  if ((dest.user !== here.account && dest.user !== JOBS_ACCOUNT) || !USER.test(dest.user)) {
+    return 'the job names an account this device did not set up for jobs';
+  }
   const k = hostKey.trim().split(/\s+/).slice(0, 2).join(' ');
   if (!own.includes(k)) return "the job's device key is not this device's";
   return null;

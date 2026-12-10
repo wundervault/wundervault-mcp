@@ -23,7 +23,8 @@ import { canonicalDestination, type ServerRunner } from './server-setup.js';
 import { runSshWithAgent, startAgent, type LoadedIdentity } from './ssh-agent.js';
 import { jobCertificate } from './ssh-cert.js';
 import { isSshHostKey, knownHostsLine, normalizeSshTarget } from './ssh-pin.js';
-import { loopbackGuard, ownHostKeys, readJobsHere, type JobsHere } from './jobs-here.js';
+import { JOBS_ACCOUNT, loopbackGuard, ownHostKeys, readJobsHere, type JobsHere } from './jobs-here.js';
+export { JOBS_ACCOUNT };
 
 export const COMPUTER_ROUTE_ID = 'computer-jobs';
 export const RECIPES = ['fetch-file', 'run-task'] as const;
@@ -240,6 +241,9 @@ export function validateComputerJobOrder(o: unknown, fingerprint: string, nowMs:
   if (!target || !dest || target.host !== s.host || target.port !== s.port || dest.user !== s.user) {
     return { ok: false, reason: 'bad server' };
   }
+  // §1 (SPEC-s1-jobs-account): a file job (a backup) only ever signs in as the jobs account, which agents
+  // can't use; never the everyday account they read.
+  if (o.recipe === 'fetch-file' && s.user !== JOBS_ACCOUNT) return { ok: false, reason: 'bad server' };
   const schedule = validateComputerJobSchedule(o.schedule, nowMs);
   if (!schedule.ok) return schedule;
   if (!validComputerJobTimeout(o.timeout_s)) {

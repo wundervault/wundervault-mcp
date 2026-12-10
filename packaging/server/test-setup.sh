@@ -14,7 +14,7 @@ W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 FAILS=0
 pass() { echo "PASS $*"; }
 fail() { echo "FAIL $*"; FAILS=$((FAILS + 1)); }
-expect() { if eval "$2"; then pass "$1"; else fail "$1"; fi; }
+expect() { if eval "$2"; then pass "$1"; else fail "$1"; printf '%s\n' "${out:-}" | tail -6 | sed 's/^/   | /'; fi; }
 
 sh "$HERE/bundle.sh" >/dev/null
 B=$HERE/wv-setup.bundled.sh
@@ -264,10 +264,36 @@ expect "a wv-job certificate cannot sign in to the admin account" '! ssh "${O[@]
 expect "the jobs key itself (no certificate) cannot sign in" '! ssh "${O[@]}" -i "$W/jobsca" -o CertificateFile=/dev/null wv-agent@127.0.0.1 true >/dev/null 2>&1'
 ssh-keygen -q -s "$W/jobsca" -I old -n wv-job -V "-10m:-5m" -O clear "$W/run.pub"
 expect "an expired job pass is refused" '! job "run-task hello 60" >/dev/null 2>&1'
+# ── §1 (SPEC-s1-jobs-account): the jobs account wv-jobs ─────────────────────────────────────────
+jobw() { ssh "${O[@]}" -i "$W/run" -o CertificateFile="$W/run-cert.pub" wv-jobs@127.0.0.1 "$@"; }
+jcert wv-job
+expect "check 1: wv-jobs made: /bin/sh, password locked, no other groups, home 700" '[[ $(podman exec "$CT" getent passwd wv-jobs | cut -d: -f7) == /bin/sh && $(podman exec "$CT" passwd -S wv-jobs | cut -d" " -f2) =~ ^(L|LK)$ && $(podman exec "$CT" id -nG wv-jobs) == wv-jobs && $(podman exec "$CT" stat -c %U%a /home/wv-jobs) == wv-jobs700 ]]'
+expect "check 1: its folders 700, no ~/wv-tasks; tasks folder root 755" '[[ $(podman exec "$CT" stat -c %U%a /home/wv-jobs/wv-export /home/wv-jobs/wv-import /home/wv-jobs/wv-work | sort -u) == wv-jobs700 && $(podman exec "$CT" stat -c %U%a /etc/wundervault/tasks/wv-jobs) == root755 ]] && ! podman exec "$CT" test -e /home/wv-jobs/wv-tasks'
+expect "check 2: exactly one jobs line on wv-jobs, the same as the everyday one" '[[ $(podman exec "$CT" grep -c . /home/wv-jobs/.ssh/authorized_keys) == 1 && $(podman exec "$CT" cat /home/wv-jobs/.ssh/authorized_keys) == $(podman exec "$CT" grep wundervault-jobs-ca /home/wv-agent/.ssh/authorized_keys) ]]'
+podman exec "$CT" sh -c 'printf "#!/bin/sh\nid -un\npwd\n" > /etc/wundervault/tasks/wv-jobs/whoami; chmod 755 /etc/wundervault/tasks/wv-jobs/whoami'
+out=$(jobw "run-task whoami 60" 2>/dev/null)
+expect "check 5: a root-installed task runs as wv-jobs in ~/wv-work/NAME" '[[ $out == $'"'"'wv-jobs\n/home/wv-jobs/wv-work/whoami'"'"' ]]'
+podman exec "$CT" sh -c 'mkdir -p /home/wv-jobs/wv-tasks && printf "#!/bin/sh\necho ownhome\n" > /home/wv-jobs/wv-tasks/own && chmod 700 /home/wv-jobs/wv-tasks/own && chown -R wv-jobs /home/wv-jobs/wv-tasks'
+out=$(jobw "run-task own 60" 2>&1); expect "check 5: a task in wv-jobs's own home is never run" '[[ $out == *"no such task"* && $out != *ownhome* ]]'
+podman exec "$CT" sh -c 'cd /etc/wundervault/tasks/wv-jobs && ln -s whoami linked && cp whoami gw && chmod 775 gw && cp whoami mine && chown wv-jobs mine && cp whoami ow && chmod 757 ow'
+for t in linked gw mine ow; do
+  out=$(jobw "run-task $t 60" 2>&1); expect "check 5: refuses task '$t' (link / group-writable / not root-owned / others-writable)" '[[ $out == *"no such task"* && $out != *wv-jobs* ]]'
+done
+podman exec "$CT" chmod 777 /etc/wundervault/tasks/wv-jobs
+out=$(jobw "run-task whoami 60" 2>&1); expect "check 5: refuses when the tasks folder is writable by others" '[[ $out == *"no such task"* ]]'
+podman exec "$CT" chmod 755 /etc/wundervault/tasks/wv-jobs
+podman exec "$CT" sh -c 'mv /etc/wundervault/tasks/wv-jobs /etc/wundervault/tasks/real && ln -s real /etc/wundervault/tasks/wv-jobs'
+out=$(jobw "run-task whoami 60" 2>&1); expect "check 5: refuses when the tasks folder is a link" '[[ $out == *"no such task"* ]]'
+podman exec "$CT" sh -c 'rm /etc/wundervault/tasks/wv-jobs && mv /etc/wundervault/tasks/real /etc/wundervault/tasks/wv-jobs'
+podman exec "$CT" sh -c 'mkdir -p /home/wv-jobs/wv-export/site && echo secret-copy > /home/wv-jobs/wv-export/site/c1 && chown -R wv-jobs /home/wv-jobs/wv-export/site'
+expect "check 6: fetch-file brings back from wv-jobs's own ~/wv-export" '[[ $(jobw "fetch-file site 60" 2>/dev/null) == secret-copy ]]'
+expect "check 4: a job pass as wv-jobs runs nothing but the dispatcher" '[[ $(jobw "id" 2>&1) != *uid=* ]] && ! jobw "sh -c id" 2>/dev/null | grep -q uid='
+expect "check 4: the everyday key cannot sign in as wv-jobs" '! ssh "${O[@]}" -i "$W/daily" wv-jobs@127.0.0.1 true >/dev/null 2>&1'
 jcert wv-job
 out=$(admin "sudo sh -s -- stop-jobs wv-agent $JFP" < "$B" 2>&1)
 expect "stop-jobs" '[[ $out == *"PASS jobs from computer $JFP stopped on wv-agent"* && $out != *FAIL* ]]'
 expect "after stop-jobs a fresh job pass is refused" '! job "run-task hello 60" >/dev/null 2>&1'
+expect "check 7: after stop-jobs no job pass gets in as wv-jobs either" '! jobw "run-task whoami 60" >/dev/null 2>&1 && ! podman exec "$CT" grep -q wundervault-jobs-ca /home/wv-jobs/.ssh/authorized_keys'
 expect "...the everyday key still works and its line is untouched" '[[ $(daily "id -un") == wv-agent && $(podman exec "$CT" grep -c wundervault-everyday /home/wv-agent/.ssh/authorized_keys) == 1 ]]'
 out=$(admin "sudo sh -s -- stop-jobs wv-agent $JFP" < "$B" 2>&1)
 expect "stop-jobs again says so, changes nothing" '[[ $out == *"were not allowed"* ]]'
@@ -294,6 +320,19 @@ shadow_before=$(podman exec "$CT2" grep '^sudoer1:' /etc/shadow)
 out=$(here jobs-here sudoer1 "$JCA" $JFP); expect "jobs-here refuses an existing account with admin rights (check 4)" '[[ $out == *"in group $ADMG"* ]] && ! podman exec "$CT2" grep -qs wundervault-jobs-ca /home/sudoer1/.ssh/authorized_keys'
 expect "...and leaves that account's password exactly as it was (r1 F1)" '[[ $(podman exec "$CT2" grep "^sudoer1:" /etc/shadow) == "$shadow_before" ]]'
 expect "...and leaves no record" '! podman exec "$CT2" test -e /etc/wundervault/jobs-here'
+# (wv-jobs may exist already: the refusals above run jobs-here, which makes it first.)
+podman exec "$CT2" sh -c '{ id wv-jobs || useradd -m -s /bin/sh wv-jobs; } && mkdir -p /home/wv-jobs/.ssh && echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl planted" > /home/wv-jobs/.ssh/authorized_keys && chown -R wv-jobs /home/wv-jobs/.ssh' >/dev/null
+out=$(here jobs-here wv-agent "$JCA" $JFP)
+expect "check 3: an existing wv-jobs with another key is refused, nothing changed" '[[ $out == *"sign-in keys that are not Wundervault job lines"* ]] && [[ $(podman exec "$CT2" grep -c . /home/wv-jobs/.ssh/authorized_keys) == 1 ]] && ! podman exec "$CT2" test -e /etc/wundervault/jobs-here && ! podman exec "$CT2" id wv-agent >/dev/null 2>&1'
+podman exec "$CT2" sh -c ': > /home/wv-jobs/.ssh/authorized_keys; echo wv-jobs:pw1234567 | chpasswd'
+out=$(here jobs-here wv-agent "$JCA" $JFP); expect "check 3: an existing wv-jobs with a password is refused" '[[ $out == *"has a password"* ]]'
+podman exec "$CT2" sh -c 'passwd -l wv-jobs >/dev/null; usermod -aG '"$ADMG"' wv-jobs'
+out=$(here jobs-here wv-agent "$JCA" $JFP); expect "check 3: an existing wv-jobs with admin rights is refused" '[[ $out == *"wv-jobs is in group $ADMG"* ]]'
+podman exec "$CT2" sh -c 'userdel -r wv-jobs' >/dev/null 2>&1
+podman exec "$CT2" sh -c 'cp /etc/ssh/sshd_config /root/sshd_config.allow; echo "AllowUsers wv-agent opc" >> /etc/ssh/sshd_config; kill -HUP 1'; sleep 1
+out=$(here jobs-here wv-agent "$JCA" $JFP)
+expect "check 9: AllowUsers without wv-jobs: FAIL naming it, nothing reported done" '[[ $out == *"keep wv-jobs out"* && $out != *"runs your jobs"* ]] && ! podman exec "$CT2" test -e /etc/wundervault/jobs-here'
+podman exec "$CT2" sh -c 'cp /root/sshd_config.allow /etc/ssh/sshd_config; kill -HUP 1'; sleep 1
 out=$(here jobs-here wv-agent "$JCA" $JFP)
 expect "jobs-here on a fresh device (check 1)" '[[ $out == *"PASS made the account wv-agent"* && $out == *"PASS this device runs your jobs as wv-agent"* && $out != *FAIL* ]]'
 expect "...the account: password locked, no admin groups" '[[ $(podman exec "$CT2" passwd -S wv-agent | cut -d" " -f2) =~ ^(L|LK)$ && $(podman exec "$CT2" id -nG wv-agent) == wv-agent ]]'
@@ -305,10 +344,12 @@ expect "the self-test answer: a job pass reaches the dispatcher's 'no such task'
 here jobs-here wv-agent "$JCA" $JFP >/dev/null
 expect "jobs-here twice: still exactly one jobs line (check 5)" '[[ $(podman exec "$CT2" grep -c "wundervault-jobs-ca:$JFP" /home/wv-agent/.ssh/authorized_keys) == 1 ]]'
 podman exec "$CT2" sh -c 'mkdir -p /home/wv-agent/wv-tasks && printf "#!/bin/sh\nid -un\n" > /home/wv-agent/wv-tasks/who && chown -R wv-agent /home/wv-agent/wv-tasks && chmod 700 /home/wv-agent/wv-tasks/who'
+expect "check 8: jobs-here also makes wv-jobs and trusts the line there" '[[ $(podman exec "$CT2" grep -c "wundervault-jobs-ca:$JFP" /home/wv-jobs/.ssh/authorized_keys) == 1 ]]'
 expect "a real task runs as wv-agent through the dispatcher (check 11, script half)" '[[ $(job2 wv-agent "run-task who 60" 2>/dev/null) == wv-agent ]]'
 out=$(here jobs-here-off wv-agent $JFP)
 expect "jobs-here-off (check 5)" '[[ $out == *"PASS this device no longer runs your jobs"* ]] && ! podman exec "$CT2" test -e /etc/wundervault/jobs-here && podman exec "$CT2" id wv-agent >/dev/null'
 expect "...and a job pass no longer gets in" '! job2 wv-agent "run-task who 60" >/dev/null 2>&1'
+expect "check 8: jobs-here-off takes the line off wv-jobs too" '! job2 wv-jobs "run-task x 60" >/dev/null 2>&1 && ! podman exec "$CT2" grep -qs wundervault-jobs-ca /home/wv-jobs/.ssh/authorized_keys'
 podman exec "$CT2" sh -c 'cp /etc/ssh/sshd_config /root/sshd_config.keep; echo "Port 2222" >> /etc/ssh/sshd_config'
 podman exec "$CT2" sh -c 'useradd -m -s /bin/sh fresh1' >/dev/null
 out=$(here jobs-here fresh1 "$JCA" $JFP)
