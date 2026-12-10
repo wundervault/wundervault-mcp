@@ -288,8 +288,13 @@ describe('streaming through the real ssh runner', () => {
   it('50 MB of binary arrives identical with bounded memory (checks 1, 2)', async () => {
     const dir = directory();
     const src = path.join(directory(), 'src.bin');
-    fs.writeFileSync(src, randomBytes(50 * 1024 * 1024));
-    const want = createHash('sha256').update(fs.readFileSync(src)).digest('hex');
+    // Written and hashed 1 MB at a time: a 50 MB buffer here (twice) left 100 MB of garbage that the
+    // memory reading below then counted or not depending on when it was collected (failed on BB80 12-09).
+    const h = createHash('sha256');
+    const fd = fs.openSync(src, 'w');
+    for (let i = 0; i < 50; i++) { const c = randomBytes(1024 * 1024); h.update(c); fs.writeSync(fd, c); }
+    fs.closeSync(fd);
+    const want = h.digest('hex');
     if (global.gc) global.gc();
     const before = process.memoryUsage().rss;
     let peak = before;
