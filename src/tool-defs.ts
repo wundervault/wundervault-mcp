@@ -5,12 +5,13 @@
  *
  * Budget (test/tool-budget.test.ts): every tool listed ≤ 20 tools and ≤ 4,000 tokens (chars / 4).
  */
+import { DEVICE_JOB_PROPOSAL_SCHEMA } from './device-job-request.js';
 
 /** Which Settings → Tools switch governs each listed tool (vault_help, vault_done, vault_entries_list: none). */
 export const SWITCH_OF: Record<string, string> = {
   vault_call: 'vault_call', vault_save_secret: 'vault_save_secret', vault_new_key: 'vault_new_key',
   vault_send_secret: 'vault_send_secret', vault_ssh_exec: 'vault_ssh_exec', vault_git: 'vault_git',
-  vault_job_request: 'vault_jobs', vault_jobs: 'vault_jobs', vault_job_run_now: 'vault_jobs',
+  vault_job_request: 'vault_jobs', vault_device_job_request: 'vault_jobs', vault_jobs: 'vault_jobs', vault_job_run_now: 'vault_jobs',
   vault_sign: 'vault_sign', vault_pay: 'vault_pay', vault_2fa_code: 'vault_2fa_code',
   vault_request_secret: 'vault_request_secret',
 };
@@ -114,8 +115,14 @@ export const TOOL_DEFS = [
     },
   },
   {
+    name: 'vault_device_job_request',
+    description: 'Propose a job for one of the owner\'s devices; nothing runs until the owner approves it with their passkey. '
+      + 'run_on names this device, one of your SSH keys + its destination as vault_entries_list shows it, or a device from vault_jobs\' devices list.',
+    inputSchema: DEVICE_JOB_PROPOSAL_SCHEMA,
+  },
+  {
     name: 'vault_jobs',
-    description: 'Your jobs: name, schedule, state and last run. With request_id: a job request\'s state and its job id once approved.',
+    description: 'Your jobs: name, schedule, state and last run; also lists the owner\'s devices. With request_id: a job request\'s state and its job id once approved, not device job results.',
     inputSchema: { type: 'object', additionalProperties: false, properties: { request_id: S, job_id: S } },
   },
   {

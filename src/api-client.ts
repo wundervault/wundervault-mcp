@@ -354,7 +354,8 @@ export class AgentVaultAPI {
   }
 
   /** Vault jobs: an agent's proposed job, sealed for the owner; only the owner can approve it. */
-  async postJobRequest(body: { request_id: string; entry_id: string; ciphertext: string; nonce: string }):
+  async postJobRequest(body: { request_id: string; entry_id?: string; ciphertext: string; nonce: string;
+    kind?: 'computer'; device_fp?: string; target_fp?: string }):
     Promise<{ id: string; state: 'pending'; expires_at: string }> {
     return this.postJson('/agent/job-requests', body);
   }

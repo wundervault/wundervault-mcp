@@ -1473,6 +1473,96 @@ export class BrokerOps {
     }
   }
 
+  /**
+   * SPEC-d19: an agent proposes a job for one of the owner's devices. Inert: sealed for the owner and
+   * posted as a request; only the owner's passkey approval in the vault makes an order. `ownFp` is this
+   * helper's paired fingerprint (device "this").
+   */
+  async deviceJobRequest(args: unknown, ownFp: string | null): Promise<Record<string, unknown>> {
+    const { validateDeviceJobProposal, sealDeviceProposal, requestBody } = await import('./device-job-request.js');
+    const { newRequestId } = await import('./job-request.js');
+    const checked = validateDeviceJobProposal(args);
+    const rec: ActivityRecord = {
+      kind: 'ssh', outcome: 'refused', agent: this.agentName,
+      reason: checked.ok ? `device job request: ${checked.proposal.name}` : 'device job request: invalid proposal',
+      extra: { job_request: true, device_job: true },
+    };
+    let requestId: string | undefined;
+    try {
+      if (!(await this.toolOn('vault_jobs'))) {
+        rec.detail = 'jobs turned off';
+        return { error: 'Scheduled jobs are turned off in Settings → Tools.' };
+      }
+      if (!checked.ok) { rec.detail = checked.reason; return { error: checked.reason }; }
+      const proposal = checked.proposal;
+      const deviceFp = proposal.device === 'this' ? ownFp : proposal.device;
+      if (!deviceFp) {
+        rec.detail = 'helper not paired';
+        return { error: 'This helper app isn\'t paired with the vault, so it has no device to propose for. Name a device from vault_jobs.' };
+      }
+      const runOn = proposal.run_on;
+      if (typeof runOn === 'object' && 'entry_id' in runOn) {
+        rec.entry_id = runOn.entry_id;
+        rec.address = `ssh://${runOn.destination}`;
+        const known = await this.proposalDestinationKnown(runOn.entry_id, runOn.destination);
+        if (!known.ok) { rec.detail = known.reason; return { error: known.reason }; }
+      }
+      const vaultKey = await this.api.ensureVaultKey();
+      requestId = newRequestId();
+      const sealed = sealDeviceProposal(vaultKey, requestId, proposal, this.agentName, new Date().toISOString(), deviceFp);
+      const r = await this.api.postJobRequest(requestBody(requestId, deviceFp, proposal, sealed));
+      rec.outcome = 'sent';
+      return {
+        request_id: r.id,
+        state: r.state,
+        expires_at: r.expires_at,
+        notice: 'The owner approves this on the Jobs page in their vault, with their passkey, and chooses exactly '
+          + 'where it runs. Nothing runs until they approve it. Check vault_jobs with this request_id.',
+      };
+    } catch (e) {
+      const status = (e as { status?: number } | null)?.status;
+      rec.detail = 'could not confirm that the device job request was received';
+      if (!requestId || status === 404 || status === 422 || status === 429) {
+        const detail = firstLine((e as Error)?.message ?? '');
+        return { error: status === 404 ? 'The vault doesn\'t know that device or entry for this agent\'s owner.'
+          : status === 429 ? 'This agent already has 5 job requests waiting for the owner.'
+          : detail || 'The job request could not be prepared. Please try again.' };
+      }
+      return {
+        error: 'The helper could not confirm that the job request was received. Check vault_jobs with this request_id before sending it again.',
+        request_id: requestId,
+      };
+    } finally {
+      this.record(rec);
+    }
+  }
+
+  /** run_on {entry_id, destination}: the agent's own SSH key, already used for (or listed with) that exact login. */
+  private async proposalDestinationKnown(entryId: string, destination: string):
+    Promise<{ ok: true } | { ok: false; reason: string }> {
+    let s;
+    try { s = await this.api.getSecretMeta(entryId); } catch {
+      return { ok: false, reason: 'run_on.entry_id is not one of your SSH entries (see vault_entries_list).' };
+    }
+    if (!modeAllowsSshBroker(s.entry_mode)) return { ok: false, reason: 'run_on.entry_id must be an SSH key.' };
+    const target = normalizeSshTarget(destination);
+    if (!target) return { ok: false, reason: 'run_on.destination must be user@host[:port].' };
+    const cfg = coerceCfg(s.exec_config) as { ssh_hosts?: unknown };
+    const listed = Array.isArray(cfg.ssh_hosts) ? cfg.ssh_hosts.map(String) : [];
+    if (listed.length && checkSshDestination({ kind: 'ssh', destination, remoteArgv: ['true'] } as never, listed).ok) {
+      return { ok: true };
+    }
+    const sealed = s as unknown as { policy_ciphertext?: string | null; policy_nonce?: string | null };
+    const policy = readPolicy({ ciphertext: sealed.policy_ciphertext, nonce: sealed.policy_nonce,
+      vaultKey: await this.api.ensureVaultKey(), entryId, kind: 'stamped' });
+    const approved = policy.ok ? policy.policy?.stamped?.approved ?? [] : [];
+    if (approved.some((item) => item.ssh?.user === target.user && item.ssh.host === target.host && item.ssh.port === target.port)) {
+      return { ok: true };
+    }
+    return { ok: false, reason: `run_on.destination ${destination} isn't a login this key is set up for. `
+      + 'Use the destination vault_entries_list shows for it, after it has connected there once.' };
+  }
+
   async jobRequestStatus(id: unknown): Promise<Record<string, unknown>> {
     if (typeof id !== 'string' || !id.trim() || id.length > 128) {
       return { error: 'Give the request_id returned by vault_job_request.' };

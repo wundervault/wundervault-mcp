@@ -1,0 +1,255 @@
+/**
+ * Device job proposals wait for the owner's passkey approval. Sealing a proposal does
+ * not sign an order, create a job, or grant the agent access to a job's results.
+ */
+import {
+  COMPUTER_JOB_NAME, COMPUTER_MAX_TIMEOUT_S, JOB_ARG, RECIPES,
+  validComputerJobTimeout, validateComputerJobSchedule, validJobFile,
+} from './computer-jobs.js';
+import { canonicalDestination, sealForOwner } from './server-setup.js';
+import type { JobDefinition } from './jobs.js';
+
+export type DeviceJobRunOn = 'this device' | { entry_id: string; destination: string } | { device: string };
+
+export interface DeviceJobProposal {
+  name: string;
+  what: (typeof RECIPES)[number];
+  task: string;
+  device: string;
+  run_on: DeviceJobRunOn;
+  schedule: JobDefinition['schedule'];
+  timeout_s: number;
+  file?: NonNullable<JobDefinition['file']>;
+  why: string;
+}
+
+const FIELDS = ['name', 'what', 'task', 'device', 'run_on', 'schedule', 'timeout_s', 'file', 'why'];
+const REQUIRED = ['name', 'what', 'task', 'schedule', 'why'];
+const ENTRY_ID = /^[A-Za-z0-9_-]{8,64}$/;
+// Fingerprints are opaque identifiers from vault_jobs, not device names or addresses.
+const FINGERPRINT = /^[A-Za-z0-9][A-Za-z0-9_:+/=-]{0,255}$/;
+// The owner's job form offers exactly these (vault-cjobs.js TIMEOUTS / SIZES): a proposal the form would refuse
+// is refused here first, with a reason the agent can act on.
+export const PROPOSAL_TIMEOUTS = [300, 900, 3600, 10800, 21600] as const;
+export const PROPOSAL_SIZES = [100_000_000, 1_000_000_000, 5_000_000_000, 20_000_000_000, 100_000_000_000,
+  1_000_000_000_000] as const;
+const DEFAULT_TIMEOUT_S = 300;
+const DEFAULT_KEEP = 7;
+
+const fingerprintSchema = { type: 'string', pattern: FINGERPRINT.source, minLength: 1, maxLength: 256 } as const;
+
+/** The listed tool and its validator share defaults and the order's existing limits. */
+export const DEVICE_JOB_PROPOSAL_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    name: {
+      type: 'string', minLength: 1, maxLength: 80,
+      allOf: [{ pattern: COMPUTER_JOB_NAME.source }, { pattern: '^\\S(?:[\\s\\S]*\\S)?$' }],
+    },
+    what: { type: 'string', enum: RECIPES },
+    task: { type: 'string', pattern: JOB_ARG.source },
+    device: { ...fingerprintSchema, default: 'this', description: '"this", or a fingerprint from vault_jobs devices.' },
+    run_on: {
+      default: 'this device',
+      oneOf: [
+        { type: 'string', enum: ['this device'] },
+        {
+          type: 'object', additionalProperties: false,
+          properties: {
+            entry_id: { type: 'string', pattern: ENTRY_ID.source },
+            destination: {
+              type: 'string', minLength: 1, pattern: '^[^\\s@]+@[^\\s@]+$',
+              description: 'Canonical user@host[:port], exactly as vault_entries_list shows it (without "as ").',
+            },
+          },
+          required: ['entry_id', 'destination'],
+        },
+        {
+          type: 'object', additionalProperties: false,
+          properties: { device: fingerprintSchema }, required: ['device'],
+        },
+      ],
+    },
+    schedule: {
+      oneOf: [
+        {
+          type: 'object', additionalProperties: false,
+          properties: {
+            kind: { type: 'string', enum: ['daily'] },
+            time: { type: 'string', pattern: '^([01][0-9]|2[0-3]):[0-5][0-9]$' },
+            tz: { type: 'string', minLength: 1, maxLength: 64 },
+          },
+          required: ['kind', 'time', 'tz'],
+        },
+        {
+          type: 'object', additionalProperties: false,
+          properties: {
+            kind: { type: 'string', enum: ['every'] },
+            hours: { type: 'integer', minimum: 1, maximum: 24 },
+            tz: { type: 'string', minLength: 1, maxLength: 64 },
+          },
+          required: ['kind', 'hours', 'tz'],
+        },
+      ],
+    },
+    timeout_s: { type: 'integer', enum: PROPOSAL_TIMEOUTS, default: DEFAULT_TIMEOUT_S,
+      description: 'Seconds: 300, 900, 3600, 10800 or 21600.' },
+    file: {
+      type: 'object', additionalProperties: false,
+      properties: {
+        max_bytes: { type: 'integer', enum: PROPOSAL_SIZES, description: '100 MB, 1 GB, 5 GB, 20 GB, 100 GB or 1 TB (bytes, powers of 1000).' },
+        keep: { type: 'integer', minimum: 1, maximum: 14, default: DEFAULT_KEEP },
+      },
+      required: ['max_bytes'],
+    },
+    why: {
+      type: 'string', minLength: 1, maxLength: 300,
+      pattern: '^(?=[\\s\\S]*\\S)[^\\u0000-\\u001f\\u007f-\\u009f]{1,300}$',
+    },
+  },
+  required: REQUIRED,
+  oneOf: [
+    { properties: { what: { enum: ['run-task'] } }, not: { required: ['file'] } },
+    { properties: { what: { enum: ['fetch-file'] } }, required: ['file'] },
+  ],
+} as const;
+
+function record(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function exact(value: Record<string, unknown>, keys: string[]): boolean {
+  return Object.keys(value).length === keys.length && keys.every(k => Object.hasOwn(value, k));
+}
+
+function fingerprint(value: unknown): value is string {
+  return typeof value === 'string' && value !== 'this' && FINGERPRINT.test(value);
+}
+
+export function validateDeviceJobProposal(
+  input: unknown,
+): { ok: true; proposal: DeviceJobProposal } | { ok: false; reason: string } {
+  if (!record(input) || Object.keys(input).some(k => !FIELDS.includes(k)) ||
+      !REQUIRED.every(k => Object.hasOwn(input, k))) {
+    return { ok: false, reason: 'malformed proposal: use only the listed fields and include all required fields' };
+  }
+  const o = input;
+  if (typeof o.name !== 'string' || !COMPUTER_JOB_NAME.test(o.name) || o.name.trim() !== o.name) {
+    return { ok: false, reason: 'name must be 1 to 80 characters, without control characters or surrounding whitespace' };
+  }
+  if (!(RECIPES as readonly unknown[]).includes(o.what)) {
+    return { ok: false, reason: 'what must be run-task or fetch-file' };
+  }
+  if (typeof o.task !== 'string' || !JOB_ARG.test(o.task)) {
+    return { ok: false, reason: 'task must be 1 to 48 lowercase letters, digits, underscores or hyphens, starting with a letter or digit' };
+  }
+  if (typeof o.why !== 'string' || !/^[^\p{Cc}]{1,300}$/u.test(o.why) || !o.why.trim()) {
+    return { ok: false, reason: 'why must be 1 to 300 characters, without control characters' };
+  }
+  const device = Object.hasOwn(o, 'device') ? o.device : 'this';
+  if (device !== 'this' && !fingerprint(device)) {
+    return { ok: false, reason: 'device must be "this" or a device fingerprint from vault_jobs' };
+  }
+
+  const target = Object.hasOwn(o, 'run_on') ? o.run_on : 'this device';
+  let runOn: DeviceJobRunOn;
+  if (target === 'this device') {
+    runOn = target;
+  } else if (record(target) && exact(target, ['device']) && fingerprint(target.device)) {
+    runOn = { device: target.device };
+  } else if (record(target) && exact(target, ['entry_id', 'destination'])) {
+    if (typeof target.entry_id !== 'string' || !ENTRY_ID.test(target.entry_id)) {
+      return { ok: false, reason: 'run_on.entry_id must be the id of one of your own SSH entries' };
+    }
+    const destination = canonicalDestination(target.destination);
+    if (typeof target.destination !== 'string' || !destination || destination.text !== target.destination) {
+      return { ok: false, reason: 'run_on.destination must be canonical user@host[:port], exactly as vault_entries_list shows it' };
+    }
+    runOn = { entry_id: target.entry_id, destination: destination.text };
+  } else {
+    return { ok: false, reason: 'run_on must be "this device", {entry_id, destination}, or {device: fingerprint}' };
+  }
+
+  const schedule = validateComputerJobSchedule(o.schedule, 0);
+  if (!schedule.ok) {
+    return { ok: false, reason: schedule.reason === 'bad timezone'
+      ? 'schedule.tz must be a valid time zone'
+      : 'schedule must be daily {kind, time: HH:MM, tz} or every {kind, hours: 1 to 24, tz}' };
+  }
+  const timeout = Object.hasOwn(o, 'timeout_s') ? o.timeout_s : DEFAULT_TIMEOUT_S;
+  if (!validComputerJobTimeout(timeout) || !(PROPOSAL_TIMEOUTS as readonly number[]).includes(timeout)) {
+    return { ok: false, reason: `timeout_s must be one of ${PROPOSAL_TIMEOUTS.join(', ')}` };
+  }
+
+  const hasFile = Object.hasOwn(o, 'file');
+  if (hasFile !== (o.what === 'fetch-file')) {
+    return { ok: false, reason: 'file is required for fetch-file and is not allowed for run-task' };
+  }
+  let file: DeviceJobProposal['file'];
+  if (hasFile) {
+    const raw = record(o.file) && !Object.hasOwn(o.file, 'keep') ? { ...o.file, keep: DEFAULT_KEEP } : o.file;
+    const checked = validJobFile(raw);
+    if (!checked || !(PROPOSAL_SIZES as readonly number[]).includes(checked.max_bytes)) {
+      return { ok: false, reason: `file must be {max_bytes: one of ${PROPOSAL_SIZES.join(', ')}, keep: 1 to 14}` };
+    }
+    file = checked;
+  }
+
+  return {
+    ok: true,
+    proposal: {
+      name: o.name, what: o.what as DeviceJobProposal['what'], task: o.task,
+      device: device as string, run_on: runOn, schedule: schedule.schedule,
+      timeout_s: timeout, ...(file ? { file } : {}), why: o.why,
+    },
+  };
+}
+
+export function sealDeviceProposal(
+  vaultKey: Uint8Array,
+  requestId: string,
+  proposal: DeviceJobProposal,
+  agentName: string,
+  nowIso: string,
+  deviceFp: string,
+): { ciphertext: string; nonce: string } {
+  return sealForOwner(vaultKey, `wv-cjob-request-v1|${requestId}`, {
+    v: 1,
+    type: 'cjob-request',
+    request_id: requestId,
+    agent_name: agentName,
+    created_at: nowIso,
+    device_fp: deviceFp,
+    name: proposal.name,
+    what: proposal.what,
+    task: proposal.task,
+    run_on: proposal.run_on,
+    schedule: proposal.schedule,
+    timeout_s: proposal.timeout_s,
+    ...(proposal.file ? { file: proposal.file } : {}),
+    why: proposal.why,
+  });
+}
+
+/** deviceFp is the resolved running device, not the optional run_on target. */
+export function requestBody(
+  requestId: string,
+  deviceFp: string,
+  proposal: DeviceJobProposal,
+  sealed: { ciphertext: string; nonce: string },
+): {
+  request_id: string; kind: 'computer'; device_fp: string; ciphertext: string; nonce: string;
+  entry_id?: string; target_fp?: string;
+} {
+  const target = proposal.run_on;
+  return {
+    request_id: requestId,
+    kind: 'computer',
+    device_fp: deviceFp,
+    ciphertext: sealed.ciphertext,
+    nonce: sealed.nonce,
+    ...(typeof target === 'object' && 'entry_id' in target ? { entry_id: target.entry_id } : {}),
+    ...(typeof target === 'object' && 'device' in target ? { target_fp: target.device } : {}),
+  };
+}

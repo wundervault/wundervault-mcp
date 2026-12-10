@@ -28,6 +28,7 @@ import { loopbackGuard, ownHostKeys, readJobsHere, type JobsHere } from './jobs-
 export const COMPUTER_ROUTE_ID = 'computer-jobs';
 export const RECIPES = ['fetch-file', 'run-task'] as const;
 export const JOB_ARG = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+export const COMPUTER_JOB_NAME = /^[^\p{C}]{1,80}$/u;
 export const JOBS_CA_DOMAIN = 'wundervault-broker-jobs-ca-v1';
 const ID = /^[A-Za-z0-9_-]{8,64}$/;
 const USER = /^[a-z_][a-z0-9_-]{0,31}$/;
@@ -35,6 +36,28 @@ const SERVER_ID = /^[A-Za-z0-9_-]{1,32}$/;
 /** A computer may be off for a while (a NAS asleep): an order stays good for a day, like the site's. */
 const ORDER_LIFETIME_MS = 25 * 3_600_000;
 export const COMPUTER_MAX_TIMEOUT_S = 6 * 3600;
+export { validJobFile };
+
+/** Shared with proposals: the same daily/every schedule accepted in an owner's order. */
+export function validateComputerJobSchedule(schedule: unknown, nowMs: number):
+  { ok: true; schedule: JobDefinition['schedule'] } | { ok: false; reason: string } {
+  if (!record(schedule) ||
+      !(schedule.kind === 'daily' && exact(schedule, ['kind', 'time', 'tz']) &&
+        typeof schedule.time === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(schedule.time) ||
+        schedule.kind === 'every' && exact(schedule, ['kind', 'hours', 'tz']) &&
+        Number.isInteger(schedule.hours) && (schedule.hours as number) >= 1 && (schedule.hours as number) <= 24) ||
+      typeof schedule.tz !== 'string' || schedule.tz.length < 1 || schedule.tz.length > 64) {
+    return { ok: false, reason: 'bad schedule' };
+  }
+  try { new Intl.DateTimeFormat('en-US', { timeZone: schedule.tz }).format(new Date(nowMs)); } catch {
+    return { ok: false, reason: 'bad timezone' };
+  }
+  return { ok: true, schedule: { ...schedule } as JobDefinition['schedule'] };
+}
+
+export function validComputerJobTimeout(timeout: unknown): timeout is number {
+  return Number.isInteger(timeout) && (timeout as number) >= 1 && (timeout as number) <= COMPUTER_MAX_TIMEOUT_S;
+}
 
 // ── identities ──────────────────────────────────────────────────────────────
 
@@ -201,7 +224,7 @@ export function validateComputerJobOrder(o: unknown, fingerprint: string, nowMs:
   if (issued > nowMs + 2 * 60_000 || expires <= nowMs) return { ok: false, reason: 'expired' };
   if (![o.order_id, o.job_id].every((v) => typeof v === 'string' && ID.test(v)) ||
       !Number.isInteger(o.version) || (o.version as number) < 1 || (o.version as number) > 1e6 ||
-      typeof o.name !== 'string' || !/^[^\p{C}]{1,80}$/u.test(o.name) || o.name.trim() !== o.name) {
+      typeof o.name !== 'string' || !COMPUTER_JOB_NAME.test(o.name) || o.name.trim() !== o.name) {
     return { ok: false, reason: 'malformed' };
   }
   if (!(RECIPES as readonly unknown[]).includes(o.recipe)) return { ok: false, reason: 'unknown job type' };
@@ -217,19 +240,9 @@ export function validateComputerJobOrder(o: unknown, fingerprint: string, nowMs:
   if (!target || !dest || target.host !== s.host || target.port !== s.port || dest.user !== s.user) {
     return { ok: false, reason: 'bad server' };
   }
-  const schedule = o.schedule;
-  if (!record(schedule) ||
-      !(schedule.kind === 'daily' && exact(schedule, ['kind', 'time', 'tz']) &&
-        typeof schedule.time === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(schedule.time) ||
-        schedule.kind === 'every' && exact(schedule, ['kind', 'hours', 'tz']) &&
-        Number.isInteger(schedule.hours) && (schedule.hours as number) >= 1 && (schedule.hours as number) <= 24) ||
-      typeof schedule.tz !== 'string' || schedule.tz.length < 1 || schedule.tz.length > 64) {
-    return { ok: false, reason: 'bad schedule' };
-  }
-  try { new Intl.DateTimeFormat('en-US', { timeZone: schedule.tz }).format(new Date(nowMs)); } catch {
-    return { ok: false, reason: 'bad timezone' };
-  }
-  if (!Number.isInteger(o.timeout_s) || (o.timeout_s as number) < 1 || (o.timeout_s as number) > COMPUTER_MAX_TIMEOUT_S) {
+  const schedule = validateComputerJobSchedule(o.schedule, nowMs);
+  if (!schedule.ok) return schedule;
+  if (!validComputerJobTimeout(o.timeout_s)) {
     return { ok: false, reason: 'bad timeout' };
   }
   // A file comes back only from fetch-file, and fetch-file always keeps one.
@@ -250,7 +263,7 @@ export function validateComputerJobOrder(o: unknown, fingerprint: string, nowMs:
       job_id: o.job_id as string, version: o.version as number, name: o.name,
       entry_id: o.job_id as string, destination: dest.text,
       argv: [o.recipe as string, o.arg, String(o.timeout_s)],
-      schedule: { ...schedule } as JobDefinition['schedule'], timeout_s: o.timeout_s as number,
+      schedule: schedule.schedule, timeout_s: o.timeout_s,
       ...(file ? { file } : {}),
       computer: { recipe: o.recipe as 'fetch-file' | 'run-task', arg: o.arg, server_id: s.id,
         host_key: s.host_key as string, reply_key: o.reply_key },

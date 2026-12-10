@@ -1323,6 +1323,15 @@ class AgentDaemon {
         }) as unknown as Record<string, unknown>;
       }
 
+      case 'device_job_request': {
+        // SPEC-d19: only the proposal's own fields; the message also carries op and the agent's token.
+        const m = msg as Record<string, unknown>;
+        const proposal = Object.fromEntries(['name', 'what', 'task', 'device', 'run_on', 'schedule', 'timeout_s', 'file', 'why']
+          .filter((k) => Object.hasOwn(m, k)).map((k) => [k, m[k]]));
+        const { readPaired } = await import('./pair.js');
+        return await ops.deviceJobRequest(proposal, readPaired()?.fingerprint ?? null) as unknown as Record<string, unknown>;
+      }
+
       case 'job_request_status': {
         return await ops.jobRequestStatus(msg.request_id) as unknown as Record<string, unknown>;
       }
