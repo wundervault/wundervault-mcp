@@ -321,10 +321,18 @@ export function dueKind(
     job.last_scheduled === slot.toISOString()) return null;
 
   const age = now.getTime() - slot.getTime();
-  if (job.def.schedule.kind === 'minutes') {
-    return age > job.def.schedule.every * MINUTE_MS ? null : 'schedule';
+  const schedule = job.def.schedule;
+  if (schedule.kind === 'minutes') {
+    return age > schedule.every * MINUTE_MS ? null : 'schedule';
   }
-  return age > HOUR_MS ? 'catch-up' : 'schedule';
+  if (age <= HOUR_MS) return 'schedule';
+  // Some days only: a missed run is made up the same day, never on a day the owner left out
+  // (a Mon–Fri job down on Friday does not run on Saturday; review s2 r1 B2).
+  if (schedule.kind === 'daily' && schedule.days !== undefined) {
+    const day = (ms: number) => new Date(wallMs(ms, schedule.tz)).toISOString().slice(0, 10);
+    if (day(now.getTime()) !== day(slot.getTime())) return null;
+  }
+  return 'catch-up';
 }
 
 /** SPEC-s2: an agent's one-line view of the site's plain schedule fields (vault_jobs). */

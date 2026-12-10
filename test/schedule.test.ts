@@ -719,3 +719,15 @@ describe('scheduleText (what an agent sees in vault_jobs)', () => {
     expect(scheduleText({ schedule_kind: 'weekly' })).toBe('schedule unavailable');
   });
 });
+
+describe('some days: a missed run is made up only the same day (review s2 r1 B2)', () => {
+  it('Mon–Fri job down from Friday 08:00 does not catch up on Saturday; it does later on Friday', async () => {
+    const { dueKind } = await import('../src/schedule.js');
+    const job = (last?: string) => ({ state: 'active', applied_at: '2026-11-01T00:00:00.000Z', last_scheduled: last ?? null,
+      def: { schedule: { kind: 'daily' as const, time: '08:00', tz: 'UTC', days: ['mon', 'tue', 'wed', 'thu', 'fri'] as any } } });
+    // Friday 2026-12-11 08:00 UTC slot.
+    expect(dueKind(job(), new Date('2026-12-11T15:00:00Z'))).toBe('catch-up');
+    expect(dueKind(job(), new Date('2026-12-12T10:00:00Z'))).toBeNull();
+    expect(dueKind(job(), new Date('2026-12-14T08:10:00Z'))).toBe('schedule');
+  });
+});
