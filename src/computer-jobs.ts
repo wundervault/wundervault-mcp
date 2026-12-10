@@ -21,6 +21,7 @@ import { JobStore, type JobDefinition, type JobRoute, type JobRun, type JobStatu
   validJobFile, diskReserve, diskSpace, type StoredJob } from './jobs.js';
 import { canonicalDestination, type ServerRunner } from './server-setup.js';
 import { systemRoot } from './paths.js';
+import { periodMs, validateSchedule } from './schedule.js';
 import { runSshWithAgent, startAgent, type LoadedIdentity } from './ssh-agent.js';
 import { jobCertificate } from './ssh-cert.js';
 import { isSshHostKey, knownHostsLine, normalizeSshTarget } from './ssh-pin.js';
@@ -40,21 +41,10 @@ const ORDER_LIFETIME_MS = 25 * 3_600_000;
 export const COMPUTER_MAX_TIMEOUT_S = 6 * 3600;
 export { validJobFile };
 
-/** Shared with proposals: the same daily/every schedule accepted in an owner's order. */
+/** Shared with proposals: the same schedules accepted in an owner's order (SPEC-s2: schedule.ts). */
 export function validateComputerJobSchedule(schedule: unknown, nowMs: number):
   { ok: true; schedule: JobDefinition['schedule'] } | { ok: false; reason: string } {
-  if (!record(schedule) ||
-      !(schedule.kind === 'daily' && exact(schedule, ['kind', 'time', 'tz']) &&
-        typeof schedule.time === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(schedule.time) ||
-        schedule.kind === 'every' && exact(schedule, ['kind', 'hours', 'tz']) &&
-        Number.isInteger(schedule.hours) && (schedule.hours as number) >= 1 && (schedule.hours as number) <= 24) ||
-      typeof schedule.tz !== 'string' || schedule.tz.length < 1 || schedule.tz.length > 64) {
-    return { ok: false, reason: 'bad schedule' };
-  }
-  try { new Intl.DateTimeFormat('en-US', { timeZone: schedule.tz }).format(new Date(nowMs)); } catch {
-    return { ok: false, reason: 'bad timezone' };
-  }
-  return { ok: true, schedule: { ...schedule } as JobDefinition['schedule'] };
+  return validateSchedule(schedule, nowMs);
 }
 
 export function validComputerJobTimeout(timeout: unknown): timeout is number {
@@ -266,6 +256,10 @@ export function validateComputerJobOrder(o: unknown, fingerprint: string, nowMs:
   if (hasFile !== (o.recipe === 'fetch-file')) return { ok: false, reason: 'bad file' };
   const file = hasFile ? validJobFile(o.file) : undefined;
   if (file === null) return { ok: false, reason: 'bad file' };
+  // SPEC-s2 check 11: a 15/30-minute job must finish before its next slot.
+  if (schedule.schedule.kind === 'minutes' && (o.timeout_s as number) * 1000 >= periodMs(schedule.schedule)) {
+    return { ok: false, reason: 'timeout_s must be shorter than the time between runs' };
+  }
   let reply: Buffer;
   try { reply = Buffer.from(String(o.reply_key), 'base64'); } catch { return { ok: false, reason: 'malformed' }; }
   if (typeof o.reply_key !== 'string' || reply.length !== 32 || reply.toString('base64') !== o.reply_key) {

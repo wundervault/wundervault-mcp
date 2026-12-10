@@ -10,9 +10,9 @@ import { canonicalDestination, type ServerRunner } from './server-setup.js';
 
 export type JobState = 'active' | 'paused' | 'deleted';
 export type JobTrigger = 'schedule' | 'run-now' | 'catch-up';
-export type JobSchedule =
-  | { kind: 'daily'; time: string; tz: string }
-  | { kind: 'every'; hours: number; tz: string };
+// SPEC-s2: one schedule format for both job kinds, kept in schedule.ts.
+import { dueKind as scheduleDueKind, lastSlot, periodMs, validateSchedule, type JobSchedule } from './schedule.js';
+export { lastSlot, periodMs, validateSchedule, type JobSchedule };
 
 export interface JobDefinition {
   v: 1;
@@ -193,24 +193,16 @@ export function validateJobOrder(
       o.argv.reduce((n: number, v: string) => n + Buffer.byteLength(v, 'utf8'), 0) > 16 * 1024) {
     return { ok: false, reason: 'bad argv' };
   }
-  const schedule = o.schedule;
-  if (!record(schedule) ||
-      !(schedule.kind === 'daily' && exact(schedule, ['kind', 'time', 'tz']) &&
-        typeof schedule.time === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(schedule.time) ||
-        schedule.kind === 'every' && exact(schedule, ['kind', 'hours', 'tz']) &&
-        Number.isInteger(schedule.hours) && (schedule.hours as number) >= 1 && (schedule.hours as number) <= 24)) {
-    return { ok: false, reason: 'bad schedule' };
-  }
-  if (typeof schedule.tz !== 'string' || schedule.tz.length < 1 || schedule.tz.length > 64) {
-    return { ok: false, reason: 'bad timezone' };
-  }
-  try {
-    new Intl.DateTimeFormat('en-US', { timeZone: schedule.tz }).format(new Date(nowMs));
-  } catch {
-    return { ok: false, reason: 'bad timezone' };
-  }
+  const checkedSchedule = validateSchedule(o.schedule, nowMs);
+  if (!checkedSchedule.ok) return checkedSchedule;
+  const schedule = checkedSchedule.schedule;
   if (!Number.isInteger(o.timeout_s) || (o.timeout_s as number) < 10 || (o.timeout_s as number) > JOB_MAX_TIMEOUT_S) {
     return { ok: false, reason: 'bad timeout' };
+  }
+  // SPEC-s2 check 11: a 15/30-minute job must finish before its next slot. (Older kinds are not
+  // re-checked here: jobs already saved must keep loading.)
+  if (schedule.kind === 'minutes' && (o.timeout_s as number) * 1000 >= periodMs(schedule)) {
+    return { ok: false, reason: 'timeout_s must be shorter than the time between runs' };
   }
   const file = Object.hasOwn(o, 'file') ? validJobFile(o.file) : undefined;
   if (file === null) return { ok: false, reason: 'bad file' };
@@ -221,7 +213,7 @@ export function validateJobOrder(
       order_id: o.order_id as string, issued_at: o.issued_at as string, expires_at: o.expires_at as string,
       job_id: o.job_id as string, version: o.version as number, name: o.name,
       entry_id: o.entry_id as string, destination: destination.text, argv: [...o.argv] as string[],
-      schedule: { ...schedule } as JobSchedule, timeout_s: o.timeout_s as number,
+      schedule, timeout_s: o.timeout_s as number,
       ...(file ? { file } : {}),
     },
   };
@@ -403,72 +395,8 @@ export function failureTail(stdout: string, stderr: string, error?: string): str
   return Buffer.from(lines, 'utf8').subarray(-4096).toString('utf8');
 }
 
-const formatters = new Map<string, Intl.DateTimeFormat>();
-
-function wallMs(ms: number, tz: string): number {
-  let formatter = formatters.get(tz);
-  if (!formatter) {
-    formatter = new Intl.DateTimeFormat('en-US', {
-      timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit',
-      hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
-    });
-    formatters.set(tz, formatter);
-  }
-  const parts: Record<string, number> = {};
-  for (const part of formatter.formatToParts(new Date(ms))) {
-    if (part.type !== 'literal') parts[part.type] = Number(part.value);
-  }
-  return Date.UTC(parts.year!, parts.month! - 1, parts.day!, parts.hour!, parts.minute!, parts.second!);
-}
-
-/** First occurrence of a wall minute, advancing through a DST gap to the next valid minute. */
-function wallSlot(target: number, tz: string): number | null {
-  const offsets = new Set<number>();
-  for (let hours = -48; hours <= 48; hours += 6) {
-    const sample = target + hours * 3_600_000;
-    offsets.add(wallMs(sample, tz) - sample);
-  }
-  for (let minutes = 0; minutes <= 24 * 60; minutes++) {
-    const wall = target + minutes * 60_000;
-    const matches: number[] = [];
-    for (const offset of offsets) {
-      const instant = wall - offset;
-      if (wallMs(instant, tz) === wall) matches.push(instant);
-    }
-    if (matches.length) return Math.min(...matches);
-  }
-  return null;
-}
-
-/**
- * Every-N-hours schedules need their persisted anchor, supplied as the third argument.
- * Slot zero is applied_at; dueKind deliberately excludes that initial slot.
- */
-export function lastSlot(now: Date, schedule: JobSchedule, appliedAt?: string | Date): Date | null {
-  const ms = now.getTime();
-  if (!Number.isFinite(ms)) return null;
-  if (schedule.kind === 'every') {
-    const anchor = appliedAt instanceof Date ? appliedAt.getTime() : isoMs(appliedAt);
-    if (!Number.isFinite(anchor) || ms < anchor) return null;
-    const period = schedule.hours * 3_600_000;
-    return new Date(anchor + Math.floor((ms - anchor) / period) * period);
-  }
-  const local = new Date(wallMs(ms, schedule.tz));
-  const [hours, minutes] = schedule.time.split(':').map(Number);
-  const target = Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate(), hours, minutes);
-  // Three preceding local dates also cover an entirely skipped calendar date.
-  for (let days = 0; days <= 3; days++) {
-    const slot = wallSlot(target - days * 86_400_000, schedule.tz);
-    if (slot !== null && slot <= ms) return new Date(slot);
-  }
-  return null;
-}
-
 export function dueKind(job: StoredJob, now: Date): 'schedule' | 'catch-up' | null {
-  if (job.state !== 'active') return null;
-  const slot = lastSlot(now, job.def.schedule, job.applied_at);
-  if (!slot || slot.getTime() <= Date.parse(job.applied_at) || job.last_scheduled === slot.toISOString()) return null;
-  return now.getTime() - slot.getTime() > 3_600_000 ? 'catch-up' : 'schedule';
+  return scheduleDueKind(job, now);
 }
 
 function privateDir(dir: string): void {
