@@ -1,3 +1,5 @@
+import v8 from 'node:v8';
+import vm from 'node:vm';
 /**
  * Jobs that bring a file back (site SPEC-job-file-pull-2026-11-24). Stdout streams into one
  * private file the helper names; size and disk-space stops; nothing partial is ever kept.
@@ -292,20 +294,25 @@ describe('streaming through the real ssh runner', () => {
     // memory reading below then counted or not depending on when it was collected (failed on BB80 12-09).
     const h = createHash('sha256');
     const fd = fs.openSync(src, 'w');
-    // 200 MB against a 100 MB ceiling: a runner that held the file would need 200+; freed chunks waiting for
-    // collection on a busy machine (80 MB seen on BB80 12-09 with 50 MB vs 64) stay well under.
     for (let i = 0; i < 200; i++) { const c = randomBytes(1024 * 1024); h.update(c); fs.writeSync(fd, c); }
     fs.closeSync(fd);
     const want = h.digest('hex');
-    if (global.gc) global.gc();
-    const before = process.memoryUsage().rss;
+    // Memory still in use (heap + buffers) after a forced collection, sampled while the file streams. The
+    // process size (RSS) was the wrong measure: freed buffers the allocator has not returned yet grew with the
+    // file on a busy BB80 (160+ MB for 200 MB, 12-09) although nothing held them. A runner that kept the file
+    // would show most of 200 MB still in use here.
+    v8.setFlagsFromString('--expose-gc');
+    const gc = vm.runInNewContext('gc') as () => void;
+    const live = () => { gc(); const m = process.memoryUsage(); return m.heapUsed + m.arrayBuffers; };
+    const before = live();
     let peak = before;
-    const t = setInterval(() => { peak = Math.max(peak, process.memoryUsage().rss); }, 5);
+    const t = setInterval(() => { peak = Math.max(peak, live()); }, 200);
     const run = await withFakeSsh(`cat '${src}'`, () => runJob(viaSsh,
       stored(definition({ file: { max_bytes: 256 * 1024 * 1024, keep: 3 } })), 'schedule', dir, () => now, plenty));
     clearInterval(t);
+    peak = Math.max(peak, live());
     expect(run).toMatchObject({ ok: true, bytes: 200 * 1024 * 1024, sha256: want });
-    expect(peak - before).toBeLessThan(100 * 1024 * 1024);
+    expect(peak - before).toBeLessThan(32 * 1024 * 1024);
   });
 
   it('a server that never stops is cut at max_bytes and the command is killed (check 12)', async () => {
