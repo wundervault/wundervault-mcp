@@ -279,16 +279,17 @@ test('requestBody has only request metadata and the one site-checked target iden
   assert.equal(Object.hasOwn(common, 'job_id'), false);
 });
 
-test('the new tool shares the jobs switch, needs no entry, and has full help', () => {
+test('the new tool shares the jobs switch, needs an SSH key like vault_jobs, and has full help', () => {
   assert.equal(SWITCH_OF.vault_device_job_request, 'vault_jobs');
-  assert.equal(Object.hasOwn(NEEDS_KEY, 'vault_device_job_request'), false);
+  assert.deepEqual(NEEDS_KEY.vault_device_job_request, ['BROKER_SSH_AGENT']);
   const definition = TOOL_DEFS.find(t => t.name === 'vault_device_job_request');
   assert.ok(definition);
   assert.equal(definition.inputSchema, DEVICE_JOB_PROPOSAL_SCHEMA);
   assert.equal(DEVICE_JOB_PROPOSAL_SCHEMA.additionalProperties, false);
   assert.deepEqual(DEVICE_JOB_PROPOSAL_SCHEMA.required, ['name', 'what', 'task', 'schedule', 'why']);
-  assert.ok(visibleTools({ switches: { vault_jobs: true }, modes: [] }, {}).some(t => t.name === definition.name));
-  assert.equal(visibleTools({ switches: { vault_jobs: false }, modes: [] }, {}).some(t => t.name === definition.name), false);
+  assert.ok(visibleTools({ switches: { vault_jobs: true }, modes: ['BROKER_SSH_AGENT'] }, {}).some(t => t.name === definition.name));
+  assert.equal(visibleTools({ switches: { vault_jobs: true }, modes: ['BROKER_HTTP'] }, {}).some(t => t.name === definition.name), false);
+  assert.equal(visibleTools({ switches: { vault_jobs: false }, modes: ['BROKER_SSH_AGENT'] }, {}).some(t => t.name === definition.name), false);
   assert.match(TOOL_HELP.vault_device_job_request!, /Example 1/);
   assert.match(TOOL_HELP.vault_device_job_request!, /Example 2/);
   assert.match(TOOL_HELP.vault_device_job_request!, /passkey/);

@@ -20,7 +20,9 @@ export const SWITCH_OF: Record<string, string> = {
 export const NEEDS_KEY: Record<string, string[]> = {
   vault_call: ['BROKER_HTTP'], vault_new_key: ['BROKER_HTTP'], vault_send_secret: ['BROKER_HTTP'],
   vault_2fa_code: ['BROKER_HTTP'], vault_ssh_exec: ['BROKER_SSH_AGENT'], vault_git: ['BROKER_SSH_AGENT'],
-  vault_job_request: ['BROKER_SSH_AGENT'], vault_jobs: ['BROKER_SSH_AGENT'], vault_job_run_now: ['BROKER_SSH_AGENT'],
+  vault_job_request: ['BROKER_SSH_AGENT'], vault_jobs: ['BROKER_SSH_AGENT'],
+  // SPEC-d19: same as vault_jobs, which lists the devices it names.
+  vault_device_job_request: ['BROKER_SSH_AGENT'], vault_job_run_now: ['BROKER_SSH_AGENT'],
   vault_pay: ['BROKER_WALLET'], vault_sign: ['BROKER_SIGN'],
 };
 
