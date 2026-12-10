@@ -19,7 +19,10 @@ jobs, r2) — one schedule format, one set of rules, on both sides.
 
 ## Running (helper)
 
-- DST: a skipped wall time runs at the next valid minute; a repeated hour runs once (as today's daily).
+- DST: a skipped wall time runs at the next valid minute for daily/monthly; a repeated hour runs once for them. `minutes` follow real time (review s2 r1 F1, r2 B2): a skipped wall minute has no slot, and a repeated one runs twice, an hour apart.
+- Some days (`days`): a run, on time, late or made up, happens only on its own local date (r1 B2, r2 F1).
+- Pause/resume (r2 B3): resuming restarts the schedule from that moment; runs that fell while paused are neither made up by the helper nor reported missed by the site.
+- Words use the owner-approved 12-hour clock ("Every day at 6:20 AM"); the 24-hour examples in the table are superseded (r2 F2).
 - `minutes` slots are wall minutes in `tz` where (minute − offset) mod every = 0.
 - No backlog: after downtime at most ONE catch-up run (the latest missed slot), as today, for
   `daily`/`every`/`monthly`. `minutes` jobs NEVER catch up: a slot more than `every` minutes old is
@@ -39,9 +42,9 @@ jobs, r2) — one schedule format, one set of rules, on both sides.
   `schedule_kind`, `schedule_time`, `schedule_hours` (as today) plus `schedule_days` (text, "mon,wed"),
   `schedule_every` (15/30), `schedule_offset`, `schedule_day` (1–28). Same validation as the helper.
 - One Python module `app/schedules.py`: `validate(fields)`, `last_slot(job, now)`, `next_slot(job, now)`,
-  `words(job)`; `_is_missed` and home_summary use it (no per-kind code left in jobs.py/home_summary.py).
+  (words live in the browser, vault-schedule.js; the site has no Python words(), r2 F3); `_is_missed` and home_summary use it (no per-kind code left in jobs.py/home_summary.py).
 - Missed: the latest slot that is past grace has no run (or skipped run) at/after it − 5 min; slots
-  within 12 h of saving don't count (as today) — for `minutes`, within 2× every.
+  within 1 h of saving don't count (was 12 h; r2 B1) — for `minutes`, within 2× every.
   Default grace: `minutes` 60, others 30.
 - One JS module `vault-schedule.js`: words, the form's schedule fieldset, reading it. Used by the
   computer-job form, the agent-job pages, D19 proposal cards, Jobs list and Home.
@@ -61,7 +64,7 @@ Monthly (day 1–28 + time). Review sentence uses the same words. Editing a job 
 4. `minutes` 15 offset 7 is due at :07 :22 :37 :52 local; after 3 h down it does NOT run a catch-up.
 5. `daily`/`monthly`/`every` after downtime run exactly one catch-up (existing rule kept).
 6. DST spring-forward: a 02:30 daily job runs at 03:00 that day; fall-back: 01:30 runs once.
-   Also for `minutes` across both changes (no double run in the repeated hour).
+   For `minutes`: no slot in the skipped hour; the repeated hour's slots both run (every real 15/30 minutes).
 7. Overlap: a computer-job run with exit 75 shows "Skipped: still running", counts as run for
    missed-run purposes, and sends no failure alert; an agent-job run with exit 75 is still a failure.
 8. Site `_is_missed` is right for each kind (missed and not-missed cases), incl. a Saturday for a

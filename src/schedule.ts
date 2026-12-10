@@ -201,9 +201,8 @@ function wallSlot(target: number, tz: string): number | null {
 }
 
 /**
- * Search in instant order, not local-clock order: during a repeated hour the
- * latest eligible first occurrence can have a later wall label than "now".
- * Only exact wall-minute matches qualify; skipped minutes are not shifted.
+ * Search in instant order: the latest instant at or before now whose wall minute matches.
+ * Skipped minutes (clocks forward) have no slot; repeated ones (clocks back) are two slots.
  */
 function lastMinutesSlot(
   ms: number,
@@ -234,14 +233,9 @@ function lastMinutesSlot(
     const minute = new Date(wall).getUTCMinutes();
     if ((minute - schedule.offset) % schedule.every !== 0) continue;
 
-    let first = instant;
-    for (const offset of offsets) {
-      const possible = wall - offset;
-      if (possible < first && wallMs(possible, schedule.tz) === wall) {
-        first = possible;
-      }
-    }
-    if (first === instant) return new Date(instant);
+    // Every 15/30 minutes means real minutes: when clocks go back, both 01:07s run (an hour apart),
+    // so the job keeps its cadence (review s2 r2 B2). Daily and monthly still run once.
+    return new Date(instant);
   }
   return null;
 }
@@ -325,14 +319,13 @@ export function dueKind(
   if (schedule.kind === 'minutes') {
     return age > schedule.every * MINUTE_MS ? null : 'schedule';
   }
-  if (age <= HOUR_MS) return 'schedule';
-  // Some days only: a missed run is made up the same day, never on a day the owner left out
-  // (a Mon–Fri job down on Friday does not run on Saturday; review s2 r1 B2).
+  // Some days only: a run, late or made up, happens only on its own day, never on a day the owner
+  // left out (a Mon–Fri 23:30 run is not started at 00:10 on Saturday; review s2 r1 B2, r2 F1).
   if (schedule.kind === 'daily' && schedule.days !== undefined) {
     const day = (ms: number) => new Date(wallMs(ms, schedule.tz)).toISOString().slice(0, 10);
     if (day(now.getTime()) !== day(slot.getTime())) return null;
   }
-  return 'catch-up';
+  return age <= HOUR_MS ? 'schedule' : 'catch-up';
 }
 
 /** SPEC-s2: an agent's one-line view of the site's plain schedule fields (vault_jobs). */

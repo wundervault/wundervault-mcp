@@ -467,32 +467,22 @@ describe('minutes schedules', () => {
     expect(dueKind(stored, now)).toBeNull();
   });
 
-  it('discards an old minutes slot during the repeated hour', () => {
-    const schedule: JobSchedule = {
-      kind: 'minutes',
-      every: 15,
-      offset: 7,
-      tz: NY,
-    };
+  it('keeps its real-time cadence through the repeated hour (review s2 r2 B2)', () => {
+    const schedule: JobSchedule = { kind: 'minutes', every: 15, offset: 7, tz: NY };
     const stored = job(schedule);
-
-    expect(slotAt('2026-11-01T06:10:00Z', schedule))
-      .toBe('2026-11-01T05:52:00.000Z');
-    expect(dueKind(stored, new Date('2026-11-01T06:10:00Z'))).toBeNull();
+    // 06:10Z is 01:10 EST, the second time round: the second 01:07 (06:07Z) is a slot of its own.
+    expect(slotAt('2026-11-01T06:10:00Z', schedule)).toBe('2026-11-01T06:07:00.000Z');
+    expect(dueKind(stored, new Date('2026-11-01T06:10:00Z'))).toBe('schedule');
   });
 
   it('uses a strict every-minutes age limit', () => {
-    const stored = job({
-      kind: 'minutes',
-      every: 30,
-      offset: 0,
-      tz: NY,
-    });
-    expect(slotAt('2026-11-01T06:00:00Z', stored.def.schedule))
-      .toBe('2026-11-01T05:30:00.000Z');
-    expect(dueKind(stored, new Date('2026-11-01T06:00:00Z'))).toBe('schedule');
-    expect(dueKind(stored, new Date('2026-11-01T06:00:00.001Z'))).toBeNull();
-    expect(dueKind(stored, new Date('2026-11-01T07:00:00Z'))).toBe('schedule');
+    const stored = job({ kind: 'minutes', every: 30, offset: 0, tz: NY });
+    expect(slotAt('2026-11-02T15:44:00Z', stored.def.schedule)).toBe('2026-11-02T15:30:00.000Z');
+    expect(dueKind(stored, new Date('2026-11-02T15:44:00Z'))).toBe('schedule');
+    // Already run for 15:30: nothing more until 16:00.
+    stored.last_scheduled = '2026-11-02T15:30:00.000Z';
+    expect(dueKind(stored, new Date('2026-11-02T15:59:59Z'))).toBeNull();
+    expect(dueKind(stored, new Date('2026-11-02T16:00:00Z'))).toBe('schedule');
   });
 });
 
@@ -546,63 +536,23 @@ describe('New York DST in 2026', () => {
       .toBe('2026-03-08T07:00:00.000Z');
   });
 
-  it('keeps only earliest half-hour instants through the entire repeated hour', () => {
-    const schedule: JobSchedule = {
-      kind: 'minutes',
-      every: 30,
-      offset: 0,
-      tz: NY,
-    };
-
-    // 01:00 and 01:30 first occur at 05:00Z and 05:30Z.
-    // Their second occurrences at 06:00Z and 06:30Z are not slots.
-    const throughRepeat = distinctSlots(
-      '2026-11-01T05:00:00Z',
-      '2026-11-01T07:00:00Z',
-      schedule,
-    );
+  it('runs every real half hour through the repeated hour', () => {
+    const schedule: JobSchedule = { kind: 'minutes', every: 30, offset: 0, tz: NY };
+    const throughRepeat = distinctSlots('2026-11-01T05:00:00Z', '2026-11-01T07:00:00Z', schedule);
     expect(throughRepeat).toEqual([
-      '2026-11-01T05:00:00.000Z',
-      '2026-11-01T05:30:00.000Z',
+      '2026-11-01T05:00:00.000Z', '2026-11-01T05:30:00.000Z',
+      '2026-11-01T06:00:00.000Z', '2026-11-01T06:30:00.000Z',
       '2026-11-01T07:00:00.000Z',
     ]);
-    expect(throughRepeat.map(wallLabel)).toEqual(['01:00', '01:30', '02:00']);
-
-    const throughNextHalfHour = distinctSlots(
-      '2026-11-01T05:00:00Z',
-      '2026-11-01T07:30:00Z',
-      schedule,
-    );
-    expect(throughNextHalfHour).toEqual([
-      '2026-11-01T05:00:00.000Z',
-      '2026-11-01T05:30:00.000Z',
-      '2026-11-01T07:00:00.000Z',
-      '2026-11-01T07:30:00.000Z',
-    ]);
-    expect(throughNextHalfHour.map(wallLabel))
-      .toEqual(['01:00', '01:30', '02:00', '02:30']);
+    expect(throughRepeat.map(wallLabel)).toEqual(['01:00', '01:30', '01:00', '01:30', '02:00']);
   });
 
-  it('does not duplicate an offset :07 slot in the repeated wall hour', () => {
-    const schedule: JobSchedule = {
-      kind: 'minutes',
-      every: 15,
-      offset: 7,
-      tz: NY,
-    };
-    const slots = distinctSlots(
-      '2026-11-01T05:00:00Z',
-      '2026-11-01T07:07:00Z',
-      schedule,
-    );
+  it('runs :07 twice in the repeated wall hour, an hour apart', () => {
+    const schedule: JobSchedule = { kind: 'minutes', every: 15, offset: 7, tz: NY };
+    const slots = distinctSlots('2026-11-01T05:00:00Z', '2026-11-01T07:07:00Z', schedule);
     const atSeven = slots.filter(iso => wallLabel(iso).endsWith(':07'));
-
-    expect(atSeven).toEqual([
-      '2026-11-01T05:07:00.000Z',
-      '2026-11-01T07:07:00.000Z',
-    ]);
-    expect(atSeven.map(wallLabel)).toEqual(['01:07', '02:07']);
-    expect(new Set(atSeven.map(wallLabel)).size).toBe(atSeven.length);
+    expect(atSeven).toEqual(['2026-11-01T05:07:00.000Z', '2026-11-01T06:07:00.000Z', '2026-11-01T07:07:00.000Z']);
+    expect(atSeven.map(wallLabel)).toEqual(['01:07', '01:07', '02:07']);
   });
 
   it('has no half-hour slots in the skipped spring hour', () => {
@@ -729,5 +679,15 @@ describe('some days: a missed run is made up only the same day (review s2 r1 B2)
     expect(dueKind(job(), new Date('2026-12-11T15:00:00Z'))).toBe('catch-up');
     expect(dueKind(job(), new Date('2026-12-12T10:00:00Z'))).toBeNull();
     expect(dueKind(job(), new Date('2026-12-14T08:10:00Z'))).toBe('schedule');
+  });
+});
+
+describe('some days: a late run never starts on the next day (review s2 r2 F1)', () => {
+  it('Mon–Fri 23:30 UTC, checked Saturday 00:10: not due', async () => {
+    const { dueKind } = await import('../src/schedule.js');
+    const job = { state: 'active', applied_at: '2026-11-01T00:00:00.000Z', last_scheduled: null,
+      def: { schedule: { kind: 'daily' as const, time: '23:30', tz: 'UTC', days: ['mon', 'tue', 'wed', 'thu', 'fri'] as any } } };
+    expect(dueKind(job, new Date('2026-12-11T23:40:00Z'))).toBe('schedule');
+    expect(dueKind(job, new Date('2026-12-12T00:10:00Z'))).toBeNull();
   });
 });

@@ -109,6 +109,19 @@ describe('job orders', () => {
 });
 
 describe('JobStore', () => {
+  it('resuming a paused job counts its schedule from the resume, so paused runs are not made up (review s2 r2 B3)', () => {
+    const store = storeIn(directory());
+    const old = store.get('job_12345')!.applied_at;
+    store.setState('job_12345', 'paused');
+    expect(store.get('job_12345')!.applied_at).toBe(old);
+    const before = Date.now();
+    store.setState('job_12345', 'active');
+    expect(Date.parse(store.get('job_12345')!.applied_at)).toBeGreaterThanOrEqual(before);
+    const again = store.get('job_12345')!.applied_at;
+    store.setState('job_12345', 'active');
+    expect(store.get('job_12345')!.applied_at).toBe(again);
+  });
+
   it('persists privately, replaces atomically, keeps state and refuses old versions', () => {
     const dir = directory();
     const file = path.join(dir, 'jobs.json');

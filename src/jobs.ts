@@ -319,8 +319,11 @@ export class JobStore {
   setState(id: string, state: JobState): void {
     if (!STATES.includes(state)) throw new Error('invalid job state');
     const all = this.read();
-    if (!all.jobs[id]) return;
-    all.jobs[id]!.state = state;
+    const job = all.jobs[id];
+    if (!job) return;
+    // Resumed: runs that fell while paused are not made up (review s2 r2 B3); count from now.
+    if (job.state === 'paused' && state === 'active') job.applied_at = new Date().toISOString();
+    job.state = state;
     atomicJson(this.file, all);
   }
 
