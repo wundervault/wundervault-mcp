@@ -359,6 +359,9 @@ const ct = process.env.WV_CJOBS_CONTAINER ?? 'wv-admin-test';
     const hostKey = pod(['exec', ct, 'cat', '/etc/ssh/ssh_host_ed25519_key.pub']).trim().split(' ').slice(0, 2).join(' ');
 
     const store = new JobStore(path.join(dir, 'cj.json'), validateStoredComputerJob);
+    // The container answers on 127.0.0.1, which the pass runner treats as this device (SPEC-d18): say the
+    // container is it, so the loopback guard passes for both accounts as on a real device.
+    const pdeps = { ca: () => ca, tmpRoot: dir, local: () => ({ here: { account: 'wv-agent', port }, own: [hostKey] }) };
     const server = { id: 'srv1', user: 'wv-jobs', host, port, host_key: hostKey };
     const everyday = { ...server, user: 'wv-agent' };
     const fetchJob = validateComputerJobOrder(sealed({ server }), FP, Date.now());
@@ -373,13 +376,18 @@ const ct = process.env.WV_CJOBS_CONTAINER ?? 'wv-admin-test';
       postJobRun: async (id: string, run: JobRun) => { posted.push([id, run]); },
     } as unknown as ComputerClient;
     const out = path.join(dir, 'out');
-    const route = computerRoute(client, store, { ca: () => ca, tmpRoot: dir }, out);
+    const route = computerRoute(client, store, pdeps, out);
     const running = new Set<string>();
     await runDue({ store, routes: [route], now: new Date(), running });
     await runDue({ store, routes: [route], now: new Date(Date.now() + 1000), running });   // the second waits on the shared server lock
 
     const byId = new Map(posted.map(([id, r]) => [id, r]));
     const f = byId.get(fetchJob.job.job_id)!; const t = byId.get(taskJob.job.job_id)!;
+    if (!f.ok) {   // say why, plainly (the run's own error is sealed to the owner)
+      const why = await passRunner(store, pdeps).serverRun({ entryId: fetchJob.job.job_id,
+        destination: fetchJob.job.destination, purpose: 'x', argv: () => [...fetchJob.job.argv] });
+      throw new Error('fetch failed: ' + JSON.stringify(why).slice(0, 600));
+    }
     expect(f).toMatchObject({ ok: true, bytes: 300000 });
     const kept = fs.readdirSync(path.join(out, fetchJob.job.job_id)).filter((n) => n.endsWith('.file'));
     expect(kept.length).toBe(1);
@@ -395,14 +403,14 @@ const ct = process.env.WV_CJOBS_CONTAINER ?? 'wv-admin-test';
     const w = validateComputerJobOrder(wrong, FP, Date.now());
     if (!w.ok) throw new Error(w.reason);
     store.apply(w.job, COMPUTER_ROUTE_ID, new Date());
-    const res = await passRunner(store, { ca: () => ca, tmpRoot: dir }).serverRun({ entryId: w.job.job_id, destination: w.job.destination, purpose: 'x', argv: () => [...w.job.argv] });
+    const res = await passRunner(store, pdeps).serverRun({ entryId: w.job.job_id, destination: w.job.destination, purpose: 'x', argv: () => [...w.job.argv] });
     expect('error' in res || res.exitCode !== 0).toBe(true);
     expect('error' in res ? '' : res.stdout).not.toContain('model-fetch ran');
 
     // stop-jobs: a fresh pass is refused.
     const stop = pod(['exec', '-i', ct, 'sh', '-s', '--', 'stop-jobs', 'wv-agent', FP], fs.readFileSync(script, 'utf8'));
     expect(stop).toContain('stopped on wv-agent');
-    const after = await passRunner(store, { ca: () => ca, tmpRoot: dir }).serverRun({ entryId: taskJob.job.job_id, destination: taskJob.job.destination, purpose: 'x', argv: () => [...taskJob.job.argv] });
+    const after = await passRunner(store, pdeps).serverRun({ entryId: taskJob.job.job_id, destination: taskJob.job.destination, purpose: 'x', argv: () => [...taskJob.job.argv] });
     expect('error' in after || after.exitCode !== 0).toBe(true);
   }, 120_000);
 });

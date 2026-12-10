@@ -617,6 +617,7 @@ sshd_admits() {
 jobs_account() {
   if ! getent passwd "$JOBS" >/dev/null; then
     # An empty skeleton (review s1 r1 F1): nothing from /etc/skel, which could hold someone's keys.
+    install -d -o root -g root -m 700 "$STATE"
     sk=$(mktemp -d "$STATE/.skel.XXXXXX")
     useradd -m -k "$sk" -s /bin/sh -c "Wundervault jobs (agents can't sign in)" "$JOBS" || { rmdir "$sk"; die "could not make the account $JOBS"; }
     rmdir "$sk"

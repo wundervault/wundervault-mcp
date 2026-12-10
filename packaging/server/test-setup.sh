@@ -14,7 +14,7 @@ W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 FAILS=0
 pass() { echo "PASS $*"; }
 fail() { echo "FAIL $*"; FAILS=$((FAILS + 1)); }
-expect() { if eval "$2"; then pass "$1"; else fail "$1"; printf '%s\n' "${out:-}" | tail -6 | sed 's/^/   | /'; fi; }
+expect() { if eval "$2"; then pass "$1"; else fail "$1"; printf '%s\n' "${out:-}" | tail -12 | sed 's/^/   | /'; fi; }
 
 sh "$HERE/bundle.sh" >/dev/null
 B=$HERE/wv-setup.bundled.sh
@@ -215,7 +215,13 @@ out=$(admin "sudo sh -s -- allow-jobs wv-agent '$JCA' $JFP" < "$B" 2>&1)
 expect "allow-jobs" '[[ $out == *"PASS jobs from computer $JFP allowed on wv-agent"* && $out != *FAIL* ]]'
 out=$(admin "sudo sh -s -- allow-jobs wv-agent '$JCA' $JFP" < "$B" 2>&1)
 expect "allow-jobs again: still exactly one line, with restrict and the dispatcher" '[[ $(podman exec "$CT" grep -c "wundervault-jobs-ca:$JFP" /home/wv-agent/.ssh/authorized_keys) == 1 && $(podman exec "$CT" grep "wundervault-jobs-ca" /home/wv-agent/.ssh/authorized_keys) == "cert-authority,principals=\"wv-job\",restrict,command=\"/usr/local/lib/wundervault/wv-job\" $JCA wundervault-jobs-ca:$JFP" ]]'
-expect "allow-jobs leaves nothing for the change check to report" '[[ $(daily "sudo -n /usr/local/lib/wundervault/wv-check report") == END ]]'
+# The admin session's own cut-off timer leaves within a second of the session ending (it polls); a
+# report taken in that second lists it. Wait for it, as a later real check would.
+for _i in 1 2 3 4 5 6 7 8 9 10; do podman exec "$CT" sh -c 'ps -u opc -o args= | grep -q "end=\$1"' || break; sleep 1; done
+out=$(daily "sudo -n /usr/local/lib/wundervault/wv-check report" 2>&1)
+[[ $out == END ]] || out="$out
+$(podman exec "$CT" ps -o pid,ppid,etimes,args -u opc 2>&1)"
+expect "allow-jobs leaves nothing for the change check to report" '[[ $out == END ]]'
 expect "the jobs key is not on the admin account" '! podman exec "$CT" grep -q wundervault-jobs-ca /home/opc/.ssh/authorized_keys'
 jcert wv-job
 out=$(job "fetch-file backups 60" 2>&1); rc=$?
