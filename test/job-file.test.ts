@@ -285,24 +285,27 @@ describe('streaming through the real ssh runner', () => {
     }),
   };
 
-  it('50 MB of binary arrives identical with bounded memory (checks 1, 2)', async () => {
+  it('200 MB of binary arrives identical with bounded memory (checks 1, 2)', async () => {
     const dir = directory();
     const src = path.join(directory(), 'src.bin');
     // Written and hashed 1 MB at a time: a 50 MB buffer here (twice) left 100 MB of garbage that the
     // memory reading below then counted or not depending on when it was collected (failed on BB80 12-09).
     const h = createHash('sha256');
     const fd = fs.openSync(src, 'w');
-    for (let i = 0; i < 50; i++) { const c = randomBytes(1024 * 1024); h.update(c); fs.writeSync(fd, c); }
+    // 200 MB against a 100 MB ceiling: a runner that held the file would need 200+; freed chunks waiting for
+    // collection on a busy machine (80 MB seen on BB80 12-09 with 50 MB vs 64) stay well under.
+    for (let i = 0; i < 200; i++) { const c = randomBytes(1024 * 1024); h.update(c); fs.writeSync(fd, c); }
     fs.closeSync(fd);
     const want = h.digest('hex');
     if (global.gc) global.gc();
     const before = process.memoryUsage().rss;
     let peak = before;
     const t = setInterval(() => { peak = Math.max(peak, process.memoryUsage().rss); }, 5);
-    const run = await withFakeSsh(`cat '${src}'`, () => runJob(viaSsh, stored(), 'schedule', dir, () => now, plenty));
+    const run = await withFakeSsh(`cat '${src}'`, () => runJob(viaSsh,
+      stored(definition({ file: { max_bytes: 256 * 1024 * 1024, keep: 3 } })), 'schedule', dir, () => now, plenty));
     clearInterval(t);
-    expect(run).toMatchObject({ ok: true, bytes: 50 * 1024 * 1024, sha256: want });
-    expect(peak - before).toBeLessThan(64 * 1024 * 1024);
+    expect(run).toMatchObject({ ok: true, bytes: 200 * 1024 * 1024, sha256: want });
+    expect(peak - before).toBeLessThan(100 * 1024 * 1024);
   });
 
   it('a server that never stops is cut at max_bytes and the command is killed (check 12)', async () => {
