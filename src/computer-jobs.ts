@@ -30,7 +30,7 @@ import { MAX_STANDINS, PROFILES, dispatcherLine, startGate, type Gate, type Upst
 export { JOBS_ACCOUNT };
 
 export const COMPUTER_ROUTE_ID = 'computer-jobs';
-export const RECIPES = ['fetch-file', 'run-task'] as const;
+export const RECIPES = ['fetch-file', 'run-task', 'export-file'] as const;
 export const JOB_ARG = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 export const COMPUTER_JOB_NAME = /^[^\p{C}]{1,80}$/u;
 export const JOBS_CA_DOMAIN = 'wundervault-broker-jobs-ca-v1';
@@ -268,17 +268,20 @@ export function validateComputerJobOrder(o: unknown, fingerprint: string, nowMs:
   }
   // §1 (SPEC-s1-jobs-account): a file job (a backup) only ever signs in as the jobs account, which agents
   // can't use; never the everyday account they read.
-  if (o.recipe === 'fetch-file' && s.user !== JOBS_ACCOUNT) return { ok: false, reason: 'bad server' };
+  if ((o.recipe === 'fetch-file' || o.recipe === 'export-file') && s.user !== JOBS_ACCOUNT) return { ok: false, reason: 'bad server' };
   const schedule = validateComputerJobSchedule(o.schedule, nowMs);
   if (!schedule.ok) return schedule;
   if (!validComputerJobTimeout(o.timeout_s)) {
     return { ok: false, reason: 'bad timeout' };
   }
-  // A file comes back only from fetch-file, and fetch-file always keeps one.
+  // A file comes back only from fetch-file or export-file, and both always keep one. export-file
+  // is always a backup: checked and sealed (SPEC-s4).
+  const fileRecipe = o.recipe === 'fetch-file' || o.recipe === 'export-file';
   const hasFile = Object.hasOwn(o, 'file');
-  if (hasFile !== (o.recipe === 'fetch-file')) return { ok: false, reason: 'bad file' };
+  if (hasFile !== fileRecipe) return { ok: false, reason: 'bad file' };
   const file = hasFile ? validJobFile(o.file) : undefined;
   if (file === null) return { ok: false, reason: 'bad file' };
+  if (o.recipe === 'export-file' && !file?.backup) return { ok: false, reason: 'bad file' };
   // SPEC-s2 check 11: a 15/30-minute job must finish before its next slot.
   if (schedule.schedule.kind === 'minutes' && (o.timeout_s as number) * 1000 >= periodMs(schedule.schedule)) {
     return { ok: false, reason: 'timeout_s must be shorter than the time between runs' };
@@ -304,7 +307,7 @@ export function validateComputerJobOrder(o: unknown, fingerprint: string, nowMs:
       argv: [standins ? 'run-task-keys' : o.recipe as string, o.arg, String(o.timeout_s)],
       schedule: schedule.schedule, timeout_s: o.timeout_s,
       ...(file ? { file } : {}),
-      computer: { recipe: o.recipe as 'fetch-file' | 'run-task', arg: o.arg, server_id: s.id,
+      computer: { recipe: o.recipe as 'fetch-file' | 'run-task' | 'export-file', arg: o.arg, server_id: s.id,
         host_key: s.host_key as string, reply_key: o.reply_key, ...(standins ? { standins } : {}) },
     },
   };

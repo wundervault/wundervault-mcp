@@ -2,6 +2,7 @@
  * Owner-approved unattended jobs. Definitions and output belong in the helper's own storage,
  * never in an agent's home. Only sealed owner orders may call JobStore.apply.
  */
+import { type CheckSummary, type JobBackup, type LastGood, checkCopy, deliver, sealFile, validJobBackup } from './backup.js';
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -38,7 +39,7 @@ export interface JobDefinition {
 
 /** A computer job's own fields (site SPEC-computer-jobs §6). `reply_key` seals answers for the owner. */
 export interface ComputerJobFields {
-  recipe: 'fetch-file' | 'run-task';
+  recipe: 'fetch-file' | 'run-task' | 'export-file';
   arg: string;
   server_id: string;
   host_key: string;
@@ -54,8 +55,8 @@ export interface StandinRef { profile: string; entry_id: string; name: string; g
 export type JobValidator = (o: unknown, fingerprint: string, nowMs: number) =>
   { ok: true; job: JobDefinition } | { ok: false; reason: string };
 
-/** A file job: at most max_bytes per copy, the last `keep` copies kept. */
-export interface JobFile { max_bytes: number; keep: number }
+/** A file job: at most max_bytes per copy, the last `keep` copies kept. `backup`: checked, sealed, delivered (SPEC-s4). */
+export interface JobFile { max_bytes: number; keep: number; backup?: JobBackup }
 /** Ceilings only: the agent asks for what the job needs and the owner approves it (owner 11-24). */
 export const FILE_MAX_BYTES = 1024 ** 4;          // 1 TiB
 export const JOB_MAX_TIMEOUT_S = 6 * 3600;        // 6 hours
@@ -82,10 +83,13 @@ export function diskSpace(dir: string): { free: number; total: number } {
 }
 
 export function validJobFile(v: unknown): JobFile | null {
-  if (!record(v) || !exact(v, ['max_bytes', 'keep'])) return null;
+  if (!record(v) || !(exact(v, ['max_bytes', 'keep']) || exact(v, ['max_bytes', 'keep', 'backup']))) return null;
   if (!Number.isInteger(v.max_bytes) || (v.max_bytes as number) < 1 || (v.max_bytes as number) > FILE_MAX_BYTES) return null;
   if (!Number.isInteger(v.keep) || (v.keep as number) < 1 || (v.keep as number) > FILE_MAX_KEEP) return null;
-  return { max_bytes: v.max_bytes as number, keep: v.keep as number };
+  if (!Object.hasOwn(v, 'backup')) return { max_bytes: v.max_bytes as number, keep: v.keep as number };
+  const backup = validJobBackup(v.backup);
+  if (!backup) return null;
+  return { max_bytes: v.max_bytes as number, keep: v.keep as number, backup };
 }
 
 export interface JobRun {
@@ -99,6 +103,8 @@ export interface JobRun {
   exit_code: number;
   bytes: number;
   trigger: JobTrigger;
+  /** Backup jobs (SPEC-s4): what happened to the copy. No names, no content. */
+  backup?: { checked: boolean; sealed: boolean; delivered: boolean };
 }
 
 export interface LocalJobRun extends JobRun {
@@ -109,6 +115,9 @@ export interface LocalJobRun extends JobRun {
   tail?: string;
   /** File jobs: SHA-256 of the kept copy (hex). Stays on this computer. */
   sha256?: string;
+  /** Backup jobs: the checks' summary (row counts stay here; the next run compares against them). */
+  checks?: CheckSummary;
+  delivered_name?: string;
 }
 
 export interface StoredJob {
@@ -210,7 +219,8 @@ export function validateJobOrder(
     return { ok: false, reason: 'timeout_s must be shorter than the time between runs' };
   }
   const file = Object.hasOwn(o, 'file') ? validJobFile(o.file) : undefined;
-  if (file === null) return { ok: false, reason: 'bad file' };
+  // Agent jobs keep their 2.7 file block: checked and sealed backups are computer jobs only (SPEC-s4).
+  if (file === null || file?.backup) return { ok: false, reason: 'bad file' };
   return {
     ok: true,
     job: {
@@ -383,7 +393,9 @@ function validRun(v: unknown): v is JobRun {
     Number.isSafeInteger(v.bytes) && (v.bytes as number) >= 0 &&
     ['schedule', 'run-now', 'catch-up'].includes(v.trigger as string) &&
     ((v.error_ciphertext === undefined && v.error_nonce === undefined) ||
-      (typeof v.error_ciphertext === 'string' && v.error_ciphertext.length <= 8192 && typeof v.error_nonce === 'string'));
+      (typeof v.error_ciphertext === 'string' && v.error_ciphertext.length <= 8192 && typeof v.error_nonce === 'string')) &&
+    (v.backup === undefined || (record(v.backup) && exact(v.backup, ['checked', 'sealed', 'delivered']) &&
+      Object.values(v.backup).every((x) => typeof x === 'boolean')));
 }
 
 /** Do not accidentally send the local error (or future local-only fields) to the site. */
@@ -392,6 +404,7 @@ function publicRun(run: JobRun): JobRun {
     run_id: run.run_id, started_at: run.started_at, finished_at: run.finished_at,
     ok: run.ok, exit_code: run.exit_code, bytes: run.bytes, trigger: run.trigger,
     ...(run.error_ciphertext && run.error_nonce ? { error_ciphertext: run.error_ciphertext, error_nonce: run.error_nonce } : {}),
+    ...(run.backup ? { backup: { checked: run.backup.checked === true, sealed: run.backup.sealed === true, delivered: run.backup.delivered === true } } : {}),
   };
 }
 
@@ -573,7 +586,11 @@ async function runFileJob(
   };
   try {
     if (fd !== undefined) { if (run.ok) fs.fsyncSync(fd); fs.closeSync(fd); fd = undefined; }
-    if (run.ok) {
+    if (run.ok && file.backup) {
+      run.sha256 = hash.digest('hex');
+      fs.renameSync(part, path.join(dir, `${runId}.file`));
+      await keepBackup(run, def, file, dir, stderr, nowFn, roomFor);
+    } else if (run.ok) {
       run.sha256 = hash.digest('hex');
       fs.renameSync(part, path.join(dir, `${runId}.file`));
       atomicJson(path.join(dir, `${runId}.json`), run);
@@ -583,9 +600,12 @@ async function runFileJob(
   } catch (e) {
     run.ok = false;
     run.exit_code = -1;
-    run.error = `${run.error ? run.error + '; ' : ''}file not kept: ${(e instanceof Error ? e.message : String(e)).split(/\r?\n/)[0]!.slice(0, 200)}`;
+    // A backup check that failed is the run's reason, said as it is (SPEC-s4 check 4).
+    run.error = (e as { check?: boolean }).check ? (e as Error).message
+      : `${run.error ? run.error + '; ' : ''}file not kept: ${(e instanceof Error ? e.message : String(e)).split(/\r?\n/)[0]!.slice(0, 200)}`;
     delete run.sha256;
     try { fs.unlinkSync(path.join(dir, `${runId}.file`)); } catch { /* not there */ }
+    if (file.backup && !run.backup?.sealed) { try { fs.unlinkSync(path.join(dir, `${runId}.age`)); } catch { /* not there */ } }
   } finally {
     if (fd !== undefined) { try { fs.closeSync(fd); } catch { /* closed */ } }
     if (!run.ok) { try { fs.unlinkSync(part); } catch { /* never made, or already gone */ } }
@@ -593,6 +613,62 @@ async function runFileJob(
   // Stdout is the file: the owner's error details carry only stderr and the reason.
   if (!run.ok) run.tail = failureTail('', stderr, run.error);
   return run;
+}
+
+/** The newest copy that passed its checks (sealed, delivered or not), from this job's folder. */
+function lastGood(dir: string, except: string): LastGood | undefined {
+  let best: LastGood | undefined;
+  for (const name of fs.readdirSync(dir)) {
+    if (!/^[A-Za-z0-9_-]{22}\.json$/.test(name) || name === `${except}.json`) continue;
+    try {
+      const r = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')) as LocalJobRun;
+      if (!r.checks || typeof r.sha256 !== 'string' || !Number.isSafeInteger(r.bytes)) continue;
+      if (!best || r.finished_at > best.finished_at) {
+        best = { bytes: r.bytes, sha256: r.sha256, finished_at: r.finished_at, ...(r.checks.rows ? { rows: r.checks.rows } : {}) };
+      }
+    } catch { /* unreadable record: not a baseline */ }
+  }
+  return best;
+}
+
+/**
+ * SPEC-s4: the plain copy is checked, then sealed; only the sealed copy is kept. A failed check
+ * fails the run and removes the copy (earlier copies untouched). Delivery failing keeps the sealed
+ * copy and fails the run "kept, not delivered" (D4).
+ */
+async function keepBackup(run: LocalJobRun, def: JobDefinition, file: JobFile, dir: string, stderr: string,
+  nowFn: () => Date, room: (n: number) => boolean): Promise<void> {
+  const b = file.backup!;
+  const plain = path.join(dir, `${run.run_id}.file`);
+  const sealed = path.join(dir, `${run.run_id}.age`);
+  run.backup = { checked: false, sealed: false, delivered: false };
+  try {
+    const m = def.computer?.recipe === 'fetch-file' ? /^wv-job: file-mtime (\d{9,11})$/m.exec(stderr) : null;
+    const ageDays = m ? (nowFn().getTime() / 1000 - Number(m[1])) / 86400 : undefined;
+    try {
+      run.checks = await checkCopy({ file: plain, bytes: run.bytes, sha256: run.sha256!, profile: b.profile,
+        last: lastGood(dir, run.run_id), ...(ageDays !== undefined ? { ageDays } : {}),
+        ...(b.stale_days ? { staleDays: b.stale_days } : {}), tmpDir: dir, room });
+    } catch (e) {
+      throw Object.assign(new Error((e instanceof Error ? e.message : String(e)).split('\n')[0]!.slice(0, 300)), { check: true });
+    }
+    run.backup.checked = true;
+    await sealFile(plain, sealed, b.recipient);
+    run.backup.sealed = true;
+  } finally {
+    try { fs.unlinkSync(plain); } catch { /* gone */ }
+  }
+  if (b.deliver_to) {
+    try {
+      run.delivered_name = deliver({ sealed, jobDir: dir, folder: b.deliver_to, jobName: def.name, keep: file.keep, now: nowFn() });
+      run.backup.delivered = true;
+    } catch (e) {
+      run.ok = false;
+      run.error = `kept, not delivered: ${(e instanceof Error ? e.message : String(e)).split('\n')[0]!.slice(0, 200)}`;
+    }
+  }
+  atomicJson(path.join(dir, `${run.run_id}.json`), run);
+  try { pruneOutput(dir, run.run_id, 'age', file.keep); } catch { /* the next run tries again */ }
 }
 
 const jobLock = (id: string) => `job:${id}`;

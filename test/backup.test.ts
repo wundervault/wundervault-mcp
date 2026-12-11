@@ -1,0 +1,267 @@
+/**
+ * SPEC-s4-backups: a backup copy is checked, sealed to a post-quantum age recipient, kept sealed only,
+ * and delivered to one folder.
+ */
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { createHash } from 'node:crypto';
+import { Decrypter, generateHybridIdentity, identityToRecipient, generateX25519Identity } from 'age-encryption';
+import { checkCopy, deliver, sealFile, validJobBackup } from '../src/backup.js';
+import { runJob, validateJobOrder, validJobFile, type JobDefinition, type StoredJob } from '../src/jobs.js';
+import type { ServerRunner } from '../src/server-setup.js';
+
+const temporary: string[] = [];
+afterEach(() => { vi.restoreAllMocks(); for (const d of temporary.splice(0)) fs.rmSync(d, { recursive: true, force: true }); });
+function dir(): string { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'wv-bk-')); temporary.push(d); return d; }
+const sha = (b: Buffer) => createHash('sha256').update(b).digest('hex');
+const room = () => true;
+
+let IDENTITY = ''; let RECIPIENT = '';
+beforeAll(async () => { IDENTITY = await generateHybridIdentity(); RECIPIENT = await identityToRecipient(IDENTITY); });
+
+async function open(file: string): Promise<Buffer> {
+  const d = new Decrypter(); d.addIdentity(IDENTITY);
+  return Buffer.from(await d.decrypt(new Uint8Array(fs.readFileSync(file))));
+}
+
+/** A SQLite database with `n` rows in table t. */
+async function sqlite(file: string, n: number) {
+  const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as { DatabaseSync: new (f: string) => { exec(q: string): void; close(): void } };
+  const db = new DatabaseSync(file);
+  db.exec('CREATE TABLE t (x INTEGER)');
+  db.exec(`INSERT INTO t (x) SELECT value FROM (WITH RECURSIVE c(value) AS (SELECT 1 UNION ALL SELECT value+1 FROM c WHERE value < ${n}) SELECT value FROM c)`);
+  db.close();
+}
+
+/** A gzip tar of `src` made by the system tar (members as GNU tar writes them, ./ first). */
+function tgz(src: string, out: string) { execFileSync('tar', ['-czf', out, '-C', src, '.']); }
+
+async function siteBackup(root: string, rows = 30, extra?: (d: string) => void): Promise<string> {
+  const d = path.join(root, `src-${Math.random().toString(36).slice(2)}`); fs.mkdirSync(d);
+  fs.writeFileSync(path.join(d, '.env'), 'SECRET=1\n');
+  fs.writeFileSync(path.join(d, 'MANIFEST'), 'source: test\n');
+  await sqlite(path.join(d, 'site.db'), rows);
+  const sums = ['.env', 'MANIFEST', 'site.db'].map((f) => `${sha(fs.readFileSync(path.join(d, f)))}  ./${f}`).join('\n') + '\n';
+  fs.writeFileSync(path.join(d, 'SHA256SUMS'), sums);
+  extra?.(d);
+  const out = path.join(root, `b-${Math.random().toString(36).slice(2)}.tgz`);
+  tgz(d, out);
+  return out;
+}
+
+async function check(file: string, profile: 'site-wundervault' | 'sqlite-tar' | 'opaque', extra: Record<string, unknown> = {}) {
+  const b = fs.readFileSync(file);
+  return checkCopy({ file, bytes: b.length, sha256: sha(b), profile, tmpDir: path.dirname(file), room, ...extra });
+}
+
+describe('the backup block (check 8)', () => {
+  it('accepts only the hybrid post-quantum recipient and the known profiles', async () => {
+    expect(validJobBackup({ recipient: RECIPIENT, profile: 'opaque' })).toEqual({ recipient: RECIPIENT, profile: 'opaque' });
+    expect(validJobBackup({ recipient: RECIPIENT, profile: 'site-wundervault', deliver_to: '/tank/backups/wundervault', stale_days: 2 })).not.toBeNull();
+    const plain = await identityToRecipient(await generateX25519Identity());
+    for (const bad of [
+      { recipient: plain, profile: 'opaque' }, { recipient: RECIPIENT, profile: 'zip' },
+      { recipient: RECIPIENT, profile: 'opaque', deliver_to: 'relative/dir' },
+      { recipient: RECIPIENT, profile: 'opaque', deliver_to: '/tank/../etc' },
+      { recipient: RECIPIENT, profile: 'opaque', deliver_to: '/tank/./x' },
+      { recipient: RECIPIENT, profile: 'opaque', deliver_to: '/tank/$(x)' },
+      { recipient: RECIPIENT, profile: 'opaque', stale_days: 0 }, { recipient: RECIPIENT, profile: 'opaque', extra: 1 },
+      null, 'x',
+    ]) expect(validJobBackup(bad)).toBeNull();
+  });
+  it('a file block with a backup is accepted; an agent (job-set) order with one is refused', () => {
+    expect(validJobFile({ max_bytes: 10, keep: 2, backup: { recipient: RECIPIENT, profile: 'opaque' } })).not.toBeNull();
+    const def = { v: 1, type: 'job-set', broker: 'fp', order_id: 'order_123', issued_at: '2026-03-07T00:00:00.000Z',
+      expires_at: '2026-03-07T00:10:00.000Z', job_id: 'job_12345', version: 1, name: 'n', entry_id: 'entry_123',
+      destination: 'a@b.example', argv: ['x'], schedule: { kind: 'daily', time: '03:00', tz: 'UTC' }, timeout_s: 300,
+      file: { max_bytes: 10, keep: 2, backup: { recipient: RECIPIENT, profile: 'opaque' } } };
+    expect(validateJobOrder(def, 'fp', Date.parse('2026-03-07T00:00:00.000Z'))).toEqual({ ok: false, reason: 'bad file' });
+  });
+});
+
+describe('checks (check 4, 5)', () => {
+  it('a good site backup passes and records row counts', async () => {
+    const r = await check(await siteBackup(dir()), 'site-wundervault');
+    expect(r.databases).toBe(1);
+    expect(r.rows).toEqual({ 'site.db:t': 30 });
+  });
+  it('empty', async () => {
+    const f = path.join(dir(), 'e'); fs.writeFileSync(f, '');
+    await expect(checkCopy({ file: f, bytes: 0, sha256: sha(Buffer.alloc(0)), profile: 'opaque', tmpDir: dir(), room })).rejects.toThrow('the backup is empty');
+  });
+  it('shrank by half', async () => {
+    const f = path.join(dir(), 'f'); fs.writeFileSync(f, Buffer.alloc(500, 1));
+    await expect(check(f, 'opaque', { last: { bytes: 1000, sha256: 'x', finished_at: '2026-12-01T00:00:00Z' } })).rejects.toThrow('shrank by 50%');
+  });
+  it('stale: same bytes as the last good copy', async () => {
+    const f = path.join(dir(), 'f'); fs.writeFileSync(f, 'same');
+    await expect(check(f, 'opaque', { last: { bytes: 4, sha256: sha(Buffer.from('same')), finished_at: '2026-12-01T03:00:00Z' } }))
+      .rejects.toThrow("Stale: the backup hasn't changed since 2026-12-01");
+  });
+  it('stale: a fetched file older than stale_days', async () => {
+    const f = path.join(dir(), 'f'); fs.writeFileSync(f, 'x');
+    await expect(check(f, 'opaque', { ageDays: 3.5 })).rejects.toThrow('Stale: the file is 3 days old');
+    await expect(check(f, 'opaque', { ageDays: 3.5, staleDays: 5 })).resolves.toBeTruthy();
+  });
+  it('a symlink member', async () => {
+    const r = dir();
+    const f = await siteBackup(r, 30, (d) => fs.symlinkSync('/etc/passwd', path.join(d, 'link')));
+    await expect(check(f, 'site-wundervault')).rejects.toThrow('a link or a special file');
+  });
+  it.each([['../x'], ['/abs/x']])('an unsafe member name %s', async (name) => {
+    const r = dir(); const d = path.join(r, 's'); fs.mkdirSync(d); fs.writeFileSync(path.join(d, 'x'), 'x');
+    const out = path.join(r, 'b.tgz');
+    // --transform writes the unsafe name; -P keeps a leading slash
+    execFileSync('tar', ['-czPf', out, '-C', d, `--transform=s|^x$|${name}|`, 'x']);
+    await expect(check(out, 'sqlite-tar')).rejects.toThrow('unsafe name');
+  });
+  it('SHA256SUMS mismatch', async () => {
+    const f = await siteBackup(dir(), 30, (d) => fs.appendFileSync(path.join(d, 'MANIFEST'), 'changed\n'));
+    await expect(check(f, 'site-wundervault')).rejects.toThrow('does not match SHA256SUMS: MANIFEST');
+  });
+  it('a corrupt database', async () => {
+    const f = await siteBackup(dir(), 2000, (d) => {
+      const p = path.join(d, 'site.db'); const b = fs.readFileSync(p);
+      b.fill(0xff, 4096, 8192); fs.writeFileSync(p, b);
+      const sums = ['.env', 'MANIFEST', 'site.db'].map((x) => `${sha(fs.readFileSync(path.join(d, x)))}  ./${x}`).join('\n') + '\n';
+      fs.writeFileSync(path.join(d, 'SHA256SUMS'), sums);
+    });
+    await expect(check(f, 'site-wundervault')).rejects.toThrow('failed its integrity check');
+  });
+  it('a table losing 40% of its rows, measured against the last good copy', async () => {
+    const r = dir();
+    const first = await check(await siteBackup(r, 100), 'site-wundervault');
+    const f = await siteBackup(r, 60);
+    await expect(check(f, 'site-wundervault', { last: { bytes: 1, sha256: 'x', finished_at: 'z', rows: first.rows } }))
+      .rejects.toThrow('table site.db:t lost 40% of its rows');
+    const ok = await siteBackup(r, 90);
+    await expect(check(ok, 'site-wundervault', { last: { bytes: 1, sha256: 'x', finished_at: 'z', rows: first.rows } })).resolves.toBeTruthy();
+  });
+  it('our site profile needs .env', async () => {
+    const f = await siteBackup(dir(), 30, (d) => { fs.rmSync(path.join(d, '.env')); fs.writeFileSync(path.join(d, 'SHA256SUMS'), ''); });
+    await expect(check(f, 'site-wundervault')).rejects.toThrow('the backup has no .env');
+  });
+  it('not a gzip tar', async () => {
+    const f = path.join(dir(), 'f'); fs.writeFileSync(f, 'plain text');
+    await expect(check(f, 'sqlite-tar')).rejects.toThrow('not a readable gzip tar');
+  });
+  it('leaves no temporary database behind', async () => {
+    const r = dir(); const f = await siteBackup(r);
+    await check(f, 'site-wundervault');
+    expect(fs.readdirSync(r).filter((n) => n.endsWith('.tmp'))).toEqual([]);
+  });
+});
+
+describe('seal (check 1, 6)', () => {
+  it('a 50 MB binary file opens to identical bytes', async () => {
+    const d = dir(); const p = path.join(d, 'p'); const s = path.join(d, 's.age');
+    const data = Buffer.alloc(50 * 1024 * 1024); for (let i = 0; i < data.length; i += 4096) data[i] = i % 251;
+    fs.writeFileSync(p, data);
+    await sealFile(p, s, RECIPIENT);
+    expect(fs.readFileSync(s).subarray(0, 21).toString()).toBe('age-encryption.org/v1');
+    expect(sha(await open(s))).toBe(sha(data));
+  }, 120_000);
+  it('sealing 500 MB keeps memory bounded', async () => {
+    const d = dir(); const p = path.join(d, 'p'); const s = path.join(d, 's.age');
+    const fd = fs.openSync(p, 'w'); const chunk = Buffer.alloc(8 << 20, 7);
+    for (let i = 0; i < 500 / 8; i++) fs.writeSync(fd, chunk); fs.closeSync(fd);
+    global.gc?.();
+    const before = process.memoryUsage().rss; let peak = before;
+    const t = setInterval(() => { peak = Math.max(peak, process.memoryUsage().rss); }, 20);
+    try { await sealFile(p, s, RECIPIENT); } finally { clearInterval(t); }
+    expect(peak - before).toBeLessThan(64 * 1024 * 1024);
+  }, 300_000);
+});
+
+describe('deliver (check 7)', () => {
+  it('writes the expected name; keep prunes only what the helper wrote', () => {
+    const d = dir(); const job = path.join(d, 'job'); const to = path.join(d, 'out'); fs.mkdirSync(job); fs.mkdirSync(to);
+    const s = path.join(job, 's.age'); fs.writeFileSync(s, 'sealed');
+    fs.writeFileSync(path.join(to, 'foreign.age'), 'not ours');
+    const names = [0, 1, 2].map((i) => deliver({ sealed: s, jobDir: job, folder: to, jobName: 'Our site / nightly', keep: 2, now: new Date(Date.UTC(2026, 11, 10, 3, i)) }));
+    expect(names[0]).toMatch(/^Our-site-nightly-20261210T030000Z-[0-9a-f]{6}\.age$/);
+    expect(fs.readdirSync(to).sort()).toEqual(['foreign.age', names[1], names[2]].sort());
+    expect(fs.readFileSync(path.join(to, names[2]!), 'utf8')).toBe('sealed');
+  });
+  it.each(['missing', 'link', 'readonly'])('a delivery folder that is %s is refused', (kind) => {
+    const d = dir(); const job = path.join(d, 'job'); fs.mkdirSync(job);
+    const s = path.join(job, 's.age'); fs.writeFileSync(s, 'sealed');
+    let to = path.join(d, 'out');
+    if (kind === 'link') { fs.mkdirSync(path.join(d, 'real')); fs.symlinkSync(path.join(d, 'real'), to); }
+    if (kind === 'readonly') { fs.mkdirSync(to, { mode: 0o500 }); }
+    if (kind === 'readonly' && process.getuid?.() === 0) return;     // root writes anywhere
+    expect(() => deliver({ sealed: s, jobDir: job, folder: to, jobName: 'x', keep: 2, now: new Date() })).toThrow();
+    if (kind === 'link') expect(fs.readdirSync(path.join(d, 'real'))).toEqual([]);
+    to = '';
+  });
+});
+
+describe('a backup job run (checks 2, 3, 7)', () => {
+  const now = new Date('2026-12-10T11:00:00.000Z');
+  function def(backup: Record<string, unknown>): JobDefinition {
+    return {
+      v: 1, type: 'cjob-set', broker: 'fp', order_id: 'order_123', issued_at: now.toISOString(),
+      expires_at: '2026-12-11T00:00:00.000Z', job_id: 'job_12345', version: 1, name: 'Our site', entry_id: 'job_12345',
+      destination: 'wv-jobs@example.com', argv: ['export-file', 'site', '600'],
+      schedule: { kind: 'daily', time: '03:00', tz: 'UTC' }, timeout_s: 600,
+      file: { max_bytes: 1 << 30, keep: 2, backup: backup as never },
+      computer: { recipe: 'export-file', arg: 'site', server_id: 's1', host_key: 'k', reply_key: 'r' },
+    };
+  }
+  const stored = (d: JobDefinition): StoredJob => ({ def: d, agent_id: 'a', state: 'active', applied_at: now.toISOString() });
+  const sends = (b: Buffer, stderr = ''): ServerRunner => ({ serverRun: vi.fn(async (args) => { args.onStdout?.(b); return { exitCode: 0, stdout: '', stderr }; }) });
+  const space = () => ({ free: 500 * 1024 ** 3, total: 1000 * 1024 ** 3 });
+
+  it('keeps only a sealed copy, delivers it, and the plain bytes are nowhere', async () => {
+    const r = dir(); const out = path.join(r, 'out'); const to = path.join(r, 'deliver'); fs.mkdirSync(to);
+    const bytes = fs.readFileSync(await siteBackup(r));
+    const run = await runJob(sends(bytes), stored(def({ recipient: RECIPIENT, profile: 'site-wundervault', deliver_to: to })), 'schedule', out, () => now, space);
+    expect(run.ok).toBe(true);
+    expect(run.backup).toEqual({ checked: true, sealed: true, delivered: true });
+    const jobDir = path.join(out, 'job_12345');
+    const kept = fs.readdirSync(jobDir);
+    expect(kept.filter((n) => n.endsWith('.file') || n.endsWith('.part') || n.endsWith('.tmp'))).toEqual([]);
+    expect(kept.filter((n) => n.endsWith('.age'))).toHaveLength(1);
+    const delivered = fs.readdirSync(to);
+    expect(delivered).toHaveLength(1);
+    expect(sha(await open(path.join(to, delivered[0]!)))).toBe(sha(bytes));
+    // the plain backup's content (its .env line) appears in no file the helper kept or delivered
+    for (const f of [...kept.map((n) => path.join(jobDir, n)), path.join(to, delivered[0]!)]) {
+      expect(fs.readFileSync(f).includes(Buffer.from('SECRET=1'))).toBe(false);
+      expect(fs.readFileSync(f).includes(Buffer.from(IDENTITY))).toBe(false);
+    }
+  });
+  it('a failed check fails the run and keeps the earlier copy', async () => {
+    const r = dir(); const out = path.join(r, 'out');
+    const d = def({ recipient: RECIPIENT, profile: 'site-wundervault' });
+    const first = await runJob(sends(fs.readFileSync(await siteBackup(r, 100))), stored(d), 'schedule', out, () => now, space);
+    expect(first.ok).toBe(true);
+    const second = await runJob(sends(fs.readFileSync(await siteBackup(r, 50))), stored(d), 'schedule', out, () => now, space);
+    expect(second.ok).toBe(false);
+    expect(second.error).toMatch(/lost 50% of its rows/);
+    expect(second.backup).toEqual({ checked: false, sealed: false, delivered: false });
+    const ages = fs.readdirSync(path.join(out, 'job_12345')).filter((n) => n.endsWith('.age'));
+    expect(ages).toEqual([`${first.run_id}.age`]);
+    expect(fs.readdirSync(path.join(out, 'job_12345')).filter((n) => n.endsWith('.file'))).toEqual([]);
+  });
+  it('delivery failing: kept, not delivered', async () => {
+    const r = dir(); const out = path.join(r, 'out');
+    const run = await runJob(sends(Buffer.from('opaque bytes')), stored(def({ recipient: RECIPIENT, profile: 'opaque', deliver_to: path.join(r, 'nowhere') })), 'schedule', out, () => now, space);
+    expect(run.ok).toBe(false);
+    expect(run.error).toMatch(/^kept, not delivered: the delivery folder does not exist/);
+    expect(run.backup).toEqual({ checked: true, sealed: true, delivered: false });
+    expect(fs.readdirSync(path.join(out, 'job_12345')).filter((n) => n.endsWith('.age'))).toHaveLength(1);
+  });
+  it('a fetched file that is too old is stale', async () => {
+    const r = dir(); const out = path.join(r, 'out');
+    const d = def({ recipient: RECIPIENT, profile: 'opaque' });
+    d.computer!.recipe = 'fetch-file'; d.argv = ['fetch-file', 'site', '600'];
+    const old = Math.floor(now.getTime() / 1000) - 4 * 86400;
+    const run = await runJob(sends(Buffer.from('x'), `wv-job: bringing back a\nwv-job: file-mtime ${old}\n`), stored(d), 'schedule', out, () => now, space);
+    expect(run.error).toBe('Stale: the file is 4 days old');
+  });
+});

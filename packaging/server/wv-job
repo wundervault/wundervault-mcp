@@ -10,6 +10,8 @@
 #   fetch-file NAME LIMIT   the newest plain file in ~/wv-export/NAME/ is written to stdout
 #   run-task NAME LIMIT     ~/wv-tasks/NAME runs in ~/wv-tasks/NAME.work/ with a clean environment;
 #                           as wv-jobs (§1): /etc/wundervault/tasks/wv-jobs/NAME (root-owned) in ~/wv-work/NAME/
+#   export-file NAME LIMIT  as wv-jobs only (SPEC-s4): /etc/wundervault/tasks/wv-jobs/export-NAME (root-owned)
+#                           runs in ~/wv-work/export-NAME/ and its stdout IS the backup, streamed back.
 #   run-task-keys NAME LIMIT  the same, with stand-in keys (SPEC-stand-in-keys): ONE line is read from
 #                           stdin, `WV1 lse PORT SK [SK…]`, and becomes the task's LSE_* variables. The
 #                           stand-ins never appear on a command line (ps is world-readable). A missing or
@@ -36,7 +38,7 @@ set -- $cmd
 set +f
 [ $# -eq 3 ] || refuse "refused"
 kind=$1; name=$2; limit=$3
-case $kind in fetch-file|run-task|run-task-keys) ;; *) refuse "unknown job type";; esac
+case $kind in fetch-file|run-task|run-task-keys|export-file) ;; *) refuse "unknown job type";; esac
 printf '%s' "$name" | grep -Eq '^[a-z0-9][a-z0-9_-]{0,47}$' || refuse "bad name"
 printf '%s' "$limit" | grep -Eq '^[1-9][0-9]{0,4}$' || refuse "bad time limit"
 [ "$limit" -le 21600 ] || refuse "bad time limit"
@@ -48,6 +50,21 @@ home=$(getent passwd "$(id -un)" | cut -d: -f6)
 own_dir() { [ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -c %u -- "$1")" = "$me" ]; }
 command -v flock >/dev/null 2>&1 || refuse "this server has no flock" 69
 command -v timeout >/dev/null 2>&1 || refuse "this server has no timeout" 69
+
+# A task root installed for the jobs account: it and every folder above it root-owned, not writable by
+# group or others, never a link (SPEC-s1-jobs-account, Astra 1).
+root_task() {
+  d=$1
+  while :; do
+    [ -L "$d" ] && refuse "no such task" 66
+    [ -e "$d" ] || refuse "no such task" 66
+    [ "$(stat -c %u -- "$d")" = 0 ] || refuse "no such task" 66
+    case $(stat -c %A -- "$d") in ?????w*|????????w*) refuse "no such task" 66;; esac
+    [ "$d" = / ] && break
+    d=$(dirname -- "$d")
+  done
+  [ -f "$1" ] && [ -x "$1" ] || refuse "no such task" 66
+}
 
 locks=$home/.wv-job-locks
 [ -e "$locks" ] || mkdir -m 700 -- "$locks" || refuse "cannot make the lock folder" 73
@@ -73,7 +90,24 @@ fetch-file)
   exec 3<"$dir/$file" || refuse "the file changed; try again" 66
   [ "$(readlink "/proc/$$/fd/3")" = "$dir/$file" ] && [ -f "/proc/$$/fd/3" ] || refuse "the file changed; try again" 66
   echo "wv-job: bringing back $file" >&2
+  # The file's age, for the helper's stale check (SPEC-s4).
+  echo "wv-job: file-mtime $(stat -L -c %Y "/proc/$$/fd/3")" >&2
   timeout -k 30 "$limit" cat <&3 9>&-
+  exit $?
+  ;;
+export-file)
+  # SPEC-s4: a backup made by a task root installed, streamed straight back; nothing is kept here by us.
+  [ "$(id -un)" = wv-jobs ] || refuse "backups run only as the jobs account" 77
+  task=/etc/wundervault/tasks/wv-jobs/export-$name
+  root_task "$task"
+  base=$home/wv-work
+  own_dir "$base" || refuse "no work folder" 66
+  work=$base/export-$name
+  [ -e "$work" ] || mkdir -m 700 -- "$work" || refuse "cannot make the work folder" 73
+  own_dir "$work" || refuse "the work folder is not this account's" 73
+  cd "$work" || refuse "cannot enter the work folder" 73
+  timeout -k 30 "$limit" env -i HOME="$home" USER="$(id -un)" LOGNAME="$(id -un)" \
+    PATH="$PATH" LANG=C.UTF-8 "$task" </dev/null 9>&-
   exit $?
   ;;
 run-task|run-task-keys)
@@ -106,16 +140,7 @@ run-task|run-task-keys)
     # folder above it root-owned, not writable by group or others, never a link. A task in its own home
     # is never run: anything this account can write, a job running as it could change (Astra 1).
     task=/etc/wundervault/tasks/wv-jobs/$name
-    d=$task
-    while :; do
-      [ -L "$d" ] && refuse "no such task" 66
-      [ -e "$d" ] || refuse "no such task" 66
-      [ "$(stat -c %u -- "$d")" = 0 ] || refuse "no such task" 66
-      case $(stat -c %A -- "$d") in ?????w*|????????w*) refuse "no such task" 66;; esac
-      [ "$d" = / ] && break
-      d=$(dirname -- "$d")
-    done
-    [ -f "$task" ] && [ -x "$task" ] || refuse "no such task" 66
+    root_task "$task"
     base=$home/wv-work
     own_dir "$base" || refuse "no work folder" 66
     work=$base/$name

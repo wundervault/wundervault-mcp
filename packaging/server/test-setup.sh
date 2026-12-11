@@ -307,6 +307,18 @@ podman exec "$CT" sh -c 'cd /etc/wundervault/tasks/wv-jobs && ln -s whoami linke
 for t in linked gw mine ow; do
   out=$(jobw "run-task $t 60" 2>&1); expect "check 5: refuses task '$t' (link / group-writable / not root-owned / others-writable)" '[[ $out == *"no such task"* && $out != *wv-jobs* ]]'
 done
+# --- SPEC-s4 check 9: export-file runs export-NAME as wv-jobs, stdout streamed back --------------------------
+podman exec "$CT" sh -c 'printf "#!/bin/sh\nprintf \"backup-of-%%s-in-%%s\" \"\$(id -un)\" \"\$(pwd)\"\n" > /etc/wundervault/tasks/wv-jobs/export-site; chmod 755 /etc/wundervault/tasks/wv-jobs/export-site'
+out=$(jobw "export-file site 60" 2>/dev/null)
+expect "s4 check 9: export-file streams export-NAME's output, as wv-jobs in ~/wv-work/export-NAME" '[[ $out == "backup-of-wv-jobs-in-/home/wv-jobs/wv-work/export-site" ]]'
+out=$(jobw "export-file nothere 60" 2>&1); rc=$?
+expect "s4 check 9: a missing export task: exit 66" '[[ $rc == 66 && $out == *"no such task"* ]]'
+podman exec "$CT" sh -c 'cp /etc/wundervault/tasks/wv-jobs/export-site /etc/wundervault/tasks/wv-jobs/export-gw && chmod 775 /etc/wundervault/tasks/wv-jobs/export-gw'
+out=$(jobw "export-file gw 60" 2>&1); expect "s4 check 9: a group-writable export task is refused" '[[ $out == *"no such task"* && $out != *backup-of* ]]'
+out=$(job "export-file site 60" 2>&1); expect "s4 check 9: export-file is refused on the everyday account" '[[ $out == *"only as the jobs account"* && $out != *backup-of* ]]'
+podman exec "$CT" sh -c 'mkdir -p /home/wv-jobs/wv-export/mt && printf x > /home/wv-jobs/wv-export/mt/f && touch -d @1700000000 /home/wv-jobs/wv-export/mt/f && chown -R wv-jobs /home/wv-jobs/wv-export/mt'
+err=$(jobw "fetch-file mt 60" 2>&1 >/dev/null)
+expect "s4: fetch-file reports the file's age to the helper" '[[ $err == *"wv-job: file-mtime 1700000000"* ]]'
 podman exec "$CT" chmod 777 /etc/wundervault/tasks/wv-jobs
 out=$(jobw "run-task whoami 60" 2>&1); expect "check 5: refuses when the tasks folder is writable by others" '[[ $out == *"no such task"* ]]'
 podman exec "$CT" chmod 755 /etc/wundervault/tasks/wv-jobs

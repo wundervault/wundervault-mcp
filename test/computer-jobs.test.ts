@@ -426,6 +426,31 @@ describe('room for collected copies (owner 12-10)', () => {
   });
 });
 
+describe('backups: export-file (SPEC-s4 check 8)', () => {
+  const RCP = 'age1pq1' + 'q'.repeat(1900);
+  const backup = { recipient: RCP, profile: 'site-wundervault', deliver_to: '/tank/backups/wundervault' };
+  it('accepted with a backup block, as the jobs account; the dispatcher word is export-file', () => {
+    const r = validateComputerJobOrder(sealed({ recipe: 'export-file', arg: 'site', file: { max_bytes: 1000, keep: 7, backup } }), FP, Date.now());
+    expect(r.ok && r.job.argv).toEqual(['export-file', 'site', '3600']);
+    expect(r.ok && r.job.file?.backup).toEqual(backup);
+  });
+  it.each([
+    ['export-file without a backup', { recipe: 'export-file', arg: 'site' }],
+    ['export-file without a file', { recipe: 'export-file', arg: 'site', file: undefined }],
+    ['export-file as the everyday account', { recipe: 'export-file', arg: 'site', file: { max_bytes: 1000, keep: 7, backup },
+      server: { id: 'srv1', user: 'wv-agent', host: 'backup.example.com', port: 22, host_key: HOST_KEY } }],
+    ['a backup on a run-task', { recipe: 'run-task', file: { max_bytes: 1000, keep: 7, backup } }],
+    ['a plain X25519 recipient', { recipe: 'export-file', arg: 'site', file: { max_bytes: 1000, keep: 7, backup: { ...backup, recipient: 'age1' + 'q'.repeat(58) } } }],
+  ])('refused: %s', (_n, over) => {
+    expect(validateComputerJobOrder(sealed(over as Record<string, unknown>), FP, Date.now()).ok).toBe(false);
+  });
+  it('fetch-file may carry a backup; without one it is unchanged', () => {
+    expect(validateComputerJobOrder(sealed({ file: { max_bytes: 1000, keep: 7, backup: { recipient: RCP, profile: 'opaque' } } }), FP, Date.now()).ok).toBe(true);
+    const plain = validateComputerJobOrder(sealed(), FP, Date.now());
+    expect(plain.ok && plain.job.file).toEqual({ max_bytes: 1_000_000, keep: 7 });
+  });
+});
+
 describe('stand-in keys in a job (SPEC-stand-in-keys)', () => {
   it('review r1 F6: a null or non-object order is malformed, not a crash', () => {
     for (const o of [null, 7, 'x', []]) expect(validateComputerJobOrder(o, 'FP', Date.now())).toEqual({ ok: false, reason: 'malformed' });
