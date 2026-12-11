@@ -448,6 +448,69 @@ async function finishTest(d: { client: ComputerClient; fingerprint: string; hand
   } catch { /* next check */ }
 }
 
+// ── Remove everything from this computer (SPEC-s8a §2) ─────────────────────
+
+const WIPE_KEYS = ['v', 'type', 'broker', 'order_id', 'issued_at', 'expires_at'];
+/** The order waits for a lost computer to come back: 90 days, plus a day of slack. */
+export const WIPE_LIFETIME_MS = 91 * 86_400_000;
+
+/** Owner-signed, sealed to this computer, not expired. Carries nothing secret. */
+export function openWipeOrder(ciphertext: string, fingerprint: string, nowMs: number, open: (blobB64: string) => Buffer,
+  owner: OwnerKey | null): { ok: true; order_id: string } | { ok: false; reason: string } {
+  let raw: Buffer;
+  try {
+    if (typeof ciphertext !== 'string' || ciphertext.length > 40_000) return { ok: false, reason: 'malformed' };
+    if (!Buffer.from(ciphertext, 'base64').subarray(0, 4).equals(Buffer.from('WVB2'))) return { ok: false, reason: 'not post-quantum sealed' };
+    raw = open(ciphertext);
+  } catch { return { ok: false, reason: 'could not open' }; }
+  if (raw.length > 32_000) return { ok: false, reason: 'malformed' };
+  let signed: ReturnType<typeof openSignedOrder>;
+  try { signed = openSignedOrder(raw, fingerprint, 'cjob-wipe', owner); } finally { raw.fill(0); }
+  if (!signed.ok) return signed;
+  const o = signed.value;
+  if (!record(o) || !exact(o, WIPE_KEYS) || o.v !== 1 || o.type !== 'cjob-wipe') return { ok: false, reason: 'malformed' };
+  if (o.broker !== fingerprint) return { ok: false, reason: 'wrong computer' };
+  const issued = isoMs(o.issued_at); const expires = isoMs(o.expires_at);
+  if (!Number.isFinite(nowMs) || !Number.isFinite(issued) || !Number.isFinite(expires) ||
+      expires <= issued || expires - issued > WIPE_LIFETIME_MS) return { ok: false, reason: 'malformed' };
+  if (issued > nowMs + 2 * 60_000 || expires <= nowMs) return { ok: false, reason: 'expired' };
+  if (typeof o.order_id !== 'string' || !ID.test(o.order_id)) return { ok: false, reason: 'malformed' };
+  return { ok: true, order_id: o.order_id };
+}
+
+export interface WipeResult { jobs: number; copies: number; jobs_key: boolean }
+
+/**
+ * Deletes every computer job, the computer-job output folder (sealed copies, run records) and the
+ * jobs key. Waits (up to `waitMs`) for runs in progress to end first; agent jobs and the pairing key
+ * are not touched.
+ */
+export async function wipeComputer(d: { store: JobStore; outputDir: string; root: string; running: Set<string>;
+  waitMs?: number; sleep?: (ms: number) => Promise<void> }): Promise<WipeResult> {
+  const ids = d.store.entries().map(([id]) => id);
+  for (const id of ids) d.store.remove(id);           // nothing new starts from here
+  const sleep = d.sleep ?? ((ms: number) => new Promise<void>((r) => { const t = setTimeout(r, ms); t.unref?.(); }));
+  const until = Date.now() + (d.waitMs ?? 10 * 60_000);
+  while (ids.some((id) => d.running.has(`job:${id}`)) && Date.now() < until) await sleep(1000);
+  let copies = 0;
+  try {
+    for (const job of fs.readdirSync(d.outputDir)) {
+      try { copies += fs.readdirSync(path.join(d.outputDir, job)).filter((n) => /\.(age|file)$/.test(n)).length; } catch { /* not a folder */ }
+    }
+  } catch { /* none */ }
+  fs.rmSync(d.outputDir, { recursive: true, force: true });
+  const key = jobsCaPath(d.root);
+  const hadKey = fs.existsSync(key);
+  fs.rmSync(key, { force: true });
+  return { jobs: ids.length, copies, jobs_key: hadKey };
+}
+
+export function wipeWords(r: WipeResult): string {
+  const parts = [`${r.jobs} job${r.jobs === 1 ? '' : 's'}`, `${r.copies} saved cop${r.copies === 1 ? 'y' : 'ies'}`];
+  if (r.jobs_key) parts.push('the jobs key');
+  return `Wiped: ${parts.join(', ')}`;
+}
+
 /** AES-256-GCM under the job's reply key; the owner's page opens it with the same key and AAD. */
 export function sealReply(replyKeyB64: string, aad: string, value: unknown): { ciphertext: string; nonce: string } {
   const key = Buffer.from(replyKeyB64, 'base64');
@@ -613,11 +676,36 @@ export async function handleComputerOrders(d: {
   ownerKey?: () => OwnerKey | null;
   /** SPEC-s6 "Test a copy": where job folders are, and the run locks shared with the scheduler. */
   outputDir?: string; running?: Set<string>;
+  /** SPEC-s8a: the helper's state folder (where the jobs key lives), for "Remove everything". */
+  root?: string;
   space?: (dir: string) => { free: number; total: number };
 }): Promise<void> {
   const { orders } = await d.client.getOrders();
   for (const o of orders ?? []) {
     if (!o || typeof o.id !== 'string' || !ID.test(o.id) || d.handled.has(o.id)) continue;
+    if (o.kind === 'cjob-wipe') {
+      if (!d.outputDir || !d.running || !d.root || d.running.has(`wipe-order:${o.id}`)) continue;
+      try { await d.client.postState(o.id, 'working', ''); } catch { continue; }
+      const w = openWipeOrder(o.ciphertext, d.fingerprint, d.now().getTime(), d.open, (d.ownerKey ?? readOwnerKey)());
+      if (!w.ok || w.order_id !== o.id) {
+        try { await d.client.postState(o.id, 'refused', `not wiped: ${w.ok ? 'id mismatch' : w.reason}`); d.handled.add(o.id); } catch { /* next check */ }
+        continue;
+      }
+      const busy = `wipe-order:${o.id}`;
+      d.running.add(busy);
+      const dd = { ...d, outputDir: d.outputDir, running: d.running, root: d.root };
+      void (async () => {
+        let ok = false; let words = 'not wiped: the helper app stopped';
+        try {
+          const r = await wipeComputer({ store: dd.store, outputDir: dd.outputDir, root: dd.root, running: dd.running });
+          ok = true; words = wipeWords(r);
+          dd.log(words);
+        } catch (e) { words = `not wiped: ${(e as Error).message?.split('\n')[0]?.slice(0, 120)}`; }
+        try { await dd.client.postState(o.id, ok ? 'done' : 'failed', words.slice(0, 200)); dd.handled.add(o.id); } catch { /* next check: wiping again is harmless */ }
+        dd.running.delete(busy);
+      })();
+      continue;
+    }
     if (o.kind === 'cjob-test') {
       if (!d.outputDir || !d.running || d.running.has(`test-order:${o.id}`)) continue;
       try { await d.client.postState(o.id, 'working', ''); } catch { continue; }

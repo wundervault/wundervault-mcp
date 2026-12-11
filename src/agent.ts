@@ -870,7 +870,7 @@ class AgentDaemon {
         try {
           await handleComputerOrders({ client: c.client, store: cjobs, fingerprint, open: c.open,
             now: () => new Date(), handled: handledOrders, log: (m) => console.error(`[wundervault-agent] ${m}`),
-            outputDir: c.route.outputDir, running: jobRunning });
+            outputDir: c.route.outputDir, running: jobRunning, root: systemRoot() });
         } catch { console.error('[wundervault-agent] Computer job orders could not be fetched this time'); }
       });
     }
