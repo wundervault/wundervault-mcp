@@ -540,6 +540,11 @@ async function runFileJob(
     // any .part here now is dead.
     for (const name of fs.readdirSync(dir)) {
       if (/^[A-Za-z0-9_-]{22}\.part$/.test(name)) fs.unlinkSync(path.join(dir, name));
+      // Review r1 B1 (SPEC-s4): a crash mid-check or mid-seal left a plain copy or a temporary
+      // database; with sealing on, no plain copy may outlive its run.
+      if (file.backup && (/^[A-Za-z0-9_-]{22}\.file$/.test(name) || /^[0-9a-f]{24}\.db\.tmp$/.test(name))) {
+        fs.unlinkSync(path.join(dir, name));
+      }
     }
     if (!roomFor(0)) throw new Error('not enough disk space on the helper’s computer');
     fd = fs.openSync(part, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL |
@@ -644,6 +649,10 @@ async function keepBackup(run: LocalJobRun, def: JobDefinition, file: JobFile, d
   run.backup = { checked: false, sealed: false, delivered: false };
   try {
     const m = def.computer?.recipe === 'fetch-file' ? /^wv-job: file-mtime (\d{9,11})$/m.exec(stderr) : null;
+    // Review r1 B3: a collected file's age is required; an old dispatcher that doesn't send it fails the run.
+    if (def.computer?.recipe === 'fetch-file' && !m) {
+      throw Object.assign(new Error("the server didn't say how old the file is: update Wundervault on the server"), { check: true });
+    }
     const ageDays = m ? (nowFn().getTime() / 1000 - Number(m[1])) / 86400 : undefined;
     try {
       run.checks = await checkCopy({ file: plain, bytes: run.bytes, sha256: run.sha256!, profile: b.profile,
@@ -653,6 +662,10 @@ async function keepBackup(run: LocalJobRun, def: JobDefinition, file: JobFile, d
       throw Object.assign(new Error((e instanceof Error ? e.message : String(e)).split('\n')[0]!.slice(0, 300)), { check: true });
     }
     run.backup.checked = true;
+    // Review r1 B2: room for the sealed copy (a little bigger than the plain one) before writing it.
+    if (!room(run.bytes + Math.ceil(run.bytes / 65536) * 16 + (1 << 20))) {
+      throw Object.assign(new Error('not enough disk space to seal the backup'), { check: true });
+    }
     await sealFile(plain, sealed, b.recipient);
     run.backup.sealed = true;
   } finally {

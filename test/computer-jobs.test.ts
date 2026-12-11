@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { beforeAll, describe, it, expect } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -427,8 +427,13 @@ describe('room for collected copies (owner 12-10)', () => {
 });
 
 describe('backups: export-file (SPEC-s4 check 8)', () => {
-  const RCP = 'age1pq1' + 'q'.repeat(1900);
-  const backup = { recipient: RCP, profile: 'site-wundervault', deliver_to: '/tank/backups/wundervault' };
+  let RCP = '';
+  const backup = { recipient: '', profile: 'site-wundervault', deliver_to: '/tank/backups/wundervault' };
+  beforeAll(async () => {
+    const age = await import('age-encryption');
+    RCP = await age.identityToRecipient(await age.generateHybridIdentity());
+    backup.recipient = RCP;
+  });
   it('accepted with a backup block, as the jobs account; the dispatcher word is export-file', () => {
     const r = validateComputerJobOrder(sealed({ recipe: 'export-file', arg: 'site', file: { max_bytes: 1000, keep: 7, backup } }), FP, Date.now());
     expect(r.ok && r.job.argv).toEqual(['export-file', 'site', '3600']);

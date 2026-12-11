@@ -87,7 +87,8 @@ describe('checks (check 4, 5)', () => {
   it('a good site backup passes and records row counts', async () => {
     const r = await check(await siteBackup(dir()), 'site-wundervault');
     expect(r.databases).toBe(1);
-    expect(r.rows).toEqual({ 'site.db:t': 30 });
+    expect(Object.values(r.rows!)).toEqual([30]);
+    expect(JSON.stringify(r)).not.toMatch(/site\.db|"t"/);           // review r1 F5: no names kept
   });
   it('empty', async () => {
     const f = path.join(dir(), 'e'); fs.writeFileSync(f, '');
@@ -153,6 +154,43 @@ describe('checks (check 4, 5)', () => {
     const r = dir(); const f = await siteBackup(r);
     await check(f, 'site-wundervault');
     expect(fs.readdirSync(r).filter((n) => n.endsWith('.tmp'))).toEqual([]);
+  });
+});
+
+describe('review r1', () => {
+  it('F1: a database member cut off mid-way leaves no temporary copy', async () => {
+    const r = dir(); const d = path.join(r, 's'); fs.mkdirSync(d); await sqlite(path.join(d, 'x.db'), 500);
+    const t = path.join(r, 'x.tar'); execFileSync('tar', ['-cf', t, '-C', d, 'x.db']);
+    const whole = fs.readFileSync(t);
+    const cut = whole.subarray(0, 512 + 4096);                    // header + part of the database
+    const { gzipSync } = await import('node:zlib');
+    const f = path.join(r, 'cut.tgz'); fs.writeFileSync(f, gzipSync(cut));
+    await expect(check(f, 'sqlite-tar')).rejects.toThrow('cut short');
+    expect(fs.readdirSync(r).filter((n) => n.endsWith('.tmp'))).toEqual([]);
+  });
+  it('F2: a table that held rows and is gone fails', async () => {
+    const r = dir();
+    const first = await check(await siteBackup(r, 100), 'site-wundervault');
+    const f = await siteBackup(r, 100, (d) => {
+      fs.rmSync(path.join(d, 'site.db'));
+      const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as { DatabaseSync: new (f: string) => { exec(q: string): void; close(): void } };
+      const db = new DatabaseSync(path.join(d, 'site.db')); db.exec('CREATE TABLE other (x)'); db.close();
+      fs.writeFileSync(path.join(d, 'SHA256SUMS'), '');
+    });
+    await expect(check(f, 'site-wundervault', { last: { bytes: 1, sha256: 'x', finished_at: 'z', rows: first.rows } }))
+      .rejects.toThrow('a table that held rows is missing');
+  });
+  it('F3: folders count toward the member limit', async () => {
+    const r = dir(); const d = path.join(r, 's'); fs.mkdirSync(d);
+    for (let i = 0; i < 10_001; i++) fs.mkdirSync(path.join(d, `d${i}`));
+    const f = path.join(r, 'b.tgz'); tgz(d, f);
+    await expect(check(f, 'sqlite-tar')).rejects.toThrow('too many members');
+  }, 60_000);
+  it('F4: a recipient with a broken checksum is refused with the order', () => {
+    const i = RECIPIENT.length - 3;
+    const swapped = RECIPIENT.slice(0, i) + (RECIPIENT[i] === 'q' ? 'p' : 'q') + RECIPIENT.slice(i + 1);
+    expect(validJobBackup({ recipient: swapped, profile: 'opaque' })).toBeNull();
+    expect(validJobBackup({ recipient: RECIPIENT, profile: 'opaque' })).not.toBeNull();
   });
 });
 
@@ -255,6 +293,22 @@ describe('a backup job run (checks 2, 3, 7)', () => {
     expect(run.error).toMatch(/^kept, not delivered: the delivery folder does not exist/);
     expect(run.backup).toEqual({ checked: true, sealed: true, delivered: false });
     expect(fs.readdirSync(path.join(out, 'job_12345')).filter((n) => n.endsWith('.age'))).toHaveLength(1);
+  });
+  it('review r1 B3: a collected file without its age fails (old dispatcher)', async () => {
+    const r = dir(); const out = path.join(r, 'out');
+    const d = def({ recipient: RECIPIENT, profile: 'opaque' });
+    d.computer!.recipe = 'fetch-file'; d.argv = ['fetch-file', 'site', '600'];
+    const run = await runJob(sends(Buffer.from('x'), 'wv-job: bringing back a\n'), stored(d), 'schedule', out, () => now, space);
+    expect(run.ok).toBe(false);
+    expect(run.error).toMatch(/update Wundervault on the server/);
+  });
+  it('review r1 B1: a plain copy or temporary database left by a crash is removed at the next run', async () => {
+    const r = dir(); const out = path.join(r, 'out'); const jd = path.join(out, 'job_12345');
+    fs.mkdirSync(jd, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(jd, 'AAAAAAAAAAAAAAAAAAAAAA.file'), 'SECRET=1');
+    fs.writeFileSync(path.join(jd, 'a'.repeat(24) + '.db.tmp'), 'db');
+    await runJob(sends(Buffer.from('opaque')), stored(def({ recipient: RECIPIENT, profile: 'opaque' })), 'schedule', out, () => now, space);
+    expect(fs.readdirSync(jd).filter((n) => n.endsWith('.file') || n.endsWith('.tmp'))).toEqual([]);
   });
   it('a fetched file that is too old is stale', async () => {
     const r = dir(); const out = path.join(r, 'out');

@@ -11,6 +11,7 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
 import { Encrypter } from 'age-encryption';
+import { bech32 } from '@scure/base';
 
 export const BACKUP_PROFILES = ['site-wundervault', 'sqlite-tar', 'opaque'] as const;
 export type BackupProfile = typeof BACKUP_PROFILES[number];
@@ -32,6 +33,8 @@ export function validJobBackup(v: unknown): JobBackup | null {
   const allowed = ['recipient', 'profile', 'deliver_to', 'stale_days'];
   if (Object.keys(o).some((k) => !allowed.includes(k))) return null;
   if (typeof o.recipient !== 'string' || !RECIPIENT.test(o.recipient)) return null;
+  // Review r1 F4: the checksum too, so a damaged key is refused with the order, not at 3 AM.
+  try { if (bech32.decode(o.recipient as `${string}1${string}`, false).prefix !== 'age1pq') return null; } catch { return null; }
   if (typeof o.profile !== 'string' || !(BACKUP_PROFILES as readonly string[]).includes(o.profile)) return null;
   const out: JobBackup = { recipient: o.recipient, profile: o.profile as BackupProfile };
   if (Object.hasOwn(o, 'deliver_to')) {
@@ -93,7 +96,7 @@ async function readTar(file: string, tmpDir: string, room: (n: number) => boolea
   type Cur = { name: string; left: number; pad: number; hash: ReturnType<typeof createHash>; head: Buffer;
     fd?: number; tmp?: string; keep?: Buffer[]; kind: 'file' | 'skip' | 'longname' | 'pax' };
   const members: Member[] = []; let sums: string | undefined;
-  let buf: Buffer = Buffer.alloc(0); let expanded = 0;
+  let buf: Buffer = Buffer.alloc(0); let expanded = 0; let entries = 0;
   let cur = null as Cur | null;
   const now = () => cur as Cur | null;
   let longName: string | undefined; let paxPath: string | undefined; let ended = false;
@@ -130,9 +133,10 @@ async function readTar(file: string, tmpDir: string, room: (n: number) => boolea
     }
     if (type === 'g') { cur = { ...base, kind: 'skip' }; return; }
     if (!plainName(name, type === '5')) throw new Error('the archive has a member with an unsafe name');
+    // Review r1 F3: folders count toward the member limit too.
+    if (++entries > MAX_MEMBERS) throw new Error('the archive has too many members');
     if (type === '5') { if (size) throw new Error('the archive is damaged'); return; }
     if (type !== '0' && type !== '7') throw new Error('the archive has a link or a special file');
-    if (members.length >= MAX_MEMBERS) throw new Error('the archive has too many members');
     expanded += size;
     if (expanded > MAX_EXPANDED) throw new Error('the archive expands too far');
     cur = { ...base, kind: 'file', ...(norm(name) === 'SHA256SUMS' ? { keep: [] } : {}) };
@@ -187,6 +191,10 @@ async function readTar(file: string, tmpDir: string, room: (n: number) => boolea
   }
   if (now() || !ended) {
     for (const m of members) if (m.sqlite) fs.rmSync(m.sqlite, { force: true });
+    // Review r1 F1: the member cut off mid-way may have its own temporary copy open.
+    const c = now();
+    if (c?.fd !== undefined) fs.closeSync(c.fd);
+    if (c?.tmp) fs.rmSync(c.tmp, { force: true });
     throw new Error('the archive is cut short');
   }
   return { members, ...(sums !== undefined ? { sums } : {}) };
@@ -250,19 +258,26 @@ export async function checkCopy(opts: {
         if (got.sha256 !== m[1]!.toLowerCase()) throw new Error(`a file does not match SHA256SUMS: ${norm(m[2]!).slice(0, 80)}`);
       }
     }
-    const rows: Record<string, number> = {}; let dbs = 0;
+    const rows: Record<string, number> = {}; let dbs = 0; const names = new Map<string, string>();
     for (const m of members) {
       if (!m.sqlite) continue;
       dbs++;
       const r = await sqliteRows(m.sqlite);
       if (!r.ok) throw new Error(`a database failed its integrity check: ${m.name.slice(0, 80)}`);
-      for (const [t, n] of Object.entries(r.rows)) rows[`${m.name}:${t}`] = n;
+      // Review r1 F5: kept records carry no member or table names, only a stable fingerprint of them.
+      for (const [t, n] of Object.entries(r.rows)) {
+        const k = createHash('sha256').update(`${m.name}\0${t}`).digest('hex').slice(0, 24);
+        rows[k] = n; names.set(k, `${m.name}:${t}`);
+      }
     }
     if (last?.rows) {
       for (const [k, before] of Object.entries(last.rows)) {
         const now = rows[k];
+        // Review r1 F2: a table (or database) that held rows and is gone now fails as a total loss.
+        if (now === undefined && before > 0) throw new Error('a table that held rows is missing from the backup');
+        // Tables of 1-2 rows churn normally (a session or two); the loss check starts at 3.
         if (before >= 3 && now !== undefined && now < before * (2 / 3)) {
-          throw new Error(`table ${k.slice(0, 120)} lost ${Math.round((1 - now / before) * 100)}% of its rows`);
+          throw new Error(`table ${(names.get(k) ?? 'a table').slice(0, 120)} lost ${Math.round((1 - now / before) * 100)}% of its rows`);
         }
       }
     }
@@ -310,6 +325,12 @@ export function deliver(opts: { sealed: string; jobDir: string; folder: string; 
   if (st.isSymbolicLink() || !st.isDirectory()) throw new Error('the delivery folder is not a plain folder');
   if (fs.realpathSync(opts.folder) !== opts.folder) throw new Error('the delivery folder is not a plain folder');
   try { fs.accessSync(opts.folder, fs.constants.W_OK); } catch { throw new Error('the helper cannot write to the delivery folder'); }
+  // Review r1 B2: room in the delivery folder's drive first (the copy plus 1 GiB to spare).
+  const size = fs.statSync(opts.sealed).size;
+  try {
+    const st2 = fs.statfsSync(opts.folder);
+    if (st2.bavail * st2.bsize < size + 2 ** 30) throw new Error('not enough room in the delivery folder');
+  } catch (e) { if ((e as Error).message === 'not enough room in the delivery folder') throw e; }
   const safe = opts.jobName.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[-.]+/, '').slice(0, 60) || 'backup';
   const stamp = opts.now.toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
   const name = `${safe}-${stamp}-${randomBytes(3).toString('hex')}.age`;
@@ -326,8 +347,8 @@ export function deliver(opts: { sealed: string; jobDir: string; folder: string; 
     fs.closeSync(fd); fs.rmSync(tmp, { force: true }); throw e;
   }
   fs.closeSync(fd);
-  fs.renameSync(tmp, path.join(opts.folder, name));
-  // Only names this helper wrote, in this folder, are ever removed.
+  // Review r1 B6: the name is recorded BEFORE the file appears, so a crash in between never leaves
+  // a copy retention doesn't know it owns.
   const recFile = path.join(opts.jobDir, DELIVERED);
   let rec: { folder: string; names: string[] } = { folder: opts.folder, names: [] };
   try {
@@ -335,6 +356,10 @@ export function deliver(opts: { sealed: string; jobDir: string; folder: string; 
     if (r.folder === opts.folder && Array.isArray(r.names)) rec = { folder: r.folder, names: r.names.filter((x) => typeof x === 'string' && /^[A-Za-z0-9._-]+\.age$/.test(x)) };
   } catch { /* first delivery, or a new folder */ }
   rec.names.push(name);
+  const t0 = `${recFile}.${randomBytes(6).toString('hex')}.tmp`;
+  fs.writeFileSync(t0, JSON.stringify(rec), { mode: 0o600, flag: 'wx' });
+  fs.renameSync(t0, recFile);
+  fs.renameSync(tmp, path.join(opts.folder, name));
   while (rec.names.length > opts.keep) {
     const old = rec.names.shift()!;
     const p = path.join(opts.folder, old);
