@@ -123,6 +123,11 @@ describe('a wipe never deletes under a running job (review s8a r1 F2)', () => {
     expect(handled.has('order_wipe_123456')).toBe(false);
     expect(fs.existsSync(path.join(w.out, 'job_aaaaaaaa', 'a.age'))).toBe(true);
     expect(fs.existsSync(jobsCaPath(w.root))).toBe(true);
+    // Offered again while that job STILL runs: it must keep waiting, not delete (review s8a r2 F1).
+    await go();
+    expect(f.states.at(-1)?.[1]).toBe('working');
+    expect(fs.existsSync(path.join(w.out, 'job_aaaaaaaa', 'a.age'))).toBe(true);
+    expect(fs.existsSync(jobsCaPath(w.root))).toBe(true);
     running.delete('job:job_aaaaaaaa');
     await go();
     expect(f.states.at(-1)).toEqual(['order_wipe_123456', 'done', 'Wiped: 2 jobs, 2 saved copies, the jobs key']);

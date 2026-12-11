@@ -478,8 +478,9 @@ export function openWipeOrder(ciphertext: string, fingerprint: string, nowMs: nu
   return { ok: true, order_id: o.order_id };
 }
 
-/** Per open wipe order: jobs already taken off on a try that then waited for a running job. */
-const wipeJobsSoFar = new Map<string, number>();
+/** Per open wipe order: jobs already taken off on a try that then waited for a running job. Kept so the
+ *  next try still waits for THEM (review s8a r2 F1) and counts them. A restart ends their runs anyway. */
+const wipeJobsSoFar = new Map<string, string[]>();
 
 export interface WipeResult { jobs: number; copies: number; jobs_key: boolean; busy?: boolean; nothing?: boolean }
 
@@ -489,14 +490,14 @@ export interface WipeResult { jobs: number; copies: number; jobs_key: boolean; b
  * are not touched.
  */
 export async function wipeComputer(d: { store: JobStore; outputDir: string; root: string; running: Set<string>;
-  waitMs?: number; sleep?: (ms: number) => Promise<void> }): Promise<WipeResult> {
-  const ids = d.store.entries().map(([id]) => id);
+  waitMs?: number; sleep?: (ms: number) => Promise<void>; earlier?: string[] }): Promise<WipeResult & { ids: string[] }> {
+  const ids = [...new Set([...(d.earlier ?? []), ...d.store.entries().map(([id]) => id)])];
   for (const id of ids) d.store.remove(id);           // nothing new starts from here
   const sleep = d.sleep ?? ((ms: number) => new Promise<void>((r) => { const t = setTimeout(r, ms); t.unref?.(); }));
   const until = Date.now() + (d.waitMs ?? 10 * 60_000);
   while (ids.some((id) => d.running.has(`job:${id}`)) && Date.now() < until) await sleep(1000);
   // Review s8a r1 F2: never delete under a job that is still running; the order stays open and is tried again.
-  if (ids.some((id) => d.running.has(`job:${id}`))) return { jobs: ids.length, copies: 0, jobs_key: false, busy: true };
+  if (ids.some((id) => d.running.has(`job:${id}`))) return { jobs: ids.length, copies: 0, jobs_key: false, busy: true, ids };
   const hadOutput = fs.existsSync(d.outputDir);
   let copies = 0;
   try {
@@ -508,7 +509,7 @@ export async function wipeComputer(d: { store: JobStore; outputDir: string; root
   const key = jobsCaPath(d.root);
   const hadKey = fs.existsSync(key);
   fs.rmSync(key, { force: true });
-  return { jobs: ids.length, copies, jobs_key: hadKey, nothing: !ids.length && !hadOutput && !hadKey };
+  return { jobs: ids.length, copies, jobs_key: hadKey, nothing: !ids.length && !hadOutput && !hadKey, ids };
 }
 
 export function wipeWords(r: WipeResult): string {
@@ -706,21 +707,26 @@ export async function handleComputerOrders(d: {
       void (async () => {
         let ok = false; let words = 'not wiped: the helper app stopped';
         try {
+          // Jobs taken off on an earlier try (a job was still running then) are waited for and counted.
           const r = await wipeComputer({ store: dd.store, outputDir: dd.outputDir, root: dd.root, running: dd.running,
-            waitMs: dd.wipeWaitMs });
-          // Jobs taken off on an earlier try (a job was still running then) still count.
-          const before = wipeJobsSoFar.get(o.id) ?? 0;
+            waitMs: dd.wipeWaitMs, earlier: wipeJobsSoFar.get(o.id) });
           if (r.busy) {
-            wipeJobsSoFar.set(o.id, before + r.jobs);
+            wipeJobsSoFar.set(o.id, r.ids);
             try { await dd.client.postState(o.id, 'working', 'waiting for a running job to stop'); } catch { /* next check */ }
             dd.running.delete(busy);
             return;   // not handled: offered again at the next check
           }
           wipeJobsSoFar.delete(o.id);
-          const all = { ...r, jobs: r.jobs + before, nothing: r.nothing && before === 0 };
-          ok = true; words = wipeWords(all);
+          ok = true; words = wipeWords(r);
           dd.log(words);
-        } catch (e) { words = `not wiped: ${(e as Error).message?.split('\n')[0]?.slice(0, 120)}`; }
+        } catch (e) {
+          // Review s8a r2 B1: a deletion that failed part-way stays open and is tried again (wiping twice is harmless).
+          const why = (e as Error).message?.split('\n')[0]?.slice(0, 120);
+          dd.log(`wipe not finished: ${why}`);
+          try { await dd.client.postState(o.id, 'working', `not wiped yet (${why}); trying again`.slice(0, 200)); } catch { /* next check */ }
+          dd.running.delete(busy);
+          return;
+        }
         try { await dd.client.postState(o.id, ok ? 'done' : 'failed', words.slice(0, 200)); dd.handled.add(o.id); } catch { /* next check: wiping again is harmless */ }
         dd.running.delete(busy);
       })();
