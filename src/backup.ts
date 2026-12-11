@@ -12,7 +12,7 @@ import { pipeline } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
 import { Encrypter } from 'age-encryption';
 import { bech32 } from '@scure/base';
-import { type CopyEntry, copyTag, writeCopiesList } from './restore.js';
+import { type CopyEntry, copiesListName, copyTag, writeCopiesList } from './restore.js';
 
 export const BACKUP_PROFILES = ['site-wundervault', 'sqlite-tar', 'opaque'] as const;
 export type BackupProfile = typeof BACKUP_PROFILES[number];
@@ -354,7 +354,7 @@ export function deliver(opts: { sealed: string; jobDir: string; folder: string; 
     try { if (fs.lstatSync(path.join(opts.folder, n)).isFile()) fs.unlinkSync(path.join(opts.folder, n)); } catch { /* gone */ }
   }
   // SPEC-s6: a copies-list write cut short left its temp file; only this job's own pattern.
-  const leftList = new RegExp(`^\\.${safe.replace(/[.]/g, '\\.')}\\.copies\\.json\\.[0-9a-f]{12}\\.tmp$`);
+  const leftList = new RegExp(`^\\.${safe.replace(/[.]/g, '\\.')}\\.[A-Za-z0-9_-]{1,12}\\.copies\\.json\\.[0-9a-f]{12}\\.tmp$`);
   for (const n of fs.readdirSync(opts.folder)) {
     if (!leftList.test(n)) continue;
     try { if (fs.lstatSync(path.join(opts.folder, n)).isFile()) fs.unlinkSync(path.join(opts.folder, n)); } catch { /* gone */ }
@@ -390,14 +390,19 @@ export function deliver(opts: { sealed: string; jobDir: string; folder: string; 
   rec.names.push(name);
   const entry = { file: name, sealed_sha256: sealedHash.digest('hex'), plain_sha256: opts.plainSha256, bytes: opts.bytes,
     made_at: opts.now.toISOString() };
-  rec.copies.push({ ...entry, tag: copyTag(Buffer.from(opts.kitKey, 'base64'), opts.jobName, opts.profile, entry) });
+  // Review s6 r1 F4: each entry carries the job name and profile it was tagged under, so a renamed
+  // job's older copies still verify.
+  const tagged = { ...entry, job: opts.jobName, profile: opts.profile };
+  rec.copies.push({ ...tagged, tag: copyTag(Buffer.from(opts.kitKey, 'base64'), tagged) });
   const t0 = `${recFile}.${randomBytes(6).toString('hex')}.tmp`;
   fs.writeFileSync(t0, JSON.stringify(rec), { mode: 0o600, flag: 'wx' });
   fs.renameSync(t0, recFile);
-  // SPEC-s6: the list names the copies that will be kept, newest first, before the new copy appears;
-  // a crash in between leaves an entry for a missing file, which recover never matches.
-  const kept = rec.copies.filter((c) => rec.names.slice(-opts.keep).includes(c.file)).reverse();
-  writeCopiesList(opts.folder, safe, { v: 1, job: opts.jobName, profile: opts.profile, copies: kept });
+  // SPEC-s6: before the new copy appears the list names it AND every copy still on disk (review s6 r1
+  // F2: a crash before pruning must never leave a kept copy unlisted); after pruning, only the kept ones.
+  // An entry for a file not there (yet, or any more) is harmless: recover only matches real files.
+  const listName = copiesListName(safe, path.basename(opts.jobDir));
+  const listOf = (copies: CopyEntry[]) => ({ v: 1 as const, job: opts.jobName, profile: opts.profile, copies: [...copies].reverse() });
+  writeCopiesList(opts.folder, listName, listOf(rec.copies));
   fs.renameSync(tmp, path.join(opts.folder, name));
   while (rec.names.length > opts.keep) {
     const old = rec.names.shift()!;
@@ -405,6 +410,7 @@ export function deliver(opts: { sealed: string; jobDir: string; folder: string; 
     try { const s = fs.lstatSync(p); if (s.isFile()) fs.unlinkSync(p); } catch { /* already gone */ }
     rec.copies = rec.copies.filter((c) => c.file !== old);
   }
+  writeCopiesList(opts.folder, listName, listOf(rec.copies));
   const t = `${recFile}.${randomBytes(6).toString('hex')}.tmp`;
   fs.writeFileSync(t, JSON.stringify(rec), { mode: 0o600, flag: 'wx' });
   fs.renameSync(t, recFile);

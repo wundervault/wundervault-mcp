@@ -55,6 +55,7 @@ import { startPolling, updateSpoolDir } from './broker-update.js';
 import { JobStore, runDue, type JobRoute } from './jobs.js';
 import { ComputerClient, computerRoute, deviceFacts, handleComputerOrders, jobsCaBinding, loadOrCreateJobsCa,
   startComputerLoop, validateStoredComputerJob } from './computer-jobs.js';
+import { sweepTestLeftovers } from './restore.js';
 import { BrokerSigner } from './broker-sign.js';
 import { openBrokerBlob } from './broker-key.js';
 import { allowedOrigins } from './enrol.js';
@@ -818,6 +819,11 @@ class AgentDaemon {
         route: computerRoute(client, cjobs, { ca: () => loadOrCreateJobsCa(systemRoot()), tmpRoot: systemRoot() },
           path.join(systemRoot(), 'computer-job-output'), (m) => console.error(`[wundervault-agent] ${m}`)),
       };
+      // SPEC-s6 (review r1 F5): a copy test cut short by a crash left an opened copy; gone at start.
+      try {
+        const n = sweepTestLeftovers(path.join(systemRoot(), 'computer-job-output'));
+        if (n) console.error(`[wundervault-agent] Removed ${n} opened copy file(s) left by an interrupted copy test`);
+      } catch { /* the next test removes it */ }
       // Publish the jobs key (signed by the pairing key) until it lands; an unpaired computer
       // keeps getting refused, so this stays cheap. A failure never stops the daemon.
       const binding = jobsCaBinding(ca, identity.privateKeyPem);

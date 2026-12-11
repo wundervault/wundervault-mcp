@@ -263,9 +263,9 @@ describe('deliver (check 7)', () => {
     fs.writeFileSync(path.join(to, 'foreign.age'), 'not ours');
     const names = [0, 1, 2].map((i) => deliver({ sealed: s, jobDir: job, folder: to, jobName: 'Our site / nightly', keep: 2, now: new Date(Date.UTC(2026, 11, 10, 3, i)), plainSha256: '0'.repeat(64), bytes: 1, profile: 'opaque', kitKey: KK }));
     expect(names[0]).toMatch(/^Our-site-nightly-20261210T030000Z-[0-9a-f]{6}\.age$/);
-    expect(fs.readdirSync(to).sort()).toEqual(['Our-site-nightly.copies.json', 'foreign.age', names[1], names[2]].sort());
+    expect(fs.readdirSync(to).sort()).toEqual(['Our-site-nightly.job.copies.json', 'foreign.age', names[1], names[2]].sort());
     // SPEC-s6: the copies list names exactly the kept copies, newest first.
-    const list = JSON.parse(fs.readFileSync(path.join(to, 'Our-site-nightly.copies.json'), 'utf8'));
+    const list = JSON.parse(fs.readFileSync(path.join(to, 'Our-site-nightly.job.copies.json'), 'utf8'));
     expect(list.copies.map((c: { file: string }) => c.file)).toEqual([names[2], names[1]]);
     expect(fs.readFileSync(path.join(to, names[2]!), 'utf8')).toBe('sealed');
   });

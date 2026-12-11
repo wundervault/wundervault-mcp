@@ -18,11 +18,13 @@ a fresh server" and 57's host-key / "no restore script runs" parts are deferred 
 1. At approval the browser derives `kit_key = HKDF-SHA256(ikm = backup key text, salt = "", info =
    "wundervault-backup-kit-v1", 32 bytes)` and puts it (base64) in `file.backup.kit_key` of the sealed order.
    It can't be turned back into the backup key. Replace re-seals it like the rest of the backup block.
-2. After each delivered copy the helper rewrites `<job name>.copies.json` in deliver_to (temp + rename):
-   `{ v:1, job: <name>, profile, copies: [{ file, sealed_sha256, plain_sha256, bytes, made_at, tag }] }`,
-   newest first, only the copies the helper still keeps there. `tag = HMAC-SHA256(kit_key,
-   "wv-copy-v1|" + job + "|" + file + "|" + sealed_sha256 + "|" + plain_sha256 + "|" + bytes + "|" + made_at)`.
-   Never the key, never content.
+2. After each delivered copy the helper rewrites `<job name>.<job id>.copies.json` in deliver_to (temp + rename):
+   `{ v:1, job, profile, copies: [{ file, sealed_sha256, plain_sha256, bytes, made_at, job, profile, tag }] }`,
+   newest first. Each entry carries the job name and profile it was tagged under (a renamed job's older copies
+   still verify). `tag = HMAC-SHA256(kit_key, "wv-copy-v1\n" + job + "\n" + profile + "\n" + file + "\n" +
+   sealed_sha256 + "\n" + plain_sha256 + "\n" + bytes + "\n" + made_at)`. Before the new copy is renamed in,
+   the list names it AND every copy still on disk; after pruning, only the kept ones (a crash never leaves a
+   kept copy unlisted). `--recover` looks in every `*.copies.json` beside the copy. Never the key, never content.
 3. A job without kit_key (none exist: §4 is unreleased) is refused like any malformed backup block.
 
 **Layer 2 — "Test a copy" (owner, vault up)**

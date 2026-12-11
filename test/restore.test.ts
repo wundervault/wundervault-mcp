@@ -10,9 +10,12 @@ import {
   copyTag,
   kitKey,
   recover,
+  sweepRecoverLeftovers,
+  sweepTestLeftovers,
   testNewestCopy,
   type CopiesList,
 } from '../src/restore.js';
+import { deliver, sealFile } from '../src/backup.js';
 import {
   COMPUTER_ROUTE_ID,
   handleComputerOrders,
@@ -331,7 +334,7 @@ describe('delivered copies list (SPEC-s6 check 3)', () => {
     expect(fs.existsSync(path.join(f.deliverTo, 'foreign.age'))).toBe(true);
 
     for (const entry of list.copies) {
-      expect(entry.tag).toBe(copyTag(kitKey(IDENTITY), list.job, list.profile, entry));
+      expect(entry.tag).toBe(copyTag(kitKey(IDENTITY), entry));
       expect(sha(fs.readFileSync(path.join(f.deliverTo, entry.file))))
         .toBe(entry.sealed_sha256);
     }
@@ -671,12 +674,12 @@ describe('offline recover refusals (SPEC-s6 check 7)', () => {
         break;
       case 'authenticated plain SHA mismatch':
         entry.plain_sha256 = '0'.repeat(64);
-        entry.tag = copyTag(kitKey(IDENTITY), list.job, list.profile, entry);
+        entry.tag = copyTag(kitKey(IDENTITY), entry);
         writeList(f.listPath, list);
         break;
       case 'wrong key with an authenticated list':
         identity = await generateHybridIdentity();
-        entry.tag = copyTag(kitKey(identity), list.job, list.profile, entry);
+        entry.tag = copyTag(kitKey(identity), entry);
         writeList(f.listPath, list);
         break;
     }
@@ -698,4 +701,68 @@ describe('offline recover refusals (SPEC-s6 check 7)', () => {
     expect(lines.join('\n')).not.toContain(identity);
     expectNoRecoverWork(f.root);
   }, 60_000);
+});
+
+
+// ── review s6 round 1 ─────────────────────────────────────────────────────
+
+const io = (identity: string, lines: string[] = []) => ({
+  readKey: async () => identity, say: (l: string) => { lines.push(l); }, freeBytes: () => 1e12,
+});
+
+/** A real sealed copy delivered by deliver() for job `jobId` named `name`. */
+async function deliverOne(root: string, folder: string, jobId: string, name: string, keep: number, at: Date, body: string) {
+  const jobDir = path.join(root, jobId); fs.mkdirSync(jobDir, { recursive: true });
+  const plain = path.join(jobDir, `p-${at.getTime()}`); fs.writeFileSync(plain, body);
+  const sealed = path.join(jobDir, `s-${at.getTime()}.age`);
+  await sealFile(plain, sealed, RECIPIENT);
+  const file = deliver({ sealed, jobDir, folder, jobName: name, keep, now: at, plainSha256: sha(Buffer.from(body)),
+    bytes: Buffer.byteLength(body), profile: 'opaque', kitKey: kitKey(IDENTITY).toString('base64') });
+  return path.join(folder, file);
+}
+
+describe('review s6 r1', () => {
+  it('F3: two jobs whose names clean to the same text keep separate lists; both recover', async () => {
+    const r = dir(); const to = path.join(r, 'to'); fs.mkdirSync(to);
+    const a = await deliverOne(r, to, 'job_aaaaaaaa', 'Daily backup', 2, new Date(Date.UTC(2026, 11, 10, 1)), 'job one');
+    const b = await deliverOne(r, to, 'job_bbbbbbbb', 'Daily-backup', 2, new Date(Date.UTC(2026, 11, 10, 2)), 'job two');
+    expect(fs.readdirSync(to).filter((n) => n.endsWith('.copies.json'))).toHaveLength(2);
+    expect(await recover({ copy: a, out: path.join(r, 'a.out') }, io(IDENTITY))).toBe(0);
+    expect(await recover({ copy: b, out: path.join(r, 'b.out') }, io(IDENTITY))).toBe(0);
+  });
+
+  it('F4: a copy made before the job was renamed still recovers', async () => {
+    const r = dir(); const to = path.join(r, 'to'); fs.mkdirSync(to);
+    const a = await deliverOne(r, to, 'job_aaaaaaaa', 'Daily backup', 2, new Date(Date.UTC(2026, 11, 10, 1)), 'before');
+    await deliverOne(r, to, 'job_aaaaaaaa', 'Nightly site', 2, new Date(Date.UTC(2026, 11, 10, 2)), 'after');
+    expect(await recover({ copy: a, out: path.join(r, 'a.out') }, io(IDENTITY))).toBe(0);
+  });
+
+  it('F6: a wrong key is called a wrong key, not a changed list', async () => {
+    const r = dir(); const to = path.join(r, 'to'); fs.mkdirSync(to);
+    const a = await deliverOne(r, to, 'job_aaaaaaaa', 'Site', 2, new Date(Date.UTC(2026, 11, 10, 1)), 'x');
+    const lines: string[] = [];
+    expect(await recover({ copy: a, out: path.join(r, 'a.out') }, io(await generateHybridIdentity(), lines))).not.toBe(0);
+    expect(lines.join('\n')).toMatch(/doesn't open this copy/);
+  });
+
+  it('F5: the start-up sweep removes opened copies a crashed test left, nothing else', () => {
+    const r = dir(); const job = path.join(r, 'job_aaaaaaaa'); fs.mkdirSync(job);
+    fs.writeFileSync(path.join(job, `${'a'.repeat(24)}.test.tmp`), 'plain');
+    fs.writeFileSync(path.join(job, 'keep.age'), 'sealed');
+    expect(sweepTestLeftovers(r)).toBe(1);
+    expect(fs.readdirSync(job)).toEqual(['keep.age']);
+  });
+
+  it('B2: a recover work folder whose process is gone is removed; a live one and a brand-new one stay', () => {
+    const r = dir();
+    const dead = path.join(r, '.wv-recover-AAAAAA'); fs.mkdirSync(dead); fs.writeFileSync(path.join(dead, 'pid'), '999999999');
+    fs.writeFileSync(path.join(dead, 'copy'), 'plain');
+    const live = path.join(r, '.wv-recover-BBBBBB'); fs.mkdirSync(live); fs.writeFileSync(path.join(live, 'pid'), String(process.pid));
+    const fresh = path.join(r, '.wv-recover-CCCCCC'); fs.mkdirSync(fresh);
+    sweepRecoverLeftovers(r);
+    expect(fs.existsSync(dead)).toBe(false);
+    expect(fs.existsSync(live)).toBe(true);
+    expect(fs.existsSync(fresh)).toBe(true);
+  });
 });

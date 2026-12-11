@@ -18,24 +18,29 @@ export function kitKey(identity: string): Buffer {
   return Buffer.from(hkdfSync('sha256', Buffer.from(identity, 'utf8'), Buffer.alloc(0), Buffer.from(KIT_INFO), 32));
 }
 
+/** One delivered copy. `job` and `profile` are the ones it was tagged under (a job may be renamed later). */
 export interface CopyEntry {
-  file: string; sealed_sha256: string; plain_sha256: string; bytes: number; made_at: string; tag: string;
+  file: string; sealed_sha256: string; plain_sha256: string; bytes: number; made_at: string;
+  job: string; profile: BackupProfile; tag: string;
 }
+/** `job` / `profile` here are the job's current ones, for reading only; each entry carries its own. */
 export interface CopiesList { v: 1; job: string; profile: BackupProfile; copies: CopyEntry[] }
 
-export function copyTag(key: Buffer, job: string, profile: string, e: Omit<CopyEntry, 'tag'>): string {
+/** HMAC-SHA256(kit key, newline-joined fields). The newline can't occur in any field (names are checked). */
+export function copyTag(key: Buffer, e: Omit<CopyEntry, 'tag'>): string {
   return createHmac('sha256', key)
-    .update(['wv-copy-v1', job, profile, e.file, e.sealed_sha256, e.plain_sha256, String(e.bytes), e.made_at].join('\n'))
+    .update(['wv-copy-v1', e.job, e.profile, e.file, e.sealed_sha256, e.plain_sha256, String(e.bytes), e.made_at].join('\n'))
     .digest('hex');
 }
 
-export const copiesListName = (safe: string) => `${safe}.copies.json`;
+/** Review s6 r1 F3: the job id is in the name, so two jobs with similar names never share a list. */
+export const copiesListName = (safe: string, jobId: string) => `${safe}.${jobId.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 12)}.copies.json`;
 
 /** Written to a temp name and renamed, so a reader never sees half a list. */
-export function writeCopiesList(folder: string, safe: string, list: CopiesList): void {
-  const tmp = path.join(folder, `.${copiesListName(safe)}.${randomBytes(6).toString('hex')}.tmp`);
+export function writeCopiesList(folder: string, listName: string, list: CopiesList): void {
+  const tmp = path.join(folder, `.${listName}.${randomBytes(6).toString('hex')}.tmp`);
   fs.writeFileSync(tmp, JSON.stringify(list, null, 1) + '\n', { mode: 0o640, flag: 'wx' });
-  try { fs.renameSync(tmp, path.join(folder, copiesListName(safe))); } catch (e) { fs.rmSync(tmp, { force: true }); throw e; }
+  try { fs.renameSync(tmp, path.join(folder, listName)); } catch (e) { fs.rmSync(tmp, { force: true }); throw e; }
 }
 
 // ── opening a copy ─────────────────────────────────────────────────────────
@@ -128,6 +133,16 @@ export async function testNewestCopy(opts: {
   }
 }
 
+/** Review s6 r1 F5: at helper start, a copy test cut short by a crash leaves no opened file behind. */
+export function sweepTestLeftovers(outputDir: string): number {
+  let n = 0;
+  for (const job of safeList(outputDir)) {
+    const d = path.join(outputDir, job);
+    for (const f of safeList(d)) if (TEST_TMP.test(f)) { fs.rmSync(path.join(d, f), { force: true }); n++; }
+  }
+  return n;
+}
+
 function safeList(dir: string): string[] { try { return fs.readdirSync(dir); } catch { return []; } }
 
 export function sizeWords(n: number): string {
@@ -146,33 +161,57 @@ export interface RecoverIO {
 
 const RESERVE = 2 ** 30;
 
-/** Reads and checks the copies list; returns the copy's entry once its tag verifies with the key. */
-export function verifyListed(listPath: string, copyPath: string, identity: string): { list: CopiesList; entry: CopyEntry; sealedSha: string } {
-  let raw: unknown;
-  try { raw = JSON.parse(fs.readFileSync(listPath, 'utf8')); } catch {
-    throw new Error(`No copies list at ${listPath}. Keep the .copies.json file with your copies, or give it with --copies.`);
-  }
+const NOT_OURS = "This copy isn't one your helper app made, or the copies list was changed.";
+
+/** Does this key open this copy's header? (Says "wrong key" rather than "not ours" when it doesn't.) */
+export async function keyOpens(copyPath: string, identity: string): Promise<boolean> {
+  const d = new Decrypter();
+  try { d.addIdentity(identity); } catch { return false; }
+  const input = Readable.toWeb(fs.createReadStream(copyPath)) as unknown as ReadableStream<Uint8Array>;
+  try { const out = await d.decrypt(input); await out.cancel(); return true; }
+  catch (e) { return !/no identity matched/.test(String((e as Error)?.message)); }
+}
+
+function entryOf(raw: unknown, name: string): CopyEntry | undefined {
   const l = raw as Record<string, unknown>;
-  if (!l || l.v !== 1 || typeof l.job !== 'string' || typeof l.profile !== 'string' ||
-      !(BACKUP_PROFILES as readonly string[]).includes(l.profile) || !Array.isArray(l.copies)) {
-    throw new Error('The copies list is not readable.');
-  }
+  if (!l || l.v !== 1 || !Array.isArray(l.copies)) return undefined;
+  return (l.copies as unknown[]).find((x) => !!x && typeof x === 'object' && (x as CopyEntry).file === name) as CopyEntry | undefined;
+}
+
+function tagVerifies(e: CopyEntry, identity: string): boolean {
+  if (typeof e.job !== 'string' || typeof e.profile !== 'string' || !(BACKUP_PROFILES as readonly string[]).includes(e.profile) ||
+      !Number.isSafeInteger(e.bytes) || !/^[0-9a-f]{64}$/.test(String(e.plain_sha256)) ||
+      !/^[0-9a-f]{64}$/.test(String(e.sealed_sha256)) || typeof e.made_at !== 'string' ||
+      typeof e.tag !== 'string' || !/^[0-9a-f]{64}$/.test(e.tag)) return false;
+  const want = copyTag(kitKey(identity), { file: e.file, job: e.job, profile: e.profile, sealed_sha256: e.sealed_sha256,
+    plain_sha256: e.plain_sha256, bytes: e.bytes, made_at: e.made_at });
+  return timingSafeEqual(Buffer.from(e.tag, 'hex'), Buffer.from(want, 'hex'));
+}
+
+/**
+ * Finds the copy's entry (in `listPath`, or any *.copies.json beside it) whose tag verifies with the
+ * key, and requires the copy's SHA-256 to be the listed one. Throws the owner-facing reason.
+ */
+export async function verifyListed(copyPath: string, identity: string, listPath?: string): Promise<{ entry: CopyEntry; list: string }> {
   const name = path.basename(copyPath);
-  const e = (l.copies as unknown[]).find((x) => !!x && typeof x === 'object' && (x as CopyEntry).file === name) as CopyEntry | undefined;
-  if (!e) throw new Error(`This copy (${name}) is not in the copies list.`);
-  const sealedSha = sha256File(copyPath);
-  const want = copyTag(kitKey(identity), l.job, l.profile, {
-    file: e.file, sealed_sha256: String(e.sealed_sha256), plain_sha256: String(e.plain_sha256), bytes: Number(e.bytes), made_at: String(e.made_at),
-  });
-  const tagOk = typeof e.tag === 'string' && /^[0-9a-f]{64}$/.test(e.tag) &&
-    timingSafeEqual(Buffer.from(e.tag, 'hex'), Buffer.from(want, 'hex'));
-  if (!tagOk || !Number.isSafeInteger(e.bytes) || !/^[0-9a-f]{64}$/.test(String(e.plain_sha256))) {
-    throw new Error("This copy isn't one your helper app made, or the copies list was changed (or this is not the right backup key).");
+  const dir = path.dirname(copyPath);
+  const lists = listPath ? [listPath]
+    : safeList(dir).filter((n) => n.endsWith('.copies.json') && !n.startsWith('.')).map((n) => path.join(dir, n));
+  const read = lists.map((p) => { try { return { p, raw: JSON.parse(fs.readFileSync(p, 'utf8')) as unknown }; } catch { return { p, raw: undefined }; } });
+  if (!read.some((x) => x.raw !== undefined)) {
+    throw new Error(listPath ? `No copies list at ${listPath} (or it can't be read).`
+      : `No copies list beside ${name}. Keep the .copies.json file with your copies, or give it with --copies.`);
   }
-  if (e.sealed_sha256 !== sealedSha) {
-    throw new Error("This copy isn't one your helper app made, or the copies list was changed.");
+  const found = read.map((x) => ({ p: x.p, e: entryOf(x.raw, name) })).filter((x) => x.e);
+  if (!found.length) throw new Error(`This copy (${name}) is not in the copies list.`);
+  const good = found.find((x) => tagVerifies(x.e!, identity));
+  if (!good) {
+    // Review s6 r1 F6: say "wrong key" when it is the key, not the list.
+    if (!(await keyOpens(copyPath, identity))) throw new Error(WRONG_KEY);
+    throw new Error(NOT_OURS);
   }
-  return { list: l as unknown as CopiesList, entry: e, sealedSha };
+  if (good.e!.sealed_sha256 !== sha256File(copyPath)) throw new Error(NOT_OURS);
+  return { entry: good.e!, list: good.p };
 }
 
 function sha256File(p: string): string {
@@ -182,11 +221,36 @@ function sha256File(p: string): string {
   return h.digest('hex');
 }
 
-export function defaultCopiesPath(copyPath: string): string {
-  const dir = path.dirname(copyPath);
-  const base = path.basename(copyPath);
-  const m = /^(.+)-\d{8}T\d{6}Z-[0-9a-f]{6}\.age$/.exec(base);
-  return path.join(dir, copiesListName(m ? m[1]! : base.replace(/\.age$/, '')));
+/** Never overwrites: a hard link fails if `out` exists; a drive without hard links (exFAT) gets an exclusive copy. */
+function publish(tmp: string, out: string): void {
+  try { fs.linkSync(tmp, out); return; } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code !== 'EPERM' && code !== 'ENOTSUP' && code !== 'EOPNOTSUPP' && code !== 'ENOSYS') throw e;
+  }
+  try { fs.copyFileSync(tmp, out, fs.constants.COPYFILE_EXCL); fs.chmodSync(out, 0o600); }
+  catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EEXIST') fs.rmSync(out, { force: true }); throw e; }
+}
+
+/**
+ * Review s6 r1 B2: a recover killed mid-way (power cut, kill -9) left opened plaintext in a work
+ * folder. Each holds its process id; one whose process is gone is removed before the next recover.
+ */
+export function sweepRecoverLeftovers(dir: string): void {
+  for (const n of safeList(dir)) {
+    if (!/^\.wv-recover-[A-Za-z0-9]{6}$/.test(n)) continue;
+    const w = path.join(dir, n);
+    try {
+      if (!fs.lstatSync(w).isDirectory()) continue;
+      let pid = 0;
+      try { pid = Number(fs.readFileSync(path.join(w, 'pid'), 'utf8')); } catch {
+        // Killed before it was written, or another recover that just started: only once it's a minute old.
+        if (Date.now() - fs.lstatSync(w).mtimeMs < 60_000) continue;
+      }
+      let alive = false;
+      if (Number.isSafeInteger(pid) && pid > 0) { try { process.kill(pid, 0); alive = true; } catch (e) { alive = (e as NodeJS.ErrnoException).code === 'EPERM'; } }
+      if (!alive) fs.rmSync(w, { recursive: true, force: true });
+    } catch { /* gone */ }
+  }
 }
 
 /** Returns the process exit code. Nothing is written unless every check before opening passes. */
@@ -195,19 +259,21 @@ export async function recover(args: { copy: string; copies?: string; out?: strin
   try {
     if (!fs.statSync(copy).isFile()) throw new Error('not a file');
   } catch { io.say(`Can't read ${copy}.`); return 2; }
-  const listPath = path.resolve(args.copies ?? defaultCopiesPath(copy));
+  const listPath = args.copies ? path.resolve(args.copies) : undefined;
   const identity = (await io.readKey()).trim();
   if (!IDENTITY.test(identity)) { io.say('That is not a backup key (it starts AGE-SECRET-KEY-PQ-1).'); return 2; }
-  let v: ReturnType<typeof verifyListed>;
-  try { v = verifyListed(listPath, copy, identity); } catch (e) { io.say((e as Error).message); return 3; }
-  const ext = v.list.profile === 'opaque' ? '.file' : '.tgz';
+  let v: Awaited<ReturnType<typeof verifyListed>>;
+  try { v = await verifyListed(copy, identity, listPath); } catch (e) { io.say((e as Error).message); return 3; }
+  const ext = v.entry.profile === 'opaque' ? '.file' : '.tgz';
   const out = path.resolve(args.out ?? copy.replace(/\.age$/, '') + ext);
   if (fs.existsSync(out)) { io.say(`${out} already exists; nothing was written. Give another place with --out.`); return 2; }
   const outDir = path.dirname(out);
   if (io.freeBytes(outDir) < v.entry.bytes + RESERVE) {
     io.say(`Not enough free space in ${outDir}: the opened copy needs ${sizeWords(v.entry.bytes)} plus 1 GB to spare.`); return 4;
   }
+  sweepRecoverLeftovers(outDir);
   const work = fs.mkdtempSync(path.join(outDir, '.wv-recover-'));
+  fs.writeFileSync(path.join(work, 'pid'), String(process.pid), { mode: 0o600 });
   const tmp = path.join(work, 'copy');
   const room = (n: number) => io.freeBytes(outDir) >= n + RESERVE / 2;
   try {
@@ -218,12 +284,12 @@ export async function recover(args: { copy: string; copies?: string; out?: strin
     }
     let s: CheckSummary;
     try {
-      s = await checkCopy({ file: tmp, bytes: got.bytes, sha256: got.sha256, profile: v.list.profile, tmpDir: work, room });
+      s = await checkCopy({ file: tmp, bytes: got.bytes, sha256: got.sha256, profile: v.entry.profile, tmpDir: work, room });
     } catch (e) { io.say(`The copy opened but failed its checks: ${(e as Error).message}. Nothing was written.`); return 3; }
-    fs.linkSync(tmp, out);       // fails if `out` appeared meanwhile: never overwrite
+    publish(tmp, out);
     io.say(`Opened and checked: ${sizeWords(got.bytes)}` +
       (s.members !== undefined ? `, ${s.members} files, ${s.databases} database(s) ok, ${Object.values(s.rows ?? {}).reduce((a, b) => a + b, 0)} rows` : '') + '.');
-    io.say(`Written to ${out} (only you can read it).`);
+    io.say(`Written to ${out} (file mode 600: only you can read it, where the drive keeps permissions).`);
     io.say('To put it back on a server, follow your restore steps (for Wundervault itself: RESTORE.md).');
     return 0;
   } catch (e) {
