@@ -4,6 +4,8 @@
  */
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
+import v8 from 'node:v8';
+import vm from 'node:vm';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -207,10 +209,15 @@ describe('seal (check 1, 6)', () => {
     const d = dir(); const p = path.join(d, 'p'); const s = path.join(d, 's.age');
     const fd = fs.openSync(p, 'w'); const chunk = Buffer.alloc(8 << 20, 7);
     for (let i = 0; i < 500 / 8; i++) fs.writeSync(fd, chunk); fs.closeSync(fd);
-    global.gc?.();
-    const before = process.memoryUsage().rss; let peak = before;
-    const t = setInterval(() => { peak = Math.max(peak, process.memoryUsage().rss); }, 20);
+    // Memory still in use after a forced collection (heap + buffers), as in job-file.test.ts: process
+    // size (RSS) counts freed buffers the allocator hasn't returned and grew to 98 MB on a busy BB80.
+    v8.setFlagsFromString('--expose-gc');
+    const gc = vm.runInNewContext('gc') as () => void;
+    const live = () => { gc(); const m = process.memoryUsage(); return m.heapUsed + m.arrayBuffers; };
+    const before = live(); let peak = before;
+    const t = setInterval(() => { peak = Math.max(peak, live()); }, 100);
     try { await sealFile(p, s, RECIPIENT); } finally { clearInterval(t); }
+    peak = Math.max(peak, live());
     expect(peak - before).toBeLessThan(64 * 1024 * 1024);
   }, 300_000);
 });
