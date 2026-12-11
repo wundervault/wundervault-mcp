@@ -10,7 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { Decrypter, generateHybridIdentity, identityToRecipient, generateX25519Identity } from 'age-encryption';
 import { checkCopy, deliver, sealFile, validJobBackup } from '../src/backup.js';
 import { runJob, validateJobOrder, validJobFile, type JobDefinition, type StoredJob } from '../src/jobs.js';
@@ -193,6 +193,40 @@ describe('review r1', () => {
     const swapped = RECIPIENT.slice(0, i) + (RECIPIENT[i] === 'q' ? 'p' : 'q') + RECIPIENT.slice(i + 1);
     expect(validJobBackup({ recipient: swapped, profile: 'opaque' })).toBeNull();
     expect(validJobBackup({ recipient: RECIPIENT, profile: 'opaque' })).not.toBeNull();
+  });
+});
+
+describe('review r2', () => {
+  it('F1: a global header is refused', async () => {
+    const r = dir(); const f = path.join(r, 'g.tgz');
+    execFileSync('python3', ['-I', '-c', `import tarfile,io
+t=tarfile.open(${JSON.stringify(f)},'w:gz',format=tarfile.PAX_FORMAT,pax_headers={'path':'../outside'})
+i=tarfile.TarInfo('safe.txt'); i.size=2; t.addfile(i, io.BytesIO(b'hi')); t.close()`]);
+    await expect(check(f, 'sqlite-tar')).rejects.toThrow('global header');
+  });
+  it('B1: a table named __proto__ is counted and compared', async () => {
+    const r = dir(); const d = path.join(r, 's'); fs.mkdirSync(d);
+    const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as { DatabaseSync: new (f: string) => { exec(q: string): void; close(): void } };
+    const mk = (n: number) => { fs.rmSync(path.join(d, 'x.db'), { force: true }); const db = new DatabaseSync(path.join(d, 'x.db'));
+      db.exec('CREATE TABLE "__proto__" (x)'); for (let i = 0; i < n; i++) db.exec(`INSERT INTO "__proto__" VALUES (${i})`); db.close(); };
+    mk(100); const f1 = path.join(r, 'a.tgz'); tgz(d, f1);
+    const first = await check(f1, 'sqlite-tar');
+    expect(Object.values(first.rows!)).toEqual([100]);
+    mk(50); fs.appendFileSync(path.join(d, 'pad'), randomBytes(200_000)); const f2 = path.join(r, 'b.tgz'); tgz(d, f2);
+    await expect(check(f2, 'sqlite-tar', { last: { bytes: 1, sha256: 'x', finished_at: 'z', rows: first.rows } })).rejects.toThrow('lost 50%');
+  });
+  it('B3: nothing after the end marker is expanded', async () => {
+    const r = dir(); const d = path.join(r, 's'); fs.mkdirSync(d); fs.writeFileSync(path.join(d, 'a'), 'a');
+    const t = path.join(r, 'x.tar'); execFileSync('tar', ['-cf', t, '-C', d, 'a']);
+    const { gzipSync } = await import('node:zlib');
+    const f = path.join(r, 'x.tgz');
+    fs.writeFileSync(f, gzipSync(Buffer.concat([fs.readFileSync(t), Buffer.alloc(2 * 1024 ** 3 - 1)]), { level: 1 }));
+    const t0 = Date.now(); await check(f, 'sqlite-tar'); expect(Date.now() - t0).toBeLessThan(5_000);
+  }, 120_000);
+  it('F4: a recipient of the wrong length is refused', async () => {
+    const { bech32 } = await import('@scure/base');
+    const short = bech32.encode('age1pq', bech32.toWords(new Uint8Array(625)), false);
+    expect(validJobBackup({ recipient: short, profile: 'opaque' })).toBeNull();
   });
 });
 

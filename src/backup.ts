@@ -34,7 +34,11 @@ export function validJobBackup(v: unknown): JobBackup | null {
   if (Object.keys(o).some((k) => !allowed.includes(k))) return null;
   if (typeof o.recipient !== 'string' || !RECIPIENT.test(o.recipient)) return null;
   // Review r1 F4: the checksum too, so a damaged key is refused with the order, not at 3 AM.
-  try { if (bech32.decode(o.recipient as `${string}1${string}`, false).prefix !== 'age1pq') return null; } catch { return null; }
+  try {
+    const d = bech32.decode(o.recipient as `${string}1${string}`, false);
+    // Review r2 F4: an ML-KEM-768 + X25519 recipient is exactly 1,216 bytes.
+    if (d.prefix !== 'age1pq' || bech32.fromWords(d.words).length !== 1216) return null;
+  } catch { return null; }
   if (typeof o.profile !== 'string' || !(BACKUP_PROFILES as readonly string[]).includes(o.profile)) return null;
   const out: JobBackup = { recipient: o.recipient, profile: o.profile as BackupProfile };
   if (Object.hasOwn(o, 'deliver_to')) {
@@ -131,7 +135,8 @@ async function readTar(file: string, tmpDir: string, room: (n: number) => boolea
       if (size > 65536) throw new Error('the archive is damaged');
       cur = { ...base, kind: type === 'L' ? 'longname' : 'pax', keep: [] }; return;
     }
-    if (type === 'g') { cur = { ...base, kind: 'skip' }; return; }
+    // Review r2 F1: a global header can rename the members after it; ours never make one.
+    if (type === 'g') throw new Error('the archive has a global header, which a backup should not need');
     if (!plainName(name, type === '5')) throw new Error('the archive has a member with an unsafe name');
     // Review r1 F3: folders count toward the member limit too.
     if (++entries > MAX_MEMBERS) throw new Error('the archive has too many members');
@@ -166,7 +171,7 @@ async function readTar(file: string, tmpDir: string, room: (n: number) => boolea
   const gz = fs.createReadStream(file).pipe(createGunzip());
   try {
     for await (const piece of gz) {
-      if (ended) continue;
+      if (ended) break;   // review r2 B3: nothing after the end marker is read or expanded
       buf = buf.length ? Buffer.concat([buf, piece as Buffer]) : Buffer.from(piece as Buffer);
       for (;;) {
         if (ended) break;
@@ -208,7 +213,7 @@ async function sqliteRows(file: string): Promise<{ ok: boolean; rows: Record<str
   try {
     const r = db.prepare('PRAGMA integrity_check').all() as Array<Record<string, unknown>>;
     const ok = r.length === 1 && Object.values(r[0]!)[0] === 'ok';
-    const rows: Record<string, number> = {};
+    const rows: Record<string, number> = Object.create(null) as Record<string, number>;   // review r2 B1: a table named __proto__
     if (ok) {
       const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").all() as Array<{ name: string }>;
       for (const t of tables) {
@@ -334,6 +339,12 @@ export function deliver(opts: { sealed: string; jobDir: string; folder: string; 
   const safe = opts.jobName.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[-.]+/, '').slice(0, 60) || 'backup';
   const stamp = opts.now.toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
   const name = `${safe}-${stamp}-${randomBytes(3).toString('hex')}.age`;
+  // Review r2 B2: a delivery cut short left a temporary copy; only this job's own pattern is removed.
+  const left = new RegExp(`^\\.${safe.replace(/[.]/g, '\\.')}-\\d{8}T\\d{6}Z-[0-9a-f]{6}\\.age\\.tmp$`);
+  for (const n of fs.readdirSync(opts.folder)) {
+    if (!left.test(n)) continue;
+    try { if (fs.lstatSync(path.join(opts.folder, n)).isFile()) fs.unlinkSync(path.join(opts.folder, n)); } catch { /* gone */ }
+  }
   const tmp = path.join(opts.folder, `.${name}.tmp`);
   const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o640);
   try {
