@@ -9,7 +9,7 @@ import { JobStore } from '../src/jobs.js';
 
 const HOST_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl';
 const OTHER_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEfhCNeRnkd9O57++uq0DvSUnN8y+MMXTaYNQX0kiCJ3';
-const FP = 'ABCD-EFGH-JKMN-PQRS-TV01';
+const FP = 'ABCD-EFGH-JKMN-PQRS';
 const ca = () => ed25519Identity(crypto.generateKeyPairSync('ed25519').privateKey, 'wundervault-jobs-ca');
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'wv-jh-'));
 const HERE = { account: 'wv-agent', port: 22 };

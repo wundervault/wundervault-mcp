@@ -36,7 +36,7 @@ const ID = /^[A-Za-z0-9_-]{8,64}$/;
 const USER = /^[a-z_][a-z0-9_-]{0,31}$/;
 const PUB = /^ssh-ed25519 [A-Za-z0-9+/]{68}$/;
 const FP = /^[0-9a-f]{16}$/;
-const COMPUTER_FP = /^[0-9A-Z]{4}(-[0-9A-Z]{4}){4}$/;
+const COMPUTER_FP = /^[0-9A-Z]{4}(-[0-9A-Z]{4}){3}$/;
 const SESSION_CHECK = '/usr/local/lib/wundervault/wv-check';
 
 const FIELDS: Record<ServerOrderType, string[]> = {

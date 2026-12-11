@@ -17,7 +17,7 @@ const temporary: string[] = [];
 afterEach(() => { for (const d of temporary.splice(0)) fs.rmSync(d, { recursive: true, force: true }); });
 const tmp = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'wv-wipe-')); temporary.push(d); return d; };
 
-const FP = 'ABCD-EFGH-JKMN-PQRS-TV01';
+const FP = 'ABCD-EFGH-JKMN-PQRS';
 const HOST_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl';
 const OWNER_KEYS = _ownerKeysFromMasterForTests(new Uint8Array(32).fill(7));
 const OTHER = _ownerKeysFromMasterForTests(new Uint8Array(32).fill(8));
@@ -85,7 +85,7 @@ describe('Remove everything from this computer (SPEC-s8a check 3)', () => {
   it.each([
     ['another owner signed it', () => seal(wipe(), OTHER)],
     ['signed as a different kind', () => seal(wipe(), OWNER_KEYS, 'cjob-set')],
-    ['for another computer', () => seal(wipe({ broker: 'ZZZZ-EFGH-JKMN-PQRS-TV01' }))],
+    ['for another computer', () => seal(wipe({ broker: 'ZZZZ-EFGH-JKMN-PQRS' }))],
     ['expired', () => seal(wipe({ issued_at: new Date(Date.now() - 3 * 86_400_000).toISOString(), expires_at: new Date(Date.now() - 1000).toISOString() }))],
     ['longer than 91 days', () => seal(wipe({ expires_at: new Date(Date.now() + 92 * 86_400_000).toISOString() }))],
     ['an extra field', () => seal(wipe({ extra: 1 }))],

@@ -10,7 +10,7 @@ import vm from 'node:vm';
 import { _ownerKeysFromMasterForTests, checkPinOffer, openSignedOrder, ownerKeyId } from '../src/owner-key.js';
 
 const SITE = process.env.WV_SITE_DIR;
-const FP = 'ABCD-EFGH-JKMN-PQRS-TV01';
+const FP = 'ABCD-EFGH-JKMN-PQRS';
 const MASTER = new Uint8Array(32).fill(7);
 
 function page() {

@@ -18,7 +18,7 @@ import { _ownerKeysFromMasterForTests, _signForTests } from '../src/owner-key.js
 const OWNER_KEYS = _ownerKeysFromMasterForTests(new Uint8Array(32).fill(7));
 const OWNER = OWNER_KEYS.pub;
 
-const FP = 'ABCD-EFGH-JKMN-PQRS-TV01';
+const FP = 'ABCD-EFGH-JKMN-PQRS';
 const HOST_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl';
 
 function tmp(): string { return fs.mkdtempSync(path.join(os.tmpdir(), 'wv-cjobs-')); }
@@ -52,7 +52,7 @@ describe('computer job orders (SPEC-computer-jobs §6, checks 8-9)', () => {
   });
 
   const refusals: [string, Record<string, unknown>, string?][] = [
-    ['another computer', { broker: 'ZZZZ-EFGH-JKMN-PQRS-TV01' }, 'wrong computer'],
+    ['another computer', { broker: 'ZZZZ-EFGH-JKMN-PQRS' }, 'wrong computer'],
     ['expired', { issued_at: new Date(Date.now() - 7_200_000).toISOString(), expires_at: new Date(Date.now() - 60_000).toISOString() }, 'expired'],
     ['too long-lived', { expires_at: new Date(Date.now() + 26 * 3_600_000).toISOString() }],
     ['an unknown job type', { recipe: 'shell' }],
@@ -235,7 +235,7 @@ describe('orders: opened, checked, answered sealed (checks 8, 11)', () => {
   });
 
   it('refuses an order filed under another id, for another computer, or of another kind; keeps nothing', async () => {
-    const a = sealed(); const b = sealed({ broker: 'ZZZZ-EFGH-JKMN-PQRS-TV01' }); const c = sealed();
+    const a = sealed(); const b = sealed({ broker: 'ZZZZ-EFGH-JKMN-PQRS' }); const c = sealed();
     const store = new JobStore(path.join(tmp(), 'cj.json'), validateStoredComputerJob);
     const f = fakeClient([
       { id: 'order_otherid1', kind: 'cjob-set', ciphertext: wvb2(a) },

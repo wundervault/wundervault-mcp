@@ -203,7 +203,7 @@ podman exec "$CT" sh -c 'userdel -r drift1; userdel -r big1; userdel -r linky' >
 # The refusals below are deliberate failed sign-ins; OpenSSH 9.8+ would then hold back our address.
 podman exec "$CT" sh -c 'echo "PerSourcePenalties no" >> /etc/ssh/sshd_config; sshd -t && kill -HUP 1'; sleep 1
 ssh-keygen -q -t ed25519 -N '' -C jobsca -f "$W/jobsca"; ssh-keygen -q -t ed25519 -N '' -C run -f "$W/run"
-JCA=$(cut -d' ' -f1,2 "$W/jobsca.pub"); JFP=ABCD-EFGH-JKMN-PQRS-TV01
+JCA=$(cut -d' ' -f1,2 "$W/jobsca.pub"); JFP=ABCD-EFGH-JKMN-PQRS
 jcert() { # principal, minutes
   ssh-keygen -q -s "$W/jobsca" -I "wv-job test" -n "$1" -V "-1m:+${2:-5}m" -O clear "$W/run.pub"; }
 job() { ssh "${O[@]}" -i "$W/run" -o CertificateFile="$W/run-cert.pub" wv-agent@127.0.0.1 "$@"; }
@@ -334,7 +334,7 @@ out=$(admin "sudo sh -s -- allow-jobs wv-agent '$JCA' $JFP" < "$B" 2>&1)
 expect "r1 F3 / r2 F1: allow-jobs refuses a linked tasks folder, and leaves what it points to alone" '[[ $out == *"/etc/wundervault/tasks/wv-jobs is a link"* && $(podman exec "$CT" stat -c %a /etc/wundervault/tasks/real) == 700 ]]'
 podman exec "$CT" chmod 755 /etc/wundervault/tasks/real
 podman exec "$CT" sh -c 'rm /etc/wundervault/tasks/wv-jobs && mv /etc/wundervault/tasks/real /etc/wundervault/tasks/wv-jobs'
-JFP2=WXYZ-EFGH-JKMN-PQRS-TV02
+JFP2=WXYZ-EFGH-JKMN-PQRS
 podman exec "$CT" useradd -m -s /bin/sh ev2 >/dev/null
 out=$(admin "sudo sh -s -- allow-jobs ev2 '$JCA' $JFP2" < "$B" 2>&1)
 podman exec "$CT" sh -c 'cd /home/ev2/.ssh && mv authorized_keys real && ln -s real authorized_keys'
@@ -346,7 +346,7 @@ podman exec "$CT" userdel -r ev2 >/dev/null 2>&1
 out=$(admin "sudo sh -s -- stop-jobs ev2 $JFP2" < "$B" 2>&1)
 expect "r1 F4: stop-jobs still takes the line off wv-jobs when the everyday account is gone" '[[ $out != *FAIL* ]] && ! podman exec "$CT" grep -q "wundervault-jobs-ca:$JFP2" /home/wv-jobs/.ssh/authorized_keys && podman exec "$CT" grep -q "wundervault-jobs-ca:$JFP" /home/wv-jobs/.ssh/authorized_keys'
 # ── SPEC-replace-a-computer: swap-jobs moves one computer's jobs line to another ─────────────
-ssh-keygen -q -t ed25519 -N '' -C jobsca3 -f "$W/jobsca3"; JCA3=$(cut -d' ' -f1,2 "$W/jobsca3.pub"); JFP3=NEWC-EFGH-JKMN-PQRS-TV03
+ssh-keygen -q -t ed25519 -N '' -C jobsca3 -f "$W/jobsca3"; JCA3=$(cut -d' ' -f1,2 "$W/jobsca3.pub"); JFP3=NEWC-EFGH-JKMN-PQRS
 jcert3() { ssh-keygen -q -s "$W/jobsca3" -I "wv-job test" -n wv-job -V "-1m:+5m" -O clear "$W/run.pub"; }
 hasl() { podman exec "$CT" grep -q "wundervault-jobs-ca:$2" "/home/$1/.ssh/authorized_keys"; }
 out=$(admin "sudo sh -s -- swap-jobs wv-agent '$JCA3' $JFP $JFP" < "$B" 2>&1)

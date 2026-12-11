@@ -9,8 +9,8 @@ import {
 } from '../src/owner-key.js';
 import { openComputerJobOrder } from '../src/computer-jobs.js';
 
-const FP = 'ABCD-EFGH-JKMN-PQRS-TV01';
-const OTHER_FP = 'ZZZZ-EFGH-JKMN-PQRS-TV01';
+const FP = 'ABCD-EFGH-JKMN-PQRS';
+const OTHER_FP = 'ZZZZ-EFGH-JKMN-PQRS';
 const KEYS = _ownerKeysFromMasterForTests(new Uint8Array(32).fill(7));
 const STRANGER = _ownerKeysFromMasterForTests(new Uint8Array(32).fill(9));
 const CODE = 'K7QM-4XRD';

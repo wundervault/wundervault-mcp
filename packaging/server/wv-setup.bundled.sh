@@ -543,7 +543,7 @@ report_then_baseline() {
     "$LIB/wv-check" baseline >/dev/null
   fi
 }
-fp_ok() { printf '%s' "$1" | grep -Eq '^[0-9A-Z]{4}(-[0-9A-Z]{4}){4}$'; }
+fp_ok() { printf '%s' "$1" | grep -Eq '^[0-9A-Z]{4}(-[0-9A-Z]{4}){3}$'; }
 everyday_ok() {
   getent passwd "$1" >/dev/null || die "everyday account $1 does not exist; set up everyday access first"
   [ -f "$STATE/admin_user" ] && [ "$(cat "$STATE/admin_user")" = "$1" ] && die "that is the admin account; jobs run on the everyday account only"
@@ -637,7 +637,7 @@ jobs_lines_only() {
     /^[[:space:]]*$/ || /^[[:space:]]*#/ { next }
     {
       tag = $NF
-      if (tag !~ /^wundervault-jobs-ca:[0-9A-Z]{4}(-[0-9A-Z]{4}){4}$/) bad = 1
+      if (tag !~ /^wundervault-jobs-ca:[0-9A-Z]{4}(-[0-9A-Z]{4}){3}$/) bad = 1
       want = "cert-authority,principals=\"wv-job\",restrict,command=\"" lib "/wv-job\""
       if ($1 != want || $2 != "ssh-ed25519" || NF != 4) bad = 1
     }

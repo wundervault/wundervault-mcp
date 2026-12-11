@@ -73,7 +73,7 @@ const space = () => ({
 });
 
 const NOW = new Date('2026-12-10T11:00:00.000Z');
-const FP = 'ABCD-EFGH-JKMN-PQRS-TV01';
+const FP = 'ABCD-EFGH-JKMN-PQRS';
 const HOST_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl';
 const OWNER_KEYS = _ownerKeysFromMasterForTests(new Uint8Array(32).fill(7));
 const OWNER = OWNER_KEYS.pub;
@@ -465,7 +465,7 @@ describe('owner-authorized cjob-test orders (SPEC-s6 check 5)', () => {
     ['lifetime over one hour', {
       expires_at: new Date(NOW.getTime() + 3_600_001).toISOString(),
     }, 'malformed'],
-    ['wrong broker', { broker: 'ZZZZ-EFGH-JKMN-PQRS-TV01' }, 'wrong computer'],
+    ['wrong broker', { broker: 'ZZZZ-EFGH-JKMN-PQRS' }, 'wrong computer'],
     ['extra key', { extra: true }, 'malformed'],
     ['bad backup_key', { backup_key: 'not-an-age-backup-key' }, 'malformed'],
   ] as const)('refuses %s', (_name, overrides, reason) => {
