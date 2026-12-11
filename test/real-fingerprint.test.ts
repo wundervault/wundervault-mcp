@@ -35,3 +35,13 @@ describe('a real device fingerprint is accepted everywhere it is checked', () =>
     });
   }
 });
+
+describe('keys are published soon after pairing', () => {
+  it('retries every minute for the first hour, then every 30 minutes', async () => {
+    process.env.WUNDERVAULT_AGENT_NO_AUTOSTART = '1';
+    const { publishRetryMs } = await import('../src/agent.js');
+    expect(publishRetryMs(1)).toBe(60_000);
+    expect(publishRetryMs(59)).toBe(60_000);
+    expect(publishRetryMs(60)).toBe(30 * 60_000);
+  });
+});

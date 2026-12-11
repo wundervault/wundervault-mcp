@@ -772,8 +772,8 @@ class AgentDaemon {
       const { publishKemKey } = await import('./pair.js');
       for (let attempt = 1; ; attempt++) {
         if (await publishKemKey()) return;
-        if (attempt === 1) console.error('[wundervault-agent] Could not publish the hybrid encryption key yet; retrying every 30 minutes.');
-        await new Promise<void>((r) => { const t = setTimeout(r, 30 * 60_000); t.unref?.(); });
+        if (attempt === 1) console.error('[wundervault-agent] Could not publish the hybrid encryption key yet; trying again shortly.');
+        await new Promise<void>((r) => { const t = setTimeout(r, publishRetryMs(attempt)); t.unref?.(); });
       }
     })();
     type Route = ReturnType<BrokerOps['orderRoute']>;
@@ -834,9 +834,9 @@ class AgentDaemon {
               console.error('[wundervault-agent] The vault holds a different jobs key for this computer; pair it again to change it.');
               return;
             }
-            if (attempt === 1) console.error('[wundervault-agent] Could not publish this computer\'s jobs key yet; retrying every 30 minutes.');
+            if (attempt === 1) console.error('[wundervault-agent] Could not publish this computer\'s jobs key yet; trying again shortly.');
           }
-          await new Promise<void>((r) => { const t = setTimeout(r, 30 * 60_000); t.unref?.(); });
+          await new Promise<void>((r) => { const t = setTimeout(r, publishRetryMs(attempt)); t.unref?.(); });
         }
       })();
       // SPEC-devices C: report host keys + trusted owner key now and every 6 hours (a --trust-vault
@@ -2198,6 +2198,16 @@ function runJobsCommand(): string {
 }
 
 /** SPEC-d18: set up (or remove) running jobs on this device, as root, and say what happened. */
+/**
+ * How long to wait before publishing a key again. The daemon starts before the computer is paired (the
+ * installer starts it), so its first tries fail; every minute for the first hour means a job can be made
+ * right after pairing instead of up to 30 minutes later (rehearsal 12-11). Then every 30 minutes, which keeps
+ * a computer that stays unpaired cheap.
+ */
+export function publishRetryMs(attempt: number): number {
+  return attempt < 60 ? 60_000 : 30 * 60_000;
+}
+
 async function jobsHereCommand(fingerprint: string, on: boolean): Promise<boolean> {
   const { cannotRunHere, jobsCaForRoot, turnOnJobsHere, turnOffJobsHere, shownLines } = await import('./jobs-here.js');
   const script = bundledScript();
