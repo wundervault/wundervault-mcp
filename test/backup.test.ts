@@ -18,7 +18,7 @@ import type { ServerRunner } from '../src/server-setup.js';
 
 const temporary: string[] = [];
 afterEach(() => { vi.restoreAllMocks(); for (const d of temporary.splice(0)) fs.rmSync(d, { recursive: true, force: true }); });
-function dir(): string { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'wv-bk-')); temporary.push(d); return d; }
+function dir(): string { const d = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'wv-bk-')); temporary.push(d); return d; }
 const sha = (b: Buffer) => createHash('sha256').update(b).digest('hex');
 const room = () => true;
 
@@ -119,7 +119,9 @@ describe('checks (check 4, 5)', () => {
     const r = dir(); const d = path.join(r, 's'); fs.mkdirSync(d); fs.writeFileSync(path.join(d, 'x'), 'x');
     const out = path.join(r, 'b.tgz');
     // --transform writes the unsafe name; -P keeps a leading slash
-    execFileSync('tar', ['-czPf', out, '-C', d, `--transform=s|^x$|${name}|`, 'x']);
+    // GNU tar renames with --transform, the Mac's bsdtar with -s.
+    const rename = process.platform === 'darwin' ? ['-s', `|^x$|${name}|`] : [`--transform=s|^x$|${name}|`];
+    execFileSync('tar', ['-czPf', out, '-C', d, ...rename, 'x']);
     await expect(check(out, 'sqlite-tar')).rejects.toThrow('unsafe name');
   });
   it('SHA256SUMS mismatch', async () => {

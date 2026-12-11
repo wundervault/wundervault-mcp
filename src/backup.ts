@@ -336,7 +336,9 @@ export function deliver(opts: { sealed: string; jobDir: string; folder: string; 
   let st: fs.Stats;
   try { st = fs.lstatSync(opts.folder); } catch { throw new Error('the delivery folder does not exist'); }
   if (st.isSymbolicLink() || !st.isDirectory()) throw new Error('the delivery folder is not a plain folder');
-  if (fs.realpathSync(opts.folder) !== opts.folder) throw new Error('the delivery folder is not a plain folder');
+  const real = fs.realpathSync(opts.folder);
+  // A link anywhere on the way is refused; say where it really is (on a Mac, /tmp and /var are links).
+  if (real !== opts.folder) throw new Error(`the delivery folder is reached through a link; use its real path, ${real.slice(0, 200)}`);
   try { fs.accessSync(opts.folder, fs.constants.W_OK); } catch { throw new Error('the helper cannot write to the delivery folder'); }
   // Review r1 B2: room in the delivery folder's drive first (the copy plus 1 GiB to spare).
   const size = fs.statSync(opts.sealed).size;

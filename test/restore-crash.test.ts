@@ -43,7 +43,7 @@ async function deliverOne(root: string, folder: string, at: Date, body: string) 
 
 describe('delivery cut short (review s6 r1 F2)', () => {
   it('the kept copy is still listed and recovers', async () => {
-    const r = fs.mkdtempSync(path.join(os.tmpdir(), 'wv-crash-')); temporary.push(r);
+    const r = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'wv-crash-')); temporary.push(r);
     const to = path.join(r, 'to'); fs.mkdirSync(to);
     const a = await deliverOne(r, to, new Date(Date.UTC(2026, 11, 10, 1)), 'copy A');
     crash.on = true;
@@ -59,7 +59,7 @@ describe('delivery cut short (review s6 r1 F2)', () => {
 
 describe('a copy that could not be pruned (review s6 r2 F1)', () => {
   it('stays listed and recoverable, and is pruned by the next delivery', async () => {
-    const r = fs.mkdtempSync(path.join(os.tmpdir(), 'wv-crash-')); temporary.push(r);
+    const r = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'wv-crash-')); temporary.push(r);
     const to = path.join(r, 'to'); fs.mkdirSync(to);
     const a = await deliverOne(r, to, new Date(Date.UTC(2026, 11, 10, 1)), 'copy A');
     crash.unlink = true;

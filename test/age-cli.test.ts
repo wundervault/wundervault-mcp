@@ -20,7 +20,7 @@ import type { ServerRunner } from '../src/server-setup.js';
 
 const temporary: string[] = [];
 afterEach(() => { vi.restoreAllMocks(); for (const d of temporary.splice(0)) fs.rmSync(d, { recursive: true, force: true }); });
-const tmp = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'wv-agecli-')); temporary.push(d); return d; };
+const tmp = () => { const d = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'wv-agecli-')); temporary.push(d); return d; };
 const sha = (b: Buffer) => createHash('sha256').update(b).digest('hex');
 
 let IDENTITY = ''; let RECIPIENT = '';

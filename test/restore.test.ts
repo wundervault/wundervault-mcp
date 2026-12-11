@@ -60,7 +60,7 @@ afterEach(() => {
 });
 
 function dir(): string {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'wv-restore-'));
+  const d = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'wv-restore-'));
   temporary.push(d);
   return d;
 }
