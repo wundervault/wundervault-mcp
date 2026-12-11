@@ -2,6 +2,7 @@
  * Agent proposals wait for the owner's passkey approval. They are not job orders and
  * cannot be applied to the helper's job store.
  */
+import { periodMs } from './schedule.js';
 import { randomBytes } from 'node:crypto';
 import { validateJobOrder, type JobDefinition } from './jobs.js';
 import { sealForOwner } from './server-setup.js';
@@ -58,7 +59,7 @@ export function validateJobProposal(
 
   const job = checked.job;
   // A run may not outlast its own repeat interval (review r3 B2).
-  if (job.schedule.kind === 'every' && job.timeout_s >= job.schedule.hours * 3600) {
+  if ((job.schedule.kind === 'every' || job.schedule.kind === 'minutes') && job.timeout_s * 1000 >= periodMs(job.schedule)) {
     return { ok: false, reason: 'timeout_s must be shorter than the time between runs' };
   }
   // The site hears of a run only when it ends: the grace must cover the longest run, or a long

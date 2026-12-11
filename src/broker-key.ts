@@ -208,6 +208,33 @@ export function loadOrCreateKem(opts: { create?: boolean } = {}): { seed: Uint8A
   return { seed, publicKey };
 }
 
+/**
+ * Sign a secret request's one-time keys with this device's paired identity (owner 12-09,
+ * SPEC-checked-devices-only B). The owner's page checks this against the device record it sealed
+ * when the owner checked this device, so a site that swaps in its own keys gets nothing typed to it.
+ * Null when this machine has no identity (never paired): the page then refuses to answer.
+ */
+export const SECRET_REQUEST_LABEL = 'wundervault-secret-request-v1';
+// The label and reason the owner reads are signed too (review r1 B1): a site that kept a real request could
+// otherwise show it as a request for a different secret.
+// So is how long the helper keeps the file (review r2 B2): the card promises it. And the name of the agent
+// asking, as this helper knows it (owner 12-10): the site can't show the request as another agent's.
+export function secretRequestMessage(id: string, publicKey: string, kemPublicKey: string, label: string, why: string,
+    deleteAfterMinutes: number, agentName: string): Buffer {
+  return Buffer.from([SECRET_REQUEST_LABEL, id, publicKey, kemPublicKey, label, why, String(deleteAfterMinutes), agentName].join('\0'), 'utf8');
+}
+export function secretRequestBinding(id: string, publicKey: string, kemPublicKey: string, label: string, why: string,
+    deleteAfterMinutes: number, agentName: string):
+    { device_fp: string; device_sig: string } | null {
+  if (!hasIdentity()) return null;
+  const identity = loadOrCreateIdentity();
+  const sig = crypto.sign('sha256', secretRequestMessage(id, publicKey, kemPublicKey, label, why, deleteAfterMinutes, agentName), {
+    key: identity.privateKeyPem,
+    dsaEncoding: 'ieee-p1363',
+  });
+  return { device_fp: identity.fingerprint, device_sig: sig.toString('base64') };
+}
+
 /** Bind the ML-KEM public half to the P-256 identity the owner paired. */
 export function kemBinding(): { kem_public_key: string; kem_sig: string } {
   const identity = loadOrCreateIdentity();

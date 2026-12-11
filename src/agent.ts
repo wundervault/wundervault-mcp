@@ -53,7 +53,13 @@ import {
 import { loadOrCreateIdentity, logSignerFromIdentity, brokerPublicKeyObject } from './broker-key.js';
 import { startPolling, updateSpoolDir } from './broker-update.js';
 import { JobStore, runDue, type JobRoute } from './jobs.js';
-import { SetupRecords, bundledScript, runSetup, runRemoveOrAccept, runListKeys, runChangeCheck, sealForOwner, resultAad, checkAad, fitLines, adminDestination } from './server-setup.js';
+import { ComputerClient, computerRoute, deviceFacts, handleComputerOrders, jobsCaBinding, loadOrCreateJobsCa,
+  startComputerLoop, validateStoredComputerJob } from './computer-jobs.js';
+import { sweepTestLeftovers } from './restore.js';
+import { BrokerSigner } from './broker-sign.js';
+import { openBrokerBlob } from './broker-key.js';
+import { allowedOrigins } from './enrol.js';
+import { SetupRecords, bundledScript, runSetup, runRemoveOrAccept, runJobsAccess, runListKeys, runChangeCheck, sealForOwner, resultAad, checkAad, fitLines, adminDestination } from './server-setup.js';
 import type { OrderClient } from './broker-update.js';
 import { load as loadNetworkShape } from './network-store.js';
 import { BrokerOps, type ActivitySink } from './broker-ops.js';
@@ -742,10 +748,9 @@ class AgentDaemon {
     record: (r) => { if (this.activity.append(r)) this.anchorer.notify(); },
   };
   private dailyTimer: NodeJS.Timeout | null = null;
-  private pairingTimer: NodeJS.Timeout | null = null;
-  private pairingWatcher: fs.FSWatcher | null = null;
 
   private updatePoller: { stop(): void } | null = null;
+  private computerLoop: { stop(): void } | null = null;
 
   /**
    * Update now (SPEC-update-now U5): fetch the owner's sealed update orders for this broker, and
@@ -767,8 +772,8 @@ class AgentDaemon {
       const { publishKemKey } = await import('./pair.js');
       for (let attempt = 1; ; attempt++) {
         if (await publishKemKey()) return;
-        if (attempt === 1) console.error('[wundervault-agent] Could not publish the hybrid encryption key yet; retrying every 30 minutes.');
-        await new Promise<void>((r) => { const t = setTimeout(r, 30 * 60_000); t.unref?.(); });
+        if (attempt === 1) console.error('[wundervault-agent] Could not publish the hybrid encryption key yet; trying again shortly.');
+        await new Promise<void>((r) => { const t = setTimeout(r, publishRetryMs(attempt)); t.unref?.(); });
       }
     })();
     type Route = ReturnType<BrokerOps['orderRoute']>;
@@ -798,17 +803,87 @@ class AgentDaemon {
         throw new Error('status not delivered');
       },
     };
+    // SPEC-computer-jobs: this computer's OWN jobs, the owner's grants, run with no agent. The
+    // computer signs its requests with its pairing key alone and runs each job with a job pass.
+    const cjobs = new JobStore(path.join(systemRoot(), 'computer-jobs.json'), validateStoredComputerJob);
+    const jobRunning = new Set<string>();
+    const handledOrders = new Set<string>();
+    let computer: { client: ComputerClient; open: (b64: string) => Buffer; route: JobRoute } | null = null;
+    try {
+      const identity = loadOrCreateIdentity();
+      const client = new ComputerClient(allowedOrigins()[0]!, new BrokerSigner(identity.privateKeyPem), fingerprint);
+      const ca = loadOrCreateJobsCa(systemRoot());
+      computer = {
+        client,
+        open: (b64) => openBrokerBlob(identity.privateKeyPem, b64),
+        route: computerRoute(client, cjobs, { ca: () => loadOrCreateJobsCa(systemRoot()), tmpRoot: systemRoot() },
+          path.join(systemRoot(), 'computer-job-output'), (m) => console.error(`[wundervault-agent] ${m}`)),
+      };
+      // SPEC-s6 (review r1 F5): a copy test cut short by a crash left an opened copy; gone at start.
+      try {
+        const n = sweepTestLeftovers(path.join(systemRoot(), 'computer-job-output'));
+        if (n) console.error(`[wundervault-agent] Removed ${n} opened copy file(s) left by an interrupted copy test`);
+      } catch { /* the next test removes it */ }
+      // Publish the jobs key (signed by the pairing key) until it lands; an unpaired computer
+      // keeps getting refused, so this stays cheap. A failure never stops the daemon.
+      const binding = jobsCaBinding(ca, identity.privateKeyPem);
+      void (async () => {
+        for (let attempt = 1; ; attempt++) {
+          try { await client.putJobsCa(binding); return; } catch (e) {
+            if ((e as { status?: number }).status === 409) {
+              console.error('[wundervault-agent] The vault holds a different jobs key for this computer; pair it again to change it.');
+              return;
+            }
+            if (attempt === 1) console.error('[wundervault-agent] Could not publish this computer\'s jobs key yet; trying again shortly.');
+          }
+          await new Promise<void>((r) => { const t = setTimeout(r, publishRetryMs(attempt)); t.unref?.(); });
+        }
+      })();
+      // SPEC-devices C: report host keys + trusted owner key now and every 6 hours (a --trust-vault
+      // shows up at the next report; the page's "Trusts your vault" reads it). Failures are quiet.
+      // Checked every minute, sent when something changed (so pairing or --trust-vault shows within a minute)
+      // or every 6 hours anyway.
+      void (async () => {
+        let sent = ''; let sentAt = 0;
+        for (;;) {
+          const facts = deviceFacts(VERSION), text = JSON.stringify(facts);
+          if (text !== sent || Date.now() - sentAt > 6 * 3_600_000) {
+            try { await client.putFacts(facts); sent = text; sentAt = Date.now(); } catch { /* next time */ }
+          }
+          // Every minute (sent only when changed): right after pairing the Devices card otherwise waited up to five
+          // minutes to learn that the device trusts the vault (rehearsal 12-11).
+          await new Promise<void>((r) => { const t = setTimeout(r, 60_000); t.unref?.(); });
+        }
+      })();
+    } catch (e) {
+      console.error(`[wundervault-agent] Computer jobs are off on this computer: ${String((e as Error).message ?? e).split('\n')[0]!.slice(0, 160)}`);
+    }
+    // The computer's own jobs on their own timer (review r1 B4): no agent and no update poll needed.
+    // The running set is shared with agent jobs, so one server never has two runs at once.
+    if (computer) {
+      const c = computer;
+      this.computerLoop = startComputerLoop(async () => {
+        // Jobs first (review r3 F1): a pause or a due job is seen every minute whatever the orders do.
+        // Not awaited (review r2 F1): runDue waits for the runs it starts, and one can take six
+        // hours; the next minute's check must still see a pause or start another job that is due.
+        // The shared running set keeps any one job, and any one server, to one run at a time.
+        void runDue({ store: cjobs, routes: [c.route], now: new Date(), running: jobRunning })
+          .catch(() => console.error('[wundervault-agent] Computer jobs could not run this time'));
+        try {
+          await handleComputerOrders({ client: c.client, store: cjobs, fingerprint, open: c.open,
+            now: () => new Date(), handled: handledOrders, log: (m) => console.error(`[wundervault-agent] ${m}`),
+            outputDir: c.route.outputDir, running: jobRunning, root: systemRoot() });
+        } catch { console.error('[wundervault-agent] Computer job orders could not be fetched this time'); }
+      });
+    }
     const records = new SetupRecords(path.join(systemRoot(), 'server-setups.json'));
     // Vault jobs: definitions the owner approved, kept in the helper's own folder (0600).
     const jobs = new JobStore(path.join(systemRoot(), 'jobs.json'));
-    const jobRunning = new Set<string>();
     // Jobs are tied to the agent (route) that accepted them. The helper knows an agent by name,
     // which may hold spaces, so the store keeps a fixed hash of it.
     const jobKey = (name: string) => crypto.createHash('sha256').update(`wv-job-agent|${name}`).digest('hex').slice(0, 32);
     const running = new Set<string>();
     const checkFailures = new Map<string, number>();
-    // Plan H: the last change check this helper ran per admin key, so Accept can name what it made normal.
-    const lastChecks = new Map<string, { at: string; lines: string[]; acceptedAt?: string }>();
     const log = (m: string) => console.error(`[wundervault-agent] ${m}`);
     this.updatePoller = startPolling({
       fingerprint, version: VERSION, client,
@@ -818,13 +893,6 @@ class AgentDaemon {
       statusPath: path.join(spool, 'status.json'),
       now: () => Date.now(),
       log,
-      recordUpdate: (agentId, r) => {
-        const route = byAgent.get(agentId);
-        if (route) { route.ops.recordUpdate(r); return; }
-        // An order for an account this computer does not hold: still this machine's log.
-        this.activitySink.record({ kind: 'update', outcome: r.outcome, reason: 'update now',
-          ...(r.reason ? { detail: r.reason.slice(0, 160) } : {}), extra: { ...(r.order ? { order: r.order } : {}) } });
-      },
       serverOrder: (agentId, order) => {
         const route = byAgent.get(agentId);
         if (!route || running.has(order.order_id)) return;
@@ -838,24 +906,11 @@ class AgentDaemon {
               ? await runSetup(route.ops, order, script, records)
               : order.type === 'list-keys'
                 ? await runListKeys(route.ops, records.get(order.entry_id), order.destination)
-                : await runRemoveOrAccept(route.ops, order, script);
+                : order.type === 'allow-jobs' || order.type === 'stop-jobs' || order.type === 'swap-jobs'
+                  ? await runJobsAccess(route.ops, order, script)
+                  : await runRemoveOrAccept(route.ops, order, script);
           } catch (e) {
             outcome = { ok: false, lines: [`FAIL the helper app stopped: ${String((e as Error).message ?? e).split('\n')[0]!.slice(0, 160)}`] };
-          }
-          if (order.type === 'accept' || order.type === 'remove-key') {
-            try {
-              route.ops.recordServerOrder(order.type === 'accept'
-                ? { type: 'accept', entryId: order.entry_id, destination: order.destination, ok: outcome.ok,
-                    lastCheck: lastChecks.get(order.entry_id) ?? null }
-                : { type: 'remove-key', entryId: order.entry_id, destination: order.destination, ok: outcome.ok,
-                    user: order.user, fp: order.fp });
-            } catch { /* the log write must not stop the order */ }
-            // Accepted: the server as it is now is normal, so that check no longer describes it. Kept
-            // as "accepted", so a second Accept says so rather than "restarted" (r1 F3).
-            const held = lastChecks.get(order.entry_id);
-            if (order.type === 'accept' && outcome.ok) {
-              lastChecks.set(order.entry_id, { at: held?.at ?? '', lines: [], acceptedAt: new Date().toISOString() });
-            }
           }
           const passed = outcome.lines.filter((l) => l.startsWith('PASS ')).length;
           const counted = outcome.lines.filter((l) => /^(PASS|FAIL) /.test(l)).length;
@@ -962,18 +1017,10 @@ class AgentDaemon {
                 if (n < 3) continue;
                 changed = true; lines = [`FAIL the change check could not run: ${r.error}`];
               }
-              if (r.ok) lastChecks.set(item.entry_id, { at: new Date().toISOString(), lines: r.lines });
               const sealed = sealForOwner(await route.key(), checkAad(item.request_id),
                 { v: 1, request_id: item.request_id, destination: adminDestination(rec), lines });
               await route.check(item.request_id, changed, sealed.ciphertext, sealed.nonce);
               checkFailures.delete(item.request_id);
-              // Plan H: once the result has reached the site (a failed send repeats the check next
-              // poll), the helper's own log says what it found, or that it could not run.
-              try {
-                route.ops.recordChangeCheck(r.ok
-                  ? { entryId: item.entry_id, destination: adminDestination(rec), lines: r.lines }
-                  : { entryId: item.entry_id, destination: adminDestination(rec), failed: r.error });
-              } catch { /* the log write must not stop the check */ }
             } catch { log('Change check not delivered'); } finally { running.delete(item.request_id); }
           }
         }
@@ -1074,14 +1121,6 @@ class AgentDaemon {
     fs.writeFileSync(tmp, encryptProfiles({ profiles: this.profiles }, this.key), { mode: 0o600 });
     fs.renameSync(tmp, pp);
     try { fs.chmodSync(pp, 0o600); } catch { /* best effort */ }
-  }
-
-  /** Plan H: an agent account added (or replaced, after a repair) on this computer. */
-  private recordAccount(name: string, how: 'link' | 'repair', replaced: boolean): void {
-    try {
-      this.activitySink.record({ kind: 'pairing', outcome: 'sent', agent: safeName(name),
-        reason: replaced ? 'agent account replaced' : 'agent account added', extra: { how } });
-    } catch { /* bookkeeping never fails an enrolment */ }
   }
 
   registerProfile(profile: AgentProfile): void {
@@ -1212,10 +1251,6 @@ class AgentDaemon {
       case 'list_entries':
         return await ops.listEntries() as unknown as Record<string, unknown>;
 
-      // Plan A3: the MCP server's background check. Kinds only, and the site does not log it.
-      case 'entry_kinds':
-        return await ops.entryKinds() as unknown as Record<string, unknown>;
-
       // Batch B A3: the agent says it has finished. It can only END this agent's approvals.
       case 'done':
         return await ops.done() as unknown as Record<string, unknown>;
@@ -1295,6 +1330,15 @@ class AgentDaemon {
           // 2.7.1: 2.7.0 dropped file here, so every file job became a text job.
           ...(msg.file !== undefined ? { file: msg.file } : {}),
         }) as unknown as Record<string, unknown>;
+      }
+
+      case 'device_job_request': {
+        // SPEC-d19: only the proposal's own fields; the message also carries op and the agent's token.
+        const m = msg as Record<string, unknown>;
+        const proposal = Object.fromEntries(['name', 'what', 'task', 'device', 'run_on', 'schedule', 'timeout_s', 'file', 'why']
+          .filter((k) => Object.hasOwn(m, k)).map((k) => [k, m[k]]));
+        const { readPaired } = await import('./pair.js');
+        return await ops.deviceJobRequest(proposal, readPaired()?.fingerprint ?? null) as unknown as Record<string, unknown>;
       }
 
       case 'job_request_status': {
@@ -1671,7 +1715,6 @@ class AgentDaemon {
                 }
                 const { claim, burnClaim } = await import('./pair.js');
                 const c = await claim(String(msg.claim_code));
-                const had = this.profiles.some((p) => p.agent_name === safeName(c.agent_name));
                 this.registerProfile({
                   agent_name: c.agent_name,
                   api_key: c.api_key,
@@ -1683,7 +1726,6 @@ class AgentDaemon {
                 // path defers its burn: a disk error must not consume a single-use claim.
                 // The burn carries api_key_hmac from inside the blob as proof — without
                 // it, anyone who read the claim code could spend it first.
-                this.recordAccount(c.agent_name, 'repair', had);
                 const burned = await burnClaim(String(msg.claim_code), c.api_key_hmac ?? '');
                 reply({ ok: true, agent_name: c.agent_name, agent_id: c.agent_id, link_burned: burned });
               } catch (e) {
@@ -1776,7 +1818,6 @@ class AgentDaemon {
                 // The burn is deferred: the link is marked used only once the profile is
                 // actually stored, so a disk error cannot consume it either.
                 const { creds, burn } = await redeemSetupLink(String(msg.setup_url));
-                const had = this.profiles.some((p) => p.agent_name === safeName(creds.agent_name));
                 this.registerProfile({
                   agent_name: creds.agent_name,
                   api_key: creds.api_key,
@@ -1784,7 +1825,6 @@ class AgentDaemon {
                   vault_url: creds.vault_url,
                   socket_token: String(msg.socket_token),
                 } as AgentProfile);
-                this.recordAccount(creds.agent_name, 'link', had);
                 const burned = await burn();
                 // Reported, not swallowed. An unburned link stays usable for the rest of
                 // its fifteen minutes and could be replayed to overwrite this profile with
@@ -1826,9 +1866,6 @@ class AgentDaemon {
               return;
             }
             const gone = this.removeProfile(name);
-            if (gone) {
-              try { this.activitySink.record({ kind: 'pairing', outcome: 'removed', agent: safeName(name), reason: 'agent account removed' }); } catch { /* bookkeeping */ }
-            }
             socket.write(JSON.stringify({ ok: true, removed: gone }) + '\n');
           } else if (msg.action === 'reload') {
             this.loadProfiles();
@@ -1978,31 +2015,6 @@ class AgentDaemon {
     (firstCheck as unknown as { unref?: () => void }).unref?.();
     this.dailyTimer = setInterval(() => { void dailyCare(); }, 24 * 60 * 60 * 1000);
     (this.dailyTimer as unknown as { unref?: () => void }).unref?.();
-    // Plan H: pairing and unpairing (run as root) written to the log by this daemon when it sees them.
-    const pairingLook = async () => {
-      try {
-        const { readPaired } = await import('./pair.js');
-        const { pairingChange } = await import('./pairing-watch.js');
-        const rec = pairingChange(path.join(systemRoot(), 'pairing-seen.json'), readPaired());
-        if (rec) this.activitySink.record(rec);
-      } catch { /* next minute */ }
-    };
-    void pairingLook();
-    // Seen as it happens where the system says so (a pair then unpair within a minute would
-    // otherwise collapse into nothing, r1 F2); the minute's look stays as the fallback.
-    void (async () => {
-      try {
-        const { pairedMarkerPath } = await import('./pair.js');
-        const marker = pairedMarkerPath();
-        this.pairingWatcher = fs.watch(path.dirname(marker), (_ev, name) => {
-          if (!name || String(name) === path.basename(marker)) void pairingLook();
-        });
-        this.pairingWatcher.on('error', () => { /* the minute's look carries on */ });
-        (this.pairingWatcher as unknown as { unref?: () => void }).unref?.();
-      } catch { /* no watching here: the minute's look carries on */ }
-    })();
-    this.pairingTimer = setInterval(() => { void pairingLook(); }, 60_000);
-    (this.pairingTimer as unknown as { unref?: () => void }).unref?.();
     this.startUpdateOrders();
     // Said out loud, every start. A machine quietly running in the weaker mode while the
     // documentation describes the stronger one is the failure this line exists to prevent.
@@ -2064,10 +2076,9 @@ class AgentDaemon {
 
   shutdown(): void {
     this.updatePoller?.stop();
+    this.computerLoop?.stop();
     this.anchorer.stop();
     if (this.dailyTimer) { clearInterval(this.dailyTimer); this.dailyTimer = null; }
-    if (this.pairingTimer) { clearInterval(this.pairingTimer); this.pairingTimer = null; }
-    if (this.pairingWatcher) { try { this.pairingWatcher.close(); } catch { /* closed */ } this.pairingWatcher = null; }
     // The discovery file goes with the server. A port file that outlives its daemon names
     // an address anything local may now bind, and an agent that read it would be talking
     // to a stranger — which the hello handshake catches, but only because this also
@@ -2126,6 +2137,107 @@ function askYesNo(prompt: string): Promise<boolean> {
   });
 }
 
+/** One line from a person at a terminal; '' without one (a script cannot answer this step). */
+function askLine(prompt: string): Promise<string> {
+  return new Promise((resolve) => {
+    if (!process.stdin.isTTY) {
+      process.stderr.write('\nThis step needs a person at a terminal: it asks for the code your vault shows.\n');
+      resolve('');
+      return;
+    }
+    // Not echoed (review r1 B1): an agent allowed to read this terminal must not see the code.
+    process.stdout.write(prompt);
+    let typed = '';
+    let finished = false;
+    const done = (value: string) => {
+      if (finished) return;
+      finished = true;
+      process.stdin.removeListener('data', onData);
+      try { process.stdin.setRawMode(false); } catch { /* not a TTY any more */ }
+      process.stdin.pause();
+      process.stdout.write('\n');
+      resolve(value.trim());
+    };
+    const onData = (d: Buffer | string) => {
+      for (const ch of String(d)) {
+        if (ch === '\r' || ch === '\n') return done(typed);
+        if (ch === '\u0003') {   // Ctrl-C: give the terminal back before leaving
+          try { process.stdin.setRawMode(false); } catch { /* gone */ }
+          process.stdout.write('\n'); process.exit(130);
+        }
+        if (ch === '\u007f' || ch === '\b') { if (typed) { typed = typed.slice(0, -1); process.stdout.write('\b \b'); } continue; }
+        if (typed.length < 32 && ch >= ' ') { typed += ch; process.stdout.write('•'); }
+      }
+    };
+    process.stdin.setEncoding('utf8');
+    process.stdin.setRawMode(true);
+    process.stdin.resume();
+    process.stdin.on('data', onData);
+    // Input closed or broken mid-prompt: end with what was typed (a wrong code is refused) and restore the terminal.
+    process.stdin.once('end', () => done(typed));
+    process.stdin.once('error', () => done(''));
+  });
+}
+
+/** A yes/no a person answers at a terminal (shown as typed). Enter = the default; no terminal = no. */
+function askYes(prompt: string, def: boolean): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (!process.stdin.isTTY) { resolve(false); return; }
+    process.stdout.write(prompt);
+    process.stdin.setEncoding('utf8');
+    process.stdin.resume();
+    process.stdin.once('data', (d) => {
+      process.stdin.pause();
+      const a = String(d).trim().toLowerCase();
+      resolve(a === '' ? def : a === 'y' || a === 'yes');
+    });
+  });
+}
+
+/** The command that turns jobs on here, by full path: under sudo the bare name is not found. */
+function runJobsCommand(): string {
+  return `sudo ${process.execPath} ${process.argv[1] ?? 'wundervault-agent'} --run-jobs`;
+}
+
+/** SPEC-d18: set up (or remove) running jobs on this device, as root, and say what happened. */
+/**
+ * How long to wait before publishing a key again. The daemon starts before the computer is paired (the
+ * installer starts it), so its first tries fail; every minute for the first hour means a job can be made
+ * right after pairing instead of up to 30 minutes later (rehearsal 12-11). Then every 30 minutes, which keeps
+ * a computer that stays unpaired cheap.
+ */
+export function publishRetryMs(attempt: number): number {
+  return attempt < 60 ? 60_000 : 30 * 60_000;
+}
+
+async function jobsHereCommand(fingerprint: string, on: boolean): Promise<boolean> {
+  const { cannotRunHere, jobsCaForRoot, turnOnJobsHere, turnOffJobsHere, shownLines } = await import('./jobs-here.js');
+  const script = bundledScript();
+  if (!on) {
+    const r = await turnOffJobsHere({ script, fingerprint });
+    for (const l of shownLines(r.lines)) console.log('  ' + l.replace(/^(FAIL|NOTE) /, ''));
+    console.log(r.ok ? '  This device no longer runs your jobs.' : '  Could not turn jobs off here; nothing else was changed.');
+    return r.ok;
+  }
+  const why = cannotRunHere();
+  if (why) {
+    console.log(`  ${why} Jobs can run on your other devices. Once it has one: ${runJobsCommand()}`);
+    return false;
+  }
+  let ca;
+  try { ca = jobsCaForRoot(systemRoot()); } catch (e) {
+    console.log(`  Could not use this device's jobs key: ${String((e as Error).message).slice(0, 160)}`);
+    return false;
+  }
+  console.log('  Setting up jobs on this device...');
+  const r = await turnOnJobsHere({ script, fingerprint, ca, tmpRoot: os.tmpdir() });
+  for (const l of shownLines(r.lines)) console.log('  ' + l.replace(/^(FAIL|NOTE) /, ''));
+  console.log(r.ok
+    ? `  Done. Your vault can now run jobs on this device (as the account ${r.account}).`
+    : '  Jobs are not on for this device. Fix what is named above, then run: ' + runJobsCommand());
+  return r.ok;
+}
+
 function readLinkFromStdin(): Promise<string> {
   return new Promise((resolve) => {
     if (process.stdin.isTTY) {
@@ -2155,7 +2267,8 @@ if (invokedDirectly && !process.env.WUNDERVAULT_AGENT_NO_AUTOSTART) {
     console.log(`
 Wundervault secret broker ${VERSION}
 
-Usage: wundervault-agent [--pair] [--unpair] [--enrol] [--migrate [--finish]] [--destinations]
+Usage: wundervault-agent [--pair] [--run-jobs [off]] [--trust-vault] [--unpair] [--enrol] [--migrate [--finish]] [--destinations]
+       wundervault-agent --recover COPY.age [--copies LIST] [--out FILE]
 
 With no arguments it runs as the secret broker: the process that holds your agents'
 credentials so the agents cannot read them. It is normally started by systemd as the
@@ -2164,6 +2277,10 @@ credentials so the agents cannot read them. It is normally started by systemd as
   --pair        Bind this machine's broker to your account, once. Needs sudo: it writes
                 the broker's private key. Prints a code and a fingerprint, neither of
                 which is a secret, and waits for you to confirm in the dashboard.
+  --trust-vault Once, on a device paired before 2.12: type the code your vault shows so
+                this device accepts the jobs you approve. Needs sudo, like --pair.
+  --run-jobs    Let your vault run the jobs you approve on this device (Linux with an SSH
+                server). Needs sudo. --run-jobs off turns it off again.
   --unpair      Forget this machine's pairing, so setup links are accepted here again.
                 Revokes no agent and does not delete the broker's key. Unpair in the
                 dashboard too — that is the half this cannot reach.
@@ -2180,10 +2297,50 @@ credentials so the agents cannot read them. It is normally started by systemd as
                 so your agents cannot read it. The page is opened and then DELETED,
                 because it is a copy your agents could otherwise read.
   --keep        With --destinations: leave the page on disk instead.
+  --recover     Open a backup copy with your backup key when the vault is down. Checks the
+                copy against its .copies.json list (kept beside it), opens it, re-runs its
+                checks and writes the backup next to it (or to --out). Needs no vault,
+                no network and no running helper. The key is asked for, never typed
+                on the command line.
 
 State lives in ${systemRoot()} and is readable only by ${SYSTEM_ACCOUNT}.
 `);
     process.exit(0);
+  }
+
+  if (argv.includes('--recover')) {
+    // SPEC-s6 Layer 4: no vault, no daemon, no network, no helper state. The key is read from a
+    // hidden prompt (or stdin when piped), never from the command line.
+    const { recover, IDENTITY } = await import('./restore.js');
+    const fsMod = await import('node:fs');
+    const val = (flag: string) => { const i = argv.indexOf(flag); return i >= 0 && argv[i + 1] && !argv[i + 1]!.startsWith('--') ? argv[i + 1] : undefined; };
+    const copy = val('--recover');
+    if (!copy) { console.error('Usage: wundervault-agent --recover COPY.age [--copies LIST.copies.json] [--out FILE]'); process.exit(2); }
+    const readKey = async (): Promise<string> => {
+      if (!process.stdin.isTTY) {
+        const text = fsMod.readFileSync(0, 'utf8');
+        return text.split(/\r?\n/).map((l) => l.trim()).find((l) => IDENTITY.test(l)) ?? '';
+      }
+      process.stderr.write('Paste your backup key (it starts AGE-SECRET-KEY-PQ-1; it will not show), then press Enter: ');
+      return new Promise((resolve) => {
+        let buf = '';
+        process.stdin.setRawMode(true); process.stdin.resume(); process.stdin.setEncoding('utf8');
+        const done = (v: string) => { process.stdin.setRawMode(false); process.stdin.pause(); process.stdin.off('data', on); process.stderr.write('\n'); resolve(v); };
+        const on = (ch: string) => {
+          for (const c of ch) {
+            if (c === '\r' || c === '\n') return done(buf);
+            if (c === '\u0003') { process.stderr.write('\n'); process.exit(130); }
+            if (c === '\u007f' || c === '\b') buf = buf.slice(0, -1); else buf += c;
+          }
+        };
+        process.stdin.on('data', on);
+      });
+    };
+    const code = await recover({ copy, copies: val('--copies'), out: val('--out') }, {
+      readKey, say: (l) => console.log(l),
+      freeBytes: (dir) => { const st = fsMod.statfsSync(dir); return st.bavail * st.bsize; },
+    });
+    process.exit(code);
   }
 
   if (argv.includes('--destinations')) {
@@ -2296,17 +2453,17 @@ State lives in ${systemRoot()} and is readable only by ${SYSTEM_ACCOUNT}.
         let dots = 0;
         const rec = await awaitConfirmation(start, {
           onTick: () => { dots += 1; if (dots % 4 === 0) process.stdout.write('.'); },
-          // The second half of the ceremony. The fingerprint check proves the key is
-          // this machine's; it cannot prove the ACCOUNT is yours, because a pairing code
-          // is printed here and typed into a browser and anyone who reads it can confirm
-          // it under their own account. So the person at the terminal reads the account
-          // back and says whether it is theirs.
-          confirmAccount: async (hint) => {
+          // The second half of the ceremony (§0.1 rev 5): the code your vault shows proves the
+          // vault is yours AND lets this device trust its signing key. It replaces the old
+          // "is that your account? [y/N]" question.
+          askCode: async (hint) => {
             console.log('');
             console.log('');
             console.log(`  Confirmed by: ${hint || '(the server did not name an account)'}`);
             console.log('');
-            return askYesNo('  Is that your account? [y/N] ');
+            console.log('  Your vault now shows a code (like K7QM-4XRD). If it shows none, someone else');
+            console.log('  confirmed this pairing: press Enter and start again.');
+            return askLine('  Code from your vault: ');
           },
         });
         console.log('');
@@ -2315,6 +2472,47 @@ State lives in ${systemRoot()} and is readable only by ${SYSTEM_ACCOUNT}.
           + (rec.account_label ? ` (${rec.account_label})` : ''));
         console.log('');
         for (const line of pairedNextSteps()) console.log(line);
+        // SPEC-d18: Run jobs on this device, on by default. Its failure never undoes the pairing.
+        console.log('');
+        if (await askYes('  Run jobs on this device? Your vault can then run the jobs you approve here. [Y/n] ', true)) {
+          try { await jobsHereCommand(rec.fingerprint, true); } catch (e) {
+            console.log(`  Jobs are not on for this device: ${String((e as Error).message).split('\n')[0]!.slice(0, 160)}`);
+          }
+        } else {
+          console.log('  Not now. To turn it on later: ' + runJobsCommand());
+        }
+        process.exit(0);
+      } catch (e) {
+        console.log('');
+        console.error((e as Error).message);
+        process.exit(1);
+      }
+    })();
+  } else if (argv.includes('--run-jobs')) {
+    // Root, like --pair: it makes an account and changes that account's sign-in keys.
+    void (async () => {
+      const { readPaired } = await import('./pair.js');
+      const rec = readPaired();
+      if (!rec) { console.error('This device is not paired. Run --pair first.'); process.exit(1); }
+      if (typeof process.getuid === 'function' && process.getuid() !== 0) { console.error('Run it with sudo.'); process.exit(1); }
+      const off = argv[argv.indexOf('--run-jobs') + 1] === 'off';
+      process.exit((await jobsHereCommand(rec.fingerprint, !off)) ? 0 : 1);
+    })();
+  } else if (argv.includes('--trust-vault')) {
+    // Root, like --pair: it writes the owner's public key next to the broker key.
+    void (async () => {
+      const { trustVault } = await import('./pair.js');
+      try {
+        const done = await trustVault({ askCode: (fp) => {
+          console.log('');
+          console.log(`  This device's fingerprint: ${fp}`);
+          console.log('  Your vault shows a fingerprint beside the code. If they are not exactly the same,');
+          console.log('  press Enter without typing the code: something other than this device got the offer.');
+          console.log('');
+          return askLine('  Code from your vault: ');
+        } });
+        console.log('');
+        console.log(`  This device now trusts your vault (key ${done.id}). Jobs you approve can run here.`);
         process.exit(0);
       } catch (e) {
         console.log('');

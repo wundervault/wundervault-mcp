@@ -19,7 +19,8 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { loadOrCreateIdentity, kemBinding, fingerprintOf, type BrokerIdentity } from './broker-key.js';
+import { loadOrCreateIdentity, kemBinding, fingerprintOf, openBrokerBlob, type BrokerIdentity } from './broker-key.js';
+import { checkPinOffer, writeOwnerKey } from './owner-key.js';
 import { allowedOrigins } from './enrol.js';
 import { systemRoot, ensureSystemRoot } from './paths.js';
 import { VERSION } from './version.js';
@@ -79,6 +80,28 @@ function origin(): string {
   return allowedOrigins()[0];
 }
 
+/**
+ * The body as text, reading at most MAX_RESPONSE_BYTES: a hostile or broken server can't make pairing hold a
+ * huge reply in memory (owner-key review r1 B2). Over the cap → an error, never a silently cut reply.
+ */
+export async function readCapped(resp: Response, url: string, max = MAX_RESPONSE_BYTES): Promise<string> {
+  if (!resp.body) return '';
+  const reader = resp.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > max) {
+      await reader.cancel().catch(() => undefined);
+      throw new Error(`${url} sent a reply larger than ${Math.round(max / 1024)} KB.`);
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
 async function postJson(url: string, body: unknown): Promise<any> {
   const resp = await fetch(url, {
     method: 'POST',
@@ -86,7 +109,7 @@ async function postJson(url: string, body: unknown): Promise<any> {
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(TIMEOUT),
   });
-  const text = (await resp.text()).slice(0, MAX_RESPONSE_BYTES);
+  const text = await readCapped(resp, url);
   let parsed: any = null;
   try { parsed = JSON.parse(text); } catch { /* reported below */ }
   if (!resp.ok) {
@@ -101,7 +124,7 @@ async function getJson(url: string): Promise<any> {
     headers: { 'user-agent': UA },
     signal: AbortSignal.timeout(TIMEOUT),
   });
-  const text = (await resp.text()).slice(0, MAX_RESPONSE_BYTES);
+  const text = await readCapped(resp, url);
   let parsed: any = null;
   try { parsed = JSON.parse(text); } catch { /* reported below */ }
   if (!resp.ok) throw new Error(parsed?.detail ?? `HTTP ${resp.status} from ${url}`);
@@ -178,13 +201,13 @@ export async function awaitConfirmation(
     intervalMs?: number;
     onTick?: (waitedMs: number) => void;
     /**
-     * Ask the person at the terminal whether the confirming account is theirs.
-     *
-     * Required in practice — the default of "yes" exists only so a test can drive the
-     * happy path without a TTY, and the CLI always supplies a real prompt.
+     * Ask the person at the terminal for the code their vault now shows (§0.1 rev 5). Required:
+     * without it nothing is paired. Tests pass the code they made.
      */
-    confirmAccount?: (accountHint: string) => Promise<boolean>;
-  } = {},
+    askCode: (accountHint: string) => Promise<string>;
+    /** Tests only. */
+    now?: () => number;
+  },
 ): Promise<PairedRecord> {
   const timeoutMs = opts.timeoutMs ?? start.expiresInMinutes * 60_000;
   const intervalMs = opts.intervalMs ?? 3_000;
@@ -218,28 +241,32 @@ export async function awaitConfirmation(
           + `Nothing was paired. Run --pair again and check the fingerprint before confirming.`);
       }
 
-      // AND THE OWNER CONFIRMS WHOSE ACCOUNT IT WENT TO.
+      // AND THE PERSON HERE PROVES THE VAULT IS THEIRS, by typing the code it shows.
       //
-      // The pairing code is not a secret — it is printed on this terminal and typed into
-      // a browser — so anyone who reads it can look it up and confirm it under THEIR
-      // account. Claiming the code for the first account that touches it makes an
-      // attacker have to be first; it does not stop them being first. This machine then
-      // believes it is paired, while the key is bound to a stranger's vault.
-      //
-      // The key check above cannot catch that: the key IS this machine's, which is
-      // exactly what makes the attack work. So the last step is a human reading an
-      // account name and saying whether it is theirs. It is the same shape as the
-      // fingerprint comparison — the ceremony's whole security is a person looking at two
-      // things — and it costs one keystroke on a step taken once per machine.
+      // This replaces the old "is that your account? [y/N]" question and is stronger than it.
+      // The pairing code is not a secret, so a stranger who read it could confirm it under their
+      // own account; their vault, not yours, would then show a code, and you would have none to
+      // type. And the code is what makes this device trust your vault's signing key: every job
+      // order must carry that signature, so the site cannot write orders of its own (§0.1 rev 5).
       const hint = res.account_hint ? String(res.account_hint) : '';
-      if (!(await opts.confirmAccount?.(hint) ?? true)) {
-        throw new Error(
-          `Not paired. The confirmation came from ${hint || 'an account this broker cannot name'}, `
-          + `and you said that is not yours.\n`
-          + `Whoever confirmed it now has a pairing request for this machine's public key under `
-          + `their account — that gives them nothing on this machine, but run --pair again and `
-          + `do not share the code.`);
+      const offer = typeof res.owner_pin === 'string' ? res.owner_pin : '';
+      if (!offer || !Buffer.from(offer.slice(0, 8), 'base64').subarray(0, 4).equals(Buffer.from('WVB2'))) {
+        throw new Error('Not paired. Your vault did not send its key for this device. Reload the vault page '
+          + '(it may be an older copy) and run --pair again.');
       }
+      let opened: Buffer;
+      try { opened = openBrokerBlob(start.identity.privateKeyPem, offer); } catch {
+        throw new Error('Not paired. The vault\'s key offer could not be opened on this device. Run --pair again.');
+      }
+      const typed = await opts.askCode(hint);
+      const checked = checkPinOffer(opened, start.identity.fingerprint, typed, (opts.now ?? Date.now)());
+      opened.fill(0);
+      if (!checked.ok) {
+        throw new Error(`Not paired. ${checked.reason}\n`
+          + 'If the vault you are looking at did not show a code, someone else confirmed this pairing code: '
+          + 'run --pair again and do not share the code.');
+      }
+      writeOwnerKey(checked.key, (opts.now ?? Date.now)());
       const rec: PairedRecord = {
         origin: origin(),
         fingerprint: start.identity.fingerprint,
@@ -376,3 +403,37 @@ export async function burnClaim(code: string, apiKeyHmac: string): Promise<boole
     return false;
   }
 }
+
+/**
+ * For a device paired before 2.12 (or to pin again): the owner presses "Trust this device" on its
+ * card, the vault seals its key offer to this device and shows a code, and this asks for it.
+ * Root only, like --pair: it writes next to the broker key.
+ */
+export async function trustVault(opts: { askCode: (fingerprint: string) => Promise<string>; now?: () => number }): Promise<{ id: string }> {
+  const rec = readPaired();
+  if (!rec) throw new Error('This device is not paired. Run --pair: it includes this step.');
+  const identity = loadOrCreateIdentity();
+  if (identity.fingerprint !== rec.fingerprint) {
+    throw new Error('This device\'s key is not the one that was paired. Run --pair again.');
+  }
+  const res = await getJson(`${rec.origin}/api/broker/owner-pin/${encodeURIComponent(identity.fingerprint)}`);
+  const offer = typeof res?.owner_pin === 'string' ? res.owner_pin : '';
+  if (!offer || !Buffer.from(offer.slice(0, 8), 'base64').subarray(0, 4).equals(Buffer.from('WVB2'))) {
+    throw new Error('Your vault has no code waiting for this device. On its card in Devices, press '
+      + '"Trust this device" first, then run this again within 10 minutes.');
+  }
+  let opened: Buffer;
+  try { opened = openBrokerBlob(identity.privateKeyPem, offer); } catch {
+    throw new Error('The vault\'s key offer could not be opened on this device. Press "Trust this device" again.');
+  }
+  // The owner compares this with the fingerprint the vault shows beside the code (review r2 F1): the
+  // page took this device's keys from the site, so only the comparison proves the offer was sealed to
+  // THIS device and not to a key the site holds (which could then guess the code offline).
+  const typed = await opts.askCode(identity.fingerprint);
+  const checked = checkPinOffer(opened, identity.fingerprint, typed, (opts.now ?? Date.now)());
+  opened.fill(0);
+  if (!checked.ok) throw new Error(`Nothing was changed. ${checked.reason}`);
+  writeOwnerKey(checked.key, (opts.now ?? Date.now)());
+  return { id: checked.id };
+}
+

@@ -65,7 +65,7 @@ describe('demo mode holds no lock (2.0.2: Glama listed one tool)', () => {
     expect(existsSync(ENTRY)).toBe(true);
     const all = await Promise.all([listTools(), listTools(), listTools()]);
     for (const tools of all) {
-      expect(tools.sort()).toEqual(['vault_2fa_code', 'vault_call', 'vault_done', 'vault_entries_list', 'vault_git', 'vault_help', 'vault_job_request', 'vault_job_run_now', 'vault_jobs', 'vault_new_key', 'vault_pay', 'vault_request_secret', 'vault_save_secret', 'vault_send_secret', 'vault_sign', 'vault_ssh_exec']);
+      expect(tools.sort()).toEqual(['vault_2fa_code', 'vault_call', 'vault_device_job_request', 'vault_done', 'vault_entries_list', 'vault_git', 'vault_help', 'vault_job_request', 'vault_job_run_now', 'vault_jobs', 'vault_new_key', 'vault_pay', 'vault_request_secret', 'vault_save_secret', 'vault_send_secret', 'vault_sign', 'vault_ssh_exec']);
     }
   }, 60_000);
 

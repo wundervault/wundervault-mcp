@@ -87,3 +87,47 @@ export function adminCertificate(identity: LoadedIdentity, o: AdminCertOptions):
 export function certificateLine(certBlob: Buffer, comment = 'wundervault-admin-access'): string {
   return `${CERT_TYPE} ${certBlob.toString('base64')} ${comment}\n`;
 }
+
+export const JOB_PRINCIPAL = 'wv-job';
+/** How long a job pass is good for: long enough to sign in, never long enough to matter if copied. */
+export const JOB_CERT_SECONDS = 300;
+
+export interface JobCertOptions {
+  jobId: string;
+  version: number;
+  runId: string;
+  /** Unix seconds; defaults to now. Valid from a minute before (clock skew) to JOB_CERT_SECONDS after. */
+  now?: number;
+}
+
+/**
+ * A job pass (site SPEC-computer-jobs §5): a certificate for a fresh per-run key, signed by this
+ * computer's jobs key (`ca`), NEVER by an admin key. Principal "wv-job" only, no extensions (no
+ * pty, no forwarding of any kind, no rc), no force-command: the server's authorized_keys line
+ * already forces the dispatcher, and two different forced commands would be refused by sshd.
+ */
+export function jobCertificate(run: LoadedIdentity, ca: LoadedIdentity, o: JobCertOptions): Buffer {
+  if (run.keyBlob.equals(ca.keyBlob)) throw new Error('a job pass is never signed by its own key');
+  if (!/^[A-Za-z0-9_-]{8,64}$/.test(o.jobId) || !/^[A-Za-z0-9_-]{8,64}$/.test(o.runId) ||
+      !Number.isInteger(o.version) || o.version < 1) throw new Error('job pass needs a job id, version and run id');
+  const now = o.now ?? Math.floor(Date.now() / 1000);
+  const pub = rawPublic(run.keyBlob);
+  rawPublic(ca.keyBlob); // the CA must be ed25519 too
+  const body = Buffer.concat([
+    str(CERT_TYPE),
+    str(randomBytes(32)),
+    str(pub),
+    u64(BigInt('0x' + randomBytes(8).toString('hex'))),
+    u32(1), // SSH2_CERT_TYPE_USER
+    str(`wv-job ${o.jobId} v${o.version} ${o.runId}`),
+    str(str(JOB_PRINCIPAL)),
+    u64(BigInt(now - 60)),
+    u64(BigInt(now + JOB_CERT_SECONDS)),
+    str(''), // no critical options
+    str(''), // no extensions: no pty, no forwarding, no user rc
+    str(''), // reserved
+    str(ca.keyBlob),
+  ]);
+  const sig = cryptoSign(null, body, ca.privateKey);
+  return Buffer.concat([body, str(Buffer.concat([str('ssh-ed25519'), str(sig)]))]);
+}

@@ -1,4 +1,5 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { scheduleText } from './schedule.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
   ListToolsRequestSchema,
@@ -107,6 +108,9 @@ function mockToolResult(name: string, args: Record<string, any>) {
     case 'vault_job_request':
       return CallToolResultSchema.parse({ content: [{ type: 'text', text:
         `Demo request demo-job-request is pending. The owner approves it on the Jobs page in their vault, with their passkey. Nothing runs until then. Check vault_job_status with request_id demo-job-request.${MOCK_NOTE}` }] });
+    case 'vault_device_job_request':
+      return CallToolResultSchema.parse({ content: [{ type: 'text', text:
+        `Demo request demo-device-job is pending. The owner approves it on the Jobs page in their vault, with their passkey. Nothing runs until then. Check vault_jobs with request_id demo-device-job.${MOCK_NOTE}` }] });
     case 'vault_job_status':
       return CallToolResultSchema.parse({ content: [{ type: 'text', text:
         `Request ${args.request_id ?? 'demo-job-request'}: pending. No job has been created yet.${MOCK_NOTE}` }] });
@@ -392,7 +396,7 @@ export function createServer(args: { url?: string; secretRequests?: SecretReques
         });
       }
 
-      if (['vault_job_request', 'vault_job_status', 'vault_jobs', 'vault_job_run_now'].includes(request.params.name)) {
+      if (['vault_job_request', 'vault_device_job_request', 'vault_job_status', 'vault_jobs', 'vault_job_run_now'].includes(request.params.name)) {
         const a = (request.params.arguments ?? {}) as Record<string, unknown>;
         const fail = (text: string) => CallToolResultSchema.parse({ content: [{ type: 'text', text }], isError: true });
         let r: Record<string, unknown> = {};
@@ -411,6 +415,17 @@ export function createServer(args: { url?: string; secretRequests?: SecretReques
             // 2.7.1: every field the tool takes must pass through here, or it is silently dropped.
             ...(a.file !== undefined ? { file: a.file } : {}),
           });
+          if (!r.error) {
+            text = `Request ${r.request_id}: ${r.state}.\n${r.notice}\nExpires: ${r.expires_at}.`;
+          }
+        } else if (request.params.name === 'vault_device_job_request') {
+          // SPEC-d19: every field passes through as given; the helper validates them all (extra fields refused).
+          if (typeof a.why !== 'string' || !a.why.trim()) return fail('vault_device_job_request needs why.');
+          // Only the tool's fields reach the helper; anything else is refused there as an extra field.
+          const allowed = ['name', 'what', 'task', 'device', 'run_on', 'schedule', 'timeout_s', 'file', 'why'];
+          const extra = Object.keys(a).filter((k) => !allowed.includes(k));
+          if (extra.length) return fail(`vault_device_job_request does not take: ${extra.join(', ')}.`);
+          r = await broker.send('device_job_request', { ...a });
           if (!r.error) {
             text = `Request ${r.request_id}: ${r.state}.\n${r.notice}\nExpires: ${r.expires_at}.`;
           }
@@ -433,11 +448,7 @@ export function createServer(args: { url?: string; secretRequests?: SecretReques
           if (!r.error) {
             const rows = (Array.isArray(r.jobs) ? r.jobs : []) as Array<Record<string, unknown>>;
             const lines = rows.map(row => {
-              const schedule = row.schedule_kind === 'daily'
-                ? `daily at ${row.schedule_time} (${row.tz})`
-                : row.schedule_kind === 'every'
-                  ? `every ${row.schedule_hours} hour${Number(row.schedule_hours) === 1 ? '' : 's'} (${row.tz})`
-                  : 'schedule unavailable';
+              const schedule = scheduleText(row);
               const last = row.last_run && typeof row.last_run === 'object'
                 ? row.last_run as Record<string, unknown> : null;
               const result = last
@@ -451,6 +462,12 @@ export function createServer(args: { url?: string; secretRequests?: SecretReques
             text = wanted
               ? (shown.length ? shown.join('\n').trim() : `No job ${wanted} for this agent.`)
               : rows.length ? `Jobs (${rows.length}):\n${lines.join('\n')}` : 'No jobs for this agent.';
+            // SPEC-d19: the owner's devices with the helper app, for vault_device_job_request.
+            const devices = (Array.isArray(r.devices) ? r.devices : []) as Array<Record<string, unknown>>;
+            if (!wanted && devices.length) {
+              text += `\nDevices (for vault_device_job_request):\n` + devices.map(d =>
+                `  ${String(d.label ?? '').slice(0, 80) || 'device'} — ${d.fingerprint}${d.this ? ' (this device)' : ''}`).join('\n');
+            }
           }
         } else {
           if (typeof a.job_id !== 'string' || !a.job_id.trim() ||

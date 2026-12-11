@@ -55,7 +55,7 @@ function fixture() {
     installed,
     mcp,
     agent,
-    run(version = '3.0.0') {
+    run(version = '3.0.0', extraEnv: Record<string, string> = {}) {
       return spawnSync('/bin/sh', [
         script, 'install', '--platform', 'linux',
         '--account', account.stdout.trim(),
@@ -63,7 +63,7 @@ function fixture() {
         '--pkg', pkg,
         '--version', version,
         '--launchers', `${mcp} ${agent}`,
-      ], { env, encoding: 'utf8', timeout: 140_000 });
+      ], { env: { ...env, ...extraEnv }, encoding: 'utf8', timeout: 140_000 });
     },
     cleanup() {
       rmSync(prefix, { recursive: true, force: true });
@@ -209,7 +209,36 @@ describe.skipIf(!canRun)('round 1 non-root POSIX layouts', () => {
     }
   });
 
-  it('waits up to 120 seconds for a live updater lock, then fails without removing it', () => {
+  // A real install always waits 120 s; the suite shortens it to 3 s through a test-prefix-only
+  // setting so it does not sit through two minutes. These pin that the shortening cannot reach a real install.
+  it('waits 120 seconds on a real install; only a test-prefix run may shorten it', () => {
+    const text = readFileSync(script, 'utf8');
+    expect(text).toMatch(/^LOCK_WAIT=120$/m);
+    expect(text).toContain('if [ "$TEST_MODE" = yes ] && [ "${WV_LAYOUT_TEST_LOCK_WAIT+x}" = x ]; then');
+    // Test mode is only ever switched on inside the test-prefix branch, which root is refused.
+    expect(text.match(/TEST_MODE=yes/g)!.length).toBe(1);
+    expect(text).toMatch(/^TEST_MODE=no$/m);
+    expect(text).toContain('[ "$UID_NOW" != 0 ] || die "root cannot use WV_LAYOUT_TEST_PREFIX"');
+    const prefixBlock = text.slice(text.indexOf('if [ "${WV_LAYOUT_TEST_PREFIX+x}" = x ]; then'), text.indexOf('TEST_MODE=yes'));
+    expect(prefixBlock).toContain('root cannot use WV_LAYOUT_TEST_PREFIX');
+    expect(text.match(/WV_LAYOUT_TEST_LOCK_WAIT/g)!.length).toBe(3);   // the guard, the check, the use — nowhere else
+    expect(text).toContain('lock_deadline=$(( $(/bin/date +%s) + LOCK_WAIT ))');
+    expect(text).not.toMatch(/\+ *120 *\)\)/);
+  });
+
+  it.each(['1;x', '', '0', '08', '010', '121', '-1', ' 3'])('refuses the test lock wait %j', bad => {
+    const f = fixture();
+    try {
+      const r = f.run('3.0.0', { WV_LAYOUT_TEST_LOCK_WAIT: bad });
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toContain('bad test lock wait');
+      expect(existsSync(join(f.installed, 'current'))).toBe(false);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it('waits its full lock time for a live updater lock, then fails without removing it', () => {
     const f = fixture();
     try {
       const first = f.run();
@@ -221,14 +250,14 @@ describe.skipIf(!canRun)('round 1 non-root POSIX layouts', () => {
       const manifestPath = join(f.installed, 'state/manifest.json');
       const manifest = readFileSync(manifestPath, 'utf8');
       const started = Date.now();
-      const result = f.run('3.1.0');
+      const result = f.run('3.1.0', { WV_LAYOUT_TEST_LOCK_WAIT: '3' });
       const elapsed = Date.now() - started;
 
       expect(result.error).toBeUndefined();
       expect(result.status).toBe(1);
-      expect(result.stderr).toContain('updater lock held for 120 seconds');
-      expect(elapsed).toBeGreaterThanOrEqual(118_000);
-      expect(elapsed).toBeLessThan(140_000);
+      expect(result.stderr).toContain('updater lock held for 3 seconds');
+      expect(elapsed).toBeGreaterThanOrEqual(2_000);   // date +%s has whole-second steps
+      expect(elapsed).toBeLessThan(30_000);
       expect(readFileSync(lock, 'utf8')).toBe(contents);
       expect(readFileSync(manifestPath, 'utf8')).toBe(manifest);
       expect(readlinkSync(join(f.installed, 'current'))).toBe('versions/3.0.0');
@@ -237,7 +266,7 @@ describe.skipIf(!canRun)('round 1 non-root POSIX layouts', () => {
     } finally {
       f.cleanup();
     }
-  }, 150_000);
+  }, 60_000);
 });
 
 describe('Windows layout: no $null into a .NET string parameter', () => {

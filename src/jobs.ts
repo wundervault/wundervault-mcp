@@ -2,6 +2,7 @@
  * Owner-approved unattended jobs. Definitions and output belong in the helper's own storage,
  * never in an agent's home. Only sealed owner orders may call JobStore.apply.
  */
+import { type CheckSummary, type JobBackup, type LastGood, checkCopy, deliver, sealFile, validJobBackup } from './backup.js';
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -10,13 +11,14 @@ import { canonicalDestination, type ServerRunner } from './server-setup.js';
 
 export type JobState = 'active' | 'paused' | 'deleted';
 export type JobTrigger = 'schedule' | 'run-now' | 'catch-up';
-export type JobSchedule =
-  | { kind: 'daily'; time: string; tz: string }
-  | { kind: 'every'; hours: number; tz: string };
+// SPEC-s2: one schedule format for both job kinds, kept in schedule.ts.
+import { dueKind as scheduleDueKind, lastSlot, periodMs, validateSchedule, type JobSchedule } from './schedule.js';
+export { lastSlot, periodMs, validateSchedule, type JobSchedule };
 
 export interface JobDefinition {
   v: 1;
-  type: 'job-set';
+  /** job-set = an older job held by an agent's route; cjob-set = a computer job (SPEC-computer-jobs). */
+  type: 'job-set' | 'cjob-set';
   broker: string;
   order_id: string;
   issued_at: string;
@@ -31,10 +33,30 @@ export interface JobDefinition {
   timeout_s: number;
   /** The command's output is a FILE the helper keeps (a backup), not text. Absent = text job. */
   file?: JobFile;
+  /** Computer jobs only: what the owner approved, kept to rebuild and re-check the order. */
+  computer?: ComputerJobFields;
 }
 
-/** A file job: at most max_bytes per copy, the last `keep` copies kept. */
-export interface JobFile { max_bytes: number; keep: number }
+/** A computer job's own fields (site SPEC-computer-jobs §6). `reply_key` seals answers for the owner. */
+export interface ComputerJobFields {
+  recipe: 'fetch-file' | 'run-task' | 'export-file';
+  arg: string;
+  server_id: string;
+  host_key: string;
+  reply_key: string;
+  /** SPEC-stand-in-keys: keys the task uses through stand-ins. `value` never leaves this device. */
+  standins?: StandinRef[];
+}
+
+/** One approved key for a task: the profile it may be used with, and the value the owner sealed here. */
+export interface StandinRef { profile: string; entry_id: string; name: string; generation: number; value: string }
+
+/** Checks a definition: the sealed order on apply, the stored copy on every read. */
+export type JobValidator = (o: unknown, fingerprint: string, nowMs: number) =>
+  { ok: true; job: JobDefinition } | { ok: false; reason: string };
+
+/** A file job: at most max_bytes per copy, the last `keep` copies kept. `backup`: checked, sealed, delivered (SPEC-s4). */
+export interface JobFile { max_bytes: number; keep: number; backup?: JobBackup }
 /** Ceilings only: the agent asks for what the job needs and the owner approves it (owner 11-24). */
 export const FILE_MAX_BYTES = 1024 ** 4;          // 1 TiB
 export const JOB_MAX_TIMEOUT_S = 6 * 3600;        // 6 hours
@@ -61,10 +83,13 @@ export function diskSpace(dir: string): { free: number; total: number } {
 }
 
 export function validJobFile(v: unknown): JobFile | null {
-  if (!record(v) || !exact(v, ['max_bytes', 'keep'])) return null;
+  if (!record(v) || !(exact(v, ['max_bytes', 'keep']) || exact(v, ['max_bytes', 'keep', 'backup']))) return null;
   if (!Number.isInteger(v.max_bytes) || (v.max_bytes as number) < 1 || (v.max_bytes as number) > FILE_MAX_BYTES) return null;
   if (!Number.isInteger(v.keep) || (v.keep as number) < 1 || (v.keep as number) > FILE_MAX_KEEP) return null;
-  return { max_bytes: v.max_bytes as number, keep: v.keep as number };
+  if (!Object.hasOwn(v, 'backup')) return { max_bytes: v.max_bytes as number, keep: v.keep as number };
+  const backup = validJobBackup(v.backup);
+  if (!backup) return null;
+  return { max_bytes: v.max_bytes as number, keep: v.keep as number, backup };
 }
 
 export interface JobRun {
@@ -78,6 +103,8 @@ export interface JobRun {
   exit_code: number;
   bytes: number;
   trigger: JobTrigger;
+  /** Backup jobs (SPEC-s4): what happened to the copy. No names, no content. */
+  backup?: { checked: boolean; sealed: boolean; delivered: boolean };
 }
 
 export interface LocalJobRun extends JobRun {
@@ -88,6 +115,9 @@ export interface LocalJobRun extends JobRun {
   tail?: string;
   /** File jobs: SHA-256 of the kept copy (hex). Stays on this computer. */
   sha256?: string;
+  /** Backup jobs: the checks' summary (row counts stay here; the next run compares against them). */
+  checks?: CheckSummary;
+  delivered_name?: string;
 }
 
 export interface StoredJob {
@@ -123,8 +153,9 @@ export interface JobRoute extends JobClient {
   ops: ServerRunner;
   outputDir: string;
   authorize(job: JobDefinition): Promise<{ ok: true } | { ok: false; reason: string }>;
-  /** Seal a failed run's last lines for the owner (the account's vault key). Optional. */
-  sealForOwner?(aad: string, value: unknown): Promise<{ ciphertext: string; nonce: string }>;
+  /** Seal a failed run's last lines for the owner (the account's vault key, or a computer job's
+   *  reply key, which is why the job is passed). Optional. */
+  sealForOwner?(aad: string, value: unknown, job: StoredJob): Promise<{ ciphertext: string; nonce: string }>;
   recordRun(job: StoredJob, run: LocalJobRun): Promise<void>;
   /** A signed local line when the owner pauses, resumes or deletes a job (optional). */
   recordChange?(job: StoredJob, change: 'paused' | 'resumed' | 'deleted'): Promise<void>;
@@ -176,27 +207,20 @@ export function validateJobOrder(
       o.argv.reduce((n: number, v: string) => n + Buffer.byteLength(v, 'utf8'), 0) > 16 * 1024) {
     return { ok: false, reason: 'bad argv' };
   }
-  const schedule = o.schedule;
-  if (!record(schedule) ||
-      !(schedule.kind === 'daily' && exact(schedule, ['kind', 'time', 'tz']) &&
-        typeof schedule.time === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(schedule.time) ||
-        schedule.kind === 'every' && exact(schedule, ['kind', 'hours', 'tz']) &&
-        Number.isInteger(schedule.hours) && (schedule.hours as number) >= 1 && (schedule.hours as number) <= 24)) {
-    return { ok: false, reason: 'bad schedule' };
-  }
-  if (typeof schedule.tz !== 'string' || schedule.tz.length < 1 || schedule.tz.length > 64) {
-    return { ok: false, reason: 'bad timezone' };
-  }
-  try {
-    new Intl.DateTimeFormat('en-US', { timeZone: schedule.tz }).format(new Date(nowMs));
-  } catch {
-    return { ok: false, reason: 'bad timezone' };
-  }
+  const checkedSchedule = validateSchedule(o.schedule, nowMs);
+  if (!checkedSchedule.ok) return checkedSchedule;
+  const schedule = checkedSchedule.schedule;
   if (!Number.isInteger(o.timeout_s) || (o.timeout_s as number) < 10 || (o.timeout_s as number) > JOB_MAX_TIMEOUT_S) {
     return { ok: false, reason: 'bad timeout' };
   }
+  // SPEC-s2 check 11: a 15/30-minute job must finish before its next slot. (Older kinds are not
+  // re-checked here: jobs already saved must keep loading.)
+  if (schedule.kind === 'minutes' && (o.timeout_s as number) * 1000 >= periodMs(schedule)) {
+    return { ok: false, reason: 'timeout_s must be shorter than the time between runs' };
+  }
   const file = Object.hasOwn(o, 'file') ? validJobFile(o.file) : undefined;
-  if (file === null) return { ok: false, reason: 'bad file' };
+  // Agent jobs keep their 2.7 file block: checked and sealed backups are computer jobs only (SPEC-s4).
+  if (file === null || file?.backup) return { ok: false, reason: 'bad file' };
   return {
     ok: true,
     job: {
@@ -204,7 +228,7 @@ export function validateJobOrder(
       order_id: o.order_id as string, issued_at: o.issued_at as string, expires_at: o.expires_at as string,
       job_id: o.job_id as string, version: o.version as number, name: o.name,
       entry_id: o.entry_id as string, destination: destination.text, argv: [...o.argv] as string[],
-      schedule: { ...schedule } as JobSchedule, timeout_s: o.timeout_s as number,
+      schedule, timeout_s: o.timeout_s as number,
       ...(file ? { file } : {}),
     },
   };
@@ -238,10 +262,18 @@ function atomicJson(file: string, value: unknown): void {
   }
 }
 
-export class JobStore {
-  constructor(private file: string) {}
+/** Longest order life any validator accepts (computer jobs: 25 h) plus the 2-minute issue-time slack. */
+const TOMBSTONE_MS = 25 * 3_600_000 + 2 * 60_000;
 
-  private read(): { jobs: Record<string, StoredJob> } {
+export class JobStore {
+  constructor(private file: string, private validate: JobValidator = validateJobOrder) {}
+
+  /**
+   * `gone`: a removed job's last version, kept until its last order's expiry has passed, so a relay
+   * that saved an owner-signed order cannot bring a deleted job back by sending it again (review
+   * 2026-12-09, owner-key round 1). Pruned on every write after that time.
+   */
+  private read(): { jobs: Record<string, StoredJob>; gone?: Record<string, { version: number; until: string }> } {
     let value: unknown;
     try {
       value = JSON.parse(fs.readFileSync(this.file, 'utf8'));
@@ -249,7 +281,14 @@ export class JobStore {
       if ((e as NodeJS.ErrnoException).code === 'ENOENT') return { jobs: Object.create(null) };
       throw e;
     }
-    if (!record(value) || !exact(value, ['jobs']) || !record(value.jobs)) throw new Error('invalid job store');
+    if (!record(value) || !record(value.jobs) ||
+        !(exact(value, ['jobs']) || exact(value, ['jobs', 'gone']) && record(value.gone))) throw new Error('invalid job store');
+    const gone: Record<string, { version: number; until: string }> = Object.create(null);
+    for (const [id, g] of Object.entries(record(value.gone) ? value.gone : {})) {
+      if (!ID.test(id) || !record(g) || !exact(g, ['version', 'until']) || !Number.isInteger(g.version) ||
+          !Number.isFinite(isoMs(g.until))) throw new Error('invalid job store');
+      gone[id] = { version: g.version as number, until: g.until as string };
+    }
     const jobs: Record<string, StoredJob> = Object.create(null);
     for (const [id, raw] of Object.entries(value.jobs)) {
       if (!ID.test(id) || !record(raw) || !record(raw.def) ||
@@ -257,7 +296,7 @@ export class JobStore {
           !STATES.includes(raw.state as JobState) || !Number.isFinite(isoMs(raw.applied_at))) {
         throw new Error('invalid job store');
       }
-      const checked = validateJobOrder(raw.def, String(raw.def.broker), isoMs(raw.def.issued_at));
+      const checked = this.validate(raw.def, String(raw.def.broker), isoMs(raw.def.issued_at));
       if (!checked.ok || checked.job.job_id !== id) throw new Error('invalid job store');
       for (const key of ['last_run_at', 'last_scheduled', 'last_run_now_at']) {
         if (raw[key] !== undefined && !Number.isFinite(isoMs(raw[key]))) throw new Error('invalid job store');
@@ -266,7 +305,7 @@ export class JobStore {
           !raw.pending_runs.every(validRun))) throw new Error('invalid job store');
       jobs[id] = { ...raw, def: checked.job } as unknown as StoredJob;
     }
-    return { jobs };
+    return Object.keys(gone).length ? { jobs, gone } : { jobs };
   }
 
   entries(): [string, StoredJob][] { return Object.entries(this.read().jobs); }
@@ -274,12 +313,14 @@ export class JobStore {
 
   apply(def: JobDefinition, agentId: string, now: Date): { ok: true } | { ok: false; reason: string } {
     if (!ID.test(agentId) || !Number.isFinite(now.getTime())) return { ok: false, reason: 'malformed' };
-    const checked = validateJobOrder(def, def.broker, now.getTime());
+    const checked = this.validate(def, def.broker, now.getTime());
     if (!checked.ok) return checked;
     const all = this.read();
     const old = all.jobs[def.job_id];
     if (old && old.agent_id !== agentId) return { ok: false, reason: 'wrong agent' };
     if (old && old.def.version >= def.version) return { ok: false, reason: 'older version' };
+    const tomb = all.gone?.[def.job_id];
+    if (tomb && Date.parse(tomb.until) >= now.getTime() && tomb.version >= def.version) return { ok: false, reason: 'deleted' };
     all.jobs[def.job_id] = {
       def: checked.job, agent_id: agentId, state: old?.state ?? 'active', applied_at: now.toISOString(),
       ...(old?.last_run_at ? { last_run_at: old.last_run_at } : {}),
@@ -293,16 +334,26 @@ export class JobStore {
   setState(id: string, state: JobState): void {
     if (!STATES.includes(state)) throw new Error('invalid job state');
     const all = this.read();
-    if (!all.jobs[id]) return;
-    all.jobs[id]!.state = state;
+    const job = all.jobs[id];
+    if (!job) return;
+    // Resumed: runs that fell while paused are not made up (review s2 r2 B3); count from now.
+    if (job.state === 'paused' && state === 'active') job.applied_at = new Date().toISOString();
+    job.state = state;
     atomicJson(this.file, all);
   }
 
   remove(id: string): void {
     const all = this.read();
-    if (!all.jobs[id]) return;
+    const job = all.jobs[id];
+    if (!job) return;
     delete all.jobs[id];
-    atomicJson(this.file, all);
+    // Any order for this job, of ANY earlier version, expires before now + 2 min (issue-time slack) +
+    // the longest order life (computer jobs: 25 h): keep the record past that, not just past the latest
+    // version's expiry (review r2 F1: an earlier version may outlive the latest one).
+    const until = new Date(Math.max(isoMs(job.def.expires_at), Date.now() + TOMBSTONE_MS) + 3600_000).toISOString();
+    const gone = { ...(all.gone ?? {}), [id]: { version: job.def.version, until } };
+    for (const [k, g] of Object.entries(gone)) if (Date.parse(g.until) < Date.now()) delete gone[k];
+    atomicJson(this.file, { jobs: all.jobs, ...(Object.keys(gone).length ? { gone } : {}) });
   }
 
   recordStart(id: string, at: string, slot?: string, runNow = false): void {
@@ -342,7 +393,9 @@ function validRun(v: unknown): v is JobRun {
     Number.isSafeInteger(v.bytes) && (v.bytes as number) >= 0 &&
     ['schedule', 'run-now', 'catch-up'].includes(v.trigger as string) &&
     ((v.error_ciphertext === undefined && v.error_nonce === undefined) ||
-      (typeof v.error_ciphertext === 'string' && v.error_ciphertext.length <= 8192 && typeof v.error_nonce === 'string'));
+      (typeof v.error_ciphertext === 'string' && v.error_ciphertext.length <= 8192 && typeof v.error_nonce === 'string')) &&
+    (v.backup === undefined || (record(v.backup) && exact(v.backup, ['checked', 'sealed', 'delivered']) &&
+      Object.values(v.backup).every((x) => typeof x === 'boolean')));
 }
 
 /** Do not accidentally send the local error (or future local-only fields) to the site. */
@@ -351,6 +404,7 @@ function publicRun(run: JobRun): JobRun {
     run_id: run.run_id, started_at: run.started_at, finished_at: run.finished_at,
     ok: run.ok, exit_code: run.exit_code, bytes: run.bytes, trigger: run.trigger,
     ...(run.error_ciphertext && run.error_nonce ? { error_ciphertext: run.error_ciphertext, error_nonce: run.error_nonce } : {}),
+    ...(run.backup ? { backup: { checked: run.backup.checked === true, sealed: run.backup.sealed === true, delivered: run.backup.delivered === true } } : {}),
   };
 }
 
@@ -362,72 +416,8 @@ export function failureTail(stdout: string, stderr: string, error?: string): str
   return Buffer.from(lines, 'utf8').subarray(-4096).toString('utf8');
 }
 
-const formatters = new Map<string, Intl.DateTimeFormat>();
-
-function wallMs(ms: number, tz: string): number {
-  let formatter = formatters.get(tz);
-  if (!formatter) {
-    formatter = new Intl.DateTimeFormat('en-US', {
-      timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit',
-      hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
-    });
-    formatters.set(tz, formatter);
-  }
-  const parts: Record<string, number> = {};
-  for (const part of formatter.formatToParts(new Date(ms))) {
-    if (part.type !== 'literal') parts[part.type] = Number(part.value);
-  }
-  return Date.UTC(parts.year!, parts.month! - 1, parts.day!, parts.hour!, parts.minute!, parts.second!);
-}
-
-/** First occurrence of a wall minute, advancing through a DST gap to the next valid minute. */
-function wallSlot(target: number, tz: string): number | null {
-  const offsets = new Set<number>();
-  for (let hours = -48; hours <= 48; hours += 6) {
-    const sample = target + hours * 3_600_000;
-    offsets.add(wallMs(sample, tz) - sample);
-  }
-  for (let minutes = 0; minutes <= 24 * 60; minutes++) {
-    const wall = target + minutes * 60_000;
-    const matches: number[] = [];
-    for (const offset of offsets) {
-      const instant = wall - offset;
-      if (wallMs(instant, tz) === wall) matches.push(instant);
-    }
-    if (matches.length) return Math.min(...matches);
-  }
-  return null;
-}
-
-/**
- * Every-N-hours schedules need their persisted anchor, supplied as the third argument.
- * Slot zero is applied_at; dueKind deliberately excludes that initial slot.
- */
-export function lastSlot(now: Date, schedule: JobSchedule, appliedAt?: string | Date): Date | null {
-  const ms = now.getTime();
-  if (!Number.isFinite(ms)) return null;
-  if (schedule.kind === 'every') {
-    const anchor = appliedAt instanceof Date ? appliedAt.getTime() : isoMs(appliedAt);
-    if (!Number.isFinite(anchor) || ms < anchor) return null;
-    const period = schedule.hours * 3_600_000;
-    return new Date(anchor + Math.floor((ms - anchor) / period) * period);
-  }
-  const local = new Date(wallMs(ms, schedule.tz));
-  const [hours, minutes] = schedule.time.split(':').map(Number);
-  const target = Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate(), hours, minutes);
-  // Three preceding local dates also cover an entirely skipped calendar date.
-  for (let days = 0; days <= 3; days++) {
-    const slot = wallSlot(target - days * 86_400_000, schedule.tz);
-    if (slot !== null && slot <= ms) return new Date(slot);
-  }
-  return null;
-}
-
 export function dueKind(job: StoredJob, now: Date): 'schedule' | 'catch-up' | null {
-  if (job.state !== 'active') return null;
-  const slot = lastSlot(now, job.def.schedule, job.applied_at);
-  if (!slot || slot.getTime() <= Date.parse(job.applied_at) || job.last_scheduled === slot.toISOString()) return null;
-  return now.getTime() - slot.getTime() > 3_600_000 ? 'catch-up' : 'schedule';
+  return scheduleDueKind(job, now);
 }
 
 function privateDir(dir: string): void {
@@ -550,6 +540,12 @@ async function runFileJob(
     // any .part here now is dead.
     for (const name of fs.readdirSync(dir)) {
       if (/^[A-Za-z0-9_-]{22}\.part$/.test(name)) fs.unlinkSync(path.join(dir, name));
+      // Review r1 B1 (SPEC-s4): a crash mid-check or mid-seal left a plain copy or a temporary
+      // database; with sealing on, no plain copy may outlive its run.
+      // SPEC-s6: a "Test a copy" cut short left its opened file.
+      if (file.backup && (/^[A-Za-z0-9_-]{22}\.file$/.test(name) || /^[0-9a-f]{24}\.db\.tmp$/.test(name) || /^[0-9a-f]{24}\.test\.tmp$/.test(name))) {
+        fs.unlinkSync(path.join(dir, name));
+      }
     }
     if (!roomFor(0)) throw new Error('not enough disk space on the helper’s computer');
     fd = fs.openSync(part, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL |
@@ -596,7 +592,11 @@ async function runFileJob(
   };
   try {
     if (fd !== undefined) { if (run.ok) fs.fsyncSync(fd); fs.closeSync(fd); fd = undefined; }
-    if (run.ok) {
+    if (run.ok && file.backup) {
+      run.sha256 = hash.digest('hex');
+      fs.renameSync(part, path.join(dir, `${runId}.file`));
+      await keepBackup(run, def, file, dir, stderr, nowFn, roomFor);
+    } else if (run.ok) {
       run.sha256 = hash.digest('hex');
       fs.renameSync(part, path.join(dir, `${runId}.file`));
       atomicJson(path.join(dir, `${runId}.json`), run);
@@ -606,9 +606,12 @@ async function runFileJob(
   } catch (e) {
     run.ok = false;
     run.exit_code = -1;
-    run.error = `${run.error ? run.error + '; ' : ''}file not kept: ${(e instanceof Error ? e.message : String(e)).split(/\r?\n/)[0]!.slice(0, 200)}`;
+    // A backup check that failed is the run's reason, said as it is (SPEC-s4 check 4).
+    run.error = (e as { check?: boolean }).check ? (e as Error).message
+      : `${run.error ? run.error + '; ' : ''}file not kept: ${(e instanceof Error ? e.message : String(e)).split(/\r?\n/)[0]!.slice(0, 200)}`;
     delete run.sha256;
     try { fs.unlinkSync(path.join(dir, `${runId}.file`)); } catch { /* not there */ }
+    if (file.backup && !run.backup?.sealed) { try { fs.unlinkSync(path.join(dir, `${runId}.age`)); } catch { /* not there */ } }
   } finally {
     if (fd !== undefined) { try { fs.closeSync(fd); } catch { /* closed */ } }
     if (!run.ok) { try { fs.unlinkSync(part); } catch { /* never made, or already gone */ } }
@@ -616,6 +619,71 @@ async function runFileJob(
   // Stdout is the file: the owner's error details carry only stderr and the reason.
   if (!run.ok) run.tail = failureTail('', stderr, run.error);
   return run;
+}
+
+/** The newest copy that passed its checks (sealed, delivered or not), from this job's folder. */
+function lastGood(dir: string, except: string): LastGood | undefined {
+  let best: LastGood | undefined;
+  for (const name of fs.readdirSync(dir)) {
+    if (!/^[A-Za-z0-9_-]{22}\.json$/.test(name) || name === `${except}.json`) continue;
+    try {
+      const r = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')) as LocalJobRun;
+      if (!r.checks || typeof r.sha256 !== 'string' || !Number.isSafeInteger(r.bytes)) continue;
+      if (!best || r.finished_at > best.finished_at) {
+        best = { bytes: r.bytes, sha256: r.sha256, finished_at: r.finished_at, ...(r.checks.rows ? { rows: r.checks.rows } : {}) };
+      }
+    } catch { /* unreadable record: not a baseline */ }
+  }
+  return best;
+}
+
+/**
+ * SPEC-s4: the plain copy is checked, then sealed; only the sealed copy is kept. A failed check
+ * fails the run and removes the copy (earlier copies untouched). Delivery failing keeps the sealed
+ * copy and fails the run "kept, not delivered" (D4).
+ */
+async function keepBackup(run: LocalJobRun, def: JobDefinition, file: JobFile, dir: string, stderr: string,
+  nowFn: () => Date, room: (n: number) => boolean): Promise<void> {
+  const b = file.backup!;
+  const plain = path.join(dir, `${run.run_id}.file`);
+  const sealed = path.join(dir, `${run.run_id}.age`);
+  run.backup = { checked: false, sealed: false, delivered: false };
+  try {
+    const m = def.computer?.recipe === 'fetch-file' ? /^wv-job: file-mtime (\d{9,11})$/m.exec(stderr) : null;
+    // Review r1 B3: a collected file's age is required; an old dispatcher that doesn't send it fails the run.
+    if (def.computer?.recipe === 'fetch-file' && !m) {
+      throw Object.assign(new Error("the server didn't say how old the file is: update Wundervault on the server"), { check: true });
+    }
+    const ageDays = m ? (nowFn().getTime() / 1000 - Number(m[1])) / 86400 : undefined;
+    try {
+      run.checks = await checkCopy({ file: plain, bytes: run.bytes, sha256: run.sha256!, profile: b.profile,
+        last: lastGood(dir, run.run_id), ...(ageDays !== undefined ? { ageDays } : {}),
+        ...(b.stale_days ? { staleDays: b.stale_days } : {}), tmpDir: dir, room });
+    } catch (e) {
+      throw Object.assign(new Error((e instanceof Error ? e.message : String(e)).split('\n')[0]!.slice(0, 300)), { check: true });
+    }
+    run.backup.checked = true;
+    // Review r1 B2: room for the sealed copy (a little bigger than the plain one) before writing it.
+    if (!room(run.bytes + Math.ceil(run.bytes / 65536) * 16 + (1 << 20))) {
+      throw Object.assign(new Error('not enough disk space to seal the backup'), { check: true });
+    }
+    await sealFile(plain, sealed, b.recipient);
+    run.backup.sealed = true;
+  } finally {
+    try { fs.unlinkSync(plain); } catch { /* gone */ }
+  }
+  if (b.deliver_to) {
+    try {
+      run.delivered_name = deliver({ sealed, jobDir: dir, folder: b.deliver_to, jobName: def.name, keep: file.keep, now: nowFn(),
+        plainSha256: run.sha256!, bytes: run.bytes, profile: b.profile, kitKey: b.kit_key });
+      run.backup.delivered = true;
+    } catch (e) {
+      run.ok = false;
+      run.error = `kept, not delivered: ${(e instanceof Error ? e.message : String(e)).split('\n')[0]!.slice(0, 200)}`;
+    }
+  }
+  atomicJson(path.join(dir, `${run.run_id}.json`), run);
+  try { pruneOutput(dir, run.run_id, 'age', file.keep); } catch { /* the next run tries again */ }
 }
 
 const jobLock = (id: string) => `job:${id}`;
@@ -713,7 +781,7 @@ export async function runDue(args: {
           // The owner sees why it failed, in the vault only: the site carries bytes it can't read.
           if (!run.ok && run.tail && route.sealForOwner) {
             try {
-              const sealed = await route.sealForOwner(`wv-job-error-v1|${id}|${run.run_id}`, { v: 1, job_id: id, run_id: run.run_id, tail: run.tail });
+              const sealed = await route.sealForOwner(`wv-job-error-v1|${id}|${run.run_id}`, { v: 1, job_id: id, run_id: run.run_id, tail: run.tail }, job);
               run.error_ciphertext = sealed.ciphertext; run.error_nonce = sealed.nonce;
             } catch { /* the summary still goes, without details */ }
           }

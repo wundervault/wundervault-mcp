@@ -5,12 +5,14 @@
  *
  * Budget (test/tool-budget.test.ts): every tool listed ≤ 20 tools and ≤ 4,000 tokens (chars / 4).
  */
+import { SCHEDULE_SCHEMA } from './schedule.js';
+import { DEVICE_JOB_PROPOSAL_SCHEMA } from './device-job-request.js';
 
 /** Which Settings → Tools switch governs each listed tool (vault_help, vault_done, vault_entries_list: none). */
 export const SWITCH_OF: Record<string, string> = {
   vault_call: 'vault_call', vault_save_secret: 'vault_save_secret', vault_new_key: 'vault_new_key',
   vault_send_secret: 'vault_send_secret', vault_ssh_exec: 'vault_ssh_exec', vault_git: 'vault_git',
-  vault_job_request: 'vault_jobs', vault_jobs: 'vault_jobs', vault_job_run_now: 'vault_jobs',
+  vault_job_request: 'vault_jobs', vault_device_job_request: 'vault_jobs', vault_jobs: 'vault_jobs', vault_job_run_now: 'vault_jobs',
   vault_sign: 'vault_sign', vault_pay: 'vault_pay', vault_2fa_code: 'vault_2fa_code',
   vault_request_secret: 'vault_request_secret',
 };
@@ -19,7 +21,9 @@ export const SWITCH_OF: Record<string, string> = {
 export const NEEDS_KEY: Record<string, string[]> = {
   vault_call: ['BROKER_HTTP'], vault_new_key: ['BROKER_HTTP'], vault_send_secret: ['BROKER_HTTP'],
   vault_2fa_code: ['BROKER_HTTP'], vault_ssh_exec: ['BROKER_SSH_AGENT'], vault_git: ['BROKER_SSH_AGENT'],
-  vault_job_request: ['BROKER_SSH_AGENT'], vault_jobs: ['BROKER_SSH_AGENT'], vault_job_run_now: ['BROKER_SSH_AGENT'],
+  vault_job_request: ['BROKER_SSH_AGENT'], vault_jobs: ['BROKER_SSH_AGENT'],
+  // SPEC-d19: same as vault_jobs, which lists the devices it names.
+  vault_device_job_request: ['BROKER_SSH_AGENT'], vault_job_run_now: ['BROKER_SSH_AGENT'],
   vault_pay: ['BROKER_WALLET'], vault_sign: ['BROKER_SIGN'],
 };
 
@@ -91,16 +95,7 @@ export const TOOL_DEFS = [
         entry_id: S,
         destination: { type: 'string', description: 'user@host[:port]' },
         argv: { type: 'array', minItems: 1, maxItems: 64, items: { type: 'string', minLength: 1, maxLength: 4096 } },
-        schedule: {
-          oneOf: [
-            { type: 'object', additionalProperties: false, properties: {
-              kind: { type: 'string', enum: ['daily'] }, time: { type: 'string', pattern: '^([01][0-9]|2[0-3]):[0-5][0-9]$' },
-              tz: { type: 'string', minLength: 1, maxLength: 64 } }, required: ['kind', 'time', 'tz'] },
-            { type: 'object', additionalProperties: false, properties: {
-              kind: { type: 'string', enum: ['every'] }, hours: { type: 'integer', minimum: 1, maximum: 24 },
-              tz: { type: 'string', minLength: 1, maxLength: 64 } }, required: ['kind', 'hours', 'tz'] },
-          ],
-        },
+        schedule: SCHEDULE_SCHEMA,
         timeout_s: { type: 'integer', minimum: 10, maximum: 21600, default: 300 },
         grace_minutes: { type: 'integer', minimum: 5, maximum: 1440, default: 30 },
         why: { type: 'string', minLength: 1, maxLength: 300 },
@@ -114,8 +109,14 @@ export const TOOL_DEFS = [
     },
   },
   {
+    name: 'vault_device_job_request',
+    description: 'Propose a job for one of the owner\'s devices; nothing runs until the owner approves it with their passkey. '
+      + 'run_on names this device, one of your SSH keys + its destination as vault_entries_list shows it, or a device from vault_jobs\' devices list.',
+    inputSchema: DEVICE_JOB_PROPOSAL_SCHEMA,
+  },
+  {
     name: 'vault_jobs',
-    description: 'Your jobs: name, schedule, state and last run. With request_id: a job request\'s state and its job id once approved.',
+    description: 'Your jobs: name, schedule, state and last run; also lists the owner\'s devices. With request_id: a job request\'s state and its job id once approved, not device job results.',
     inputSchema: { type: 'object', additionalProperties: false, properties: { request_id: S, job_id: S } },
   },
   {

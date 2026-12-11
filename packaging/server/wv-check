@@ -14,6 +14,11 @@
 set -eu
 umask 077
 STATE=/var/lib/wundervault
+# That folder is ALSO where the helper app keeps its state when it runs as its own account
+# (install-daemon.sh makes it 0700 wundervault). Server state is trusted there only while root owns
+# it; otherwise it lives in its own folder, so a step here never takes the helper's folder from it
+# and never reads a file the helper's account could have written (SPEC-d18).
+if [ -L "$STATE" ] || { [ -e "$STATE" ] && [ "$(stat -c %u -- "$STATE")" != 0 ]; }; then STATE=/var/lib/wundervault-server; fi
 LIB=/usr/local/lib/wundervault
 
 fp() { sha256sum | cut -c1-16; }
