@@ -28,7 +28,7 @@ import { VERSION } from './version.js';
 const UA = `WunderVault-Agent-Daemon/${VERSION}`;
 const TIMEOUT = 20_000;
 /** 2.12.1: how long --trust-vault keeps offering "press Enter to look again" (the vault's code lasts 10 minutes). */
-const OFFER_WAIT_MS = 15 * 60_000;
+const OFFER_WAIT_MS = 10 * 60_000;
 const MAX_RESPONSE_BYTES = 256 * 1024;
 
 export function pairedMarkerPath(): string {
@@ -443,8 +443,10 @@ export async function trustVault(opts: {
   const startedAt = (opts.now ?? Date.now)();
   for (let again = false; ; again = true) {
     if (opts.ready && !(await opts.ready(identity.fingerprint, again))) throw new Error('Stopped. Nothing was changed.');
+    // Past 10 minutes no fetch: the code any compare made has run out (review r1 F8).
+    if (again && (opts.now ?? Date.now)() - startedAt > OFFER_WAIT_MS) break;
     offer = (await fetchOffer(url)) ?? '';
-    if (offer || !opts.ready || (opts.now ?? Date.now)() - startedAt > OFFER_WAIT_MS) break;
+    if (offer || !opts.ready) break;
   }
   if (!offer || !Buffer.from(offer.slice(0, 8), 'base64').subarray(0, 4).equals(Buffer.from('WVB2'))) {
     throw new Error('Your vault has no code waiting for this device. In Devices, open this device, press '

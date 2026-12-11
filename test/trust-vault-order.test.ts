@@ -35,6 +35,17 @@ describe('--trust-vault order', () => {
     expect(fetches).toBe(2);
   });
 
+  it('stops looking after 10 minutes, without another fetch', async () => {
+    let t = 0, fetches = 0;
+    await expect(trustVault({
+      now: () => t,
+      ready: async () => { t += 6 * 60_000; return true; },
+      fetchOffer: async () => { fetches++; return null; },
+      askCode: async () => '',
+    })).rejects.toThrow(/no code waiting/);
+    expect(fetches).toBe(1);   // minute 6: fetched; minute 12: past 10, no fetch
+  });
+
   it('without a ready step (old callers) fetches once and says no code is waiting', async () => {
     await expect(trustVault({ fetchOffer: async () => null, askCode: async () => '' }))
       .rejects.toThrow(/no code waiting/);
