@@ -24,8 +24,10 @@ Idea: crypto-shredding. Every backup copy is useless without its backup key, so 
   through the admin key's helper, as Allow jobs does). Site, in the same request: files them, marks every job of
   that computer deleted, and revokes the device (as Unpair).
 - Helper on `cjob-wipe` (owner signature checked, for this computer, not expired): deletes every computer job
-  from its store, the computer-job output folder (sealed copies, run records), and its jobs key file; answers a
-  sealed reply listing what it deleted ("3 jobs, 14 sealed copies, the jobs key"); state `done`.
+  from its store, the computer-job output folder (sealed copies, run records), and its jobs key file; answers
+  with its state `done` and a plain line of counts ("Wiped: 3 jobs, 14 saved copies, the jobs key") — counts only,
+  like the copy test's answer, so no sealed reply (decided in review r1). It never deletes while a job is still
+  running: the order stays open and is tried again. A computer already wiped answers "Wiped: nothing was left".
 - A revoked device may still sign in for ONE purpose: fetch and answer its own open `cjob-wipe` order (nothing
   else). Offline / stolen computer: servers and vault sides happen at once; the device row shows
   "Not wiped yet: BB80 hasn't been online since" and the order waits 90 days.
@@ -56,3 +58,10 @@ can't be promised (unlocked data copied by hand outside the vault). Word limit k
 6. Retire: new job version sealed to a new recipient + kit key; old key entry deleted; a copy made before opens
    with the old key text only, a copy made after opens with the new one only (real age); tested_at cleared.
 7. Unpair behaves exactly as before.
+
+## Decided during review (r1, 12-10)
+- One passkey for everything (owner 12-10): the vault opens each server's 5-minute admin access itself.
+- A server whose admin key only the removed device holds is left to the owner by hand (named on the card).
+- Servers a helper is letting the device into right now count as trusting it (a stop is filed for them).
+- Retire refuses a key another job also uses ("change it to its own key first").
+- "Locked with a retired key" counts copies made before the device took the new-key version.

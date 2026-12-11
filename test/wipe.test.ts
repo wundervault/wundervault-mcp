@@ -105,3 +105,34 @@ describe('Remove everything from this computer (SPEC-s8a check 3)', () => {
     expect(openWipeOrder(seal(wipe()), FP, Date.now(), opener, null).ok).toBe(false);
   });
 });
+
+describe('a wipe never deletes under a running job (review s8a r1 F2)', () => {
+  it('waits, stays open, then wipes and counts the jobs from both tries', async () => {
+    const w = world();
+    const running = new Set<string>(['job:job_aaaaaaaa']);
+    const f = client([{ id: 'order_wipe_123456', kind: 'cjob-wipe', ciphertext: seal(wipe()) }]);
+    const handled = new Set<string>();
+    const go = async () => {
+      await handleComputerOrders({ client: f.c, store: w.store, fingerprint: FP, open: opener, now, handled, log: () => {},
+        ownerKey: () => OWNER_KEYS.pub, outputDir: w.out, running, root: w.root, wipeWaitMs: 50 });
+      for (let i = 0; i < 100 && running.has('wipe-order:order_wipe_123456'); i++) await new Promise((r) => setTimeout(r, 20));
+      await new Promise((r) => setTimeout(r, 20));
+    };
+    await go();
+    expect(f.states.at(-1)).toEqual(['order_wipe_123456', 'working', 'waiting for a running job to stop']);
+    expect(handled.has('order_wipe_123456')).toBe(false);
+    expect(fs.existsSync(path.join(w.out, 'job_aaaaaaaa', 'a.age'))).toBe(true);
+    expect(fs.existsSync(jobsCaPath(w.root))).toBe(true);
+    running.delete('job:job_aaaaaaaa');
+    await go();
+    expect(f.states.at(-1)).toEqual(['order_wipe_123456', 'done', 'Wiped: 2 jobs, 2 saved copies, the jobs key']);
+    expect(fs.existsSync(w.out)).toBe(false);
+  });
+
+  it('a second try on an already-wiped computer says so instead of "0 jobs"', async () => {
+    const w = world();
+    await run(w, seal(wipe()));
+    const states = await run(w, seal(wipe()));
+    expect(states.at(-1)).toEqual(['order_wipe_123456', 'done', 'Wiped: nothing was left on this computer']);
+  });
+});

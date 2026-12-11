@@ -478,7 +478,10 @@ export function openWipeOrder(ciphertext: string, fingerprint: string, nowMs: nu
   return { ok: true, order_id: o.order_id };
 }
 
-export interface WipeResult { jobs: number; copies: number; jobs_key: boolean }
+/** Per open wipe order: jobs already taken off on a try that then waited for a running job. */
+const wipeJobsSoFar = new Map<string, number>();
+
+export interface WipeResult { jobs: number; copies: number; jobs_key: boolean; busy?: boolean; nothing?: boolean }
 
 /**
  * Deletes every computer job, the computer-job output folder (sealed copies, run records) and the
@@ -492,6 +495,9 @@ export async function wipeComputer(d: { store: JobStore; outputDir: string; root
   const sleep = d.sleep ?? ((ms: number) => new Promise<void>((r) => { const t = setTimeout(r, ms); t.unref?.(); }));
   const until = Date.now() + (d.waitMs ?? 10 * 60_000);
   while (ids.some((id) => d.running.has(`job:${id}`)) && Date.now() < until) await sleep(1000);
+  // Review s8a r1 F2: never delete under a job that is still running; the order stays open and is tried again.
+  if (ids.some((id) => d.running.has(`job:${id}`))) return { jobs: ids.length, copies: 0, jobs_key: false, busy: true };
+  const hadOutput = fs.existsSync(d.outputDir);
   let copies = 0;
   try {
     for (const job of fs.readdirSync(d.outputDir)) {
@@ -502,10 +508,11 @@ export async function wipeComputer(d: { store: JobStore; outputDir: string; root
   const key = jobsCaPath(d.root);
   const hadKey = fs.existsSync(key);
   fs.rmSync(key, { force: true });
-  return { jobs: ids.length, copies, jobs_key: hadKey };
+  return { jobs: ids.length, copies, jobs_key: hadKey, nothing: !ids.length && !hadOutput && !hadKey };
 }
 
 export function wipeWords(r: WipeResult): string {
+  if (r.nothing) return 'Wiped: nothing was left on this computer';
   const parts = [`${r.jobs} job${r.jobs === 1 ? '' : 's'}`, `${r.copies} saved cop${r.copies === 1 ? 'y' : 'ies'}`];
   if (r.jobs_key) parts.push('the jobs key');
   return `Wiped: ${parts.join(', ')}`;
@@ -678,6 +685,8 @@ export async function handleComputerOrders(d: {
   outputDir?: string; running?: Set<string>;
   /** SPEC-s8a: the helper's state folder (where the jobs key lives), for "Remove everything". */
   root?: string;
+  /** Tests: how long a wipe waits for a running job (default 10 minutes). */
+  wipeWaitMs?: number;
   space?: (dir: string) => { free: number; total: number };
 }): Promise<void> {
   const { orders } = await d.client.getOrders();
@@ -697,8 +706,19 @@ export async function handleComputerOrders(d: {
       void (async () => {
         let ok = false; let words = 'not wiped: the helper app stopped';
         try {
-          const r = await wipeComputer({ store: dd.store, outputDir: dd.outputDir, root: dd.root, running: dd.running });
-          ok = true; words = wipeWords(r);
+          const r = await wipeComputer({ store: dd.store, outputDir: dd.outputDir, root: dd.root, running: dd.running,
+            waitMs: dd.wipeWaitMs });
+          // Jobs taken off on an earlier try (a job was still running then) still count.
+          const before = wipeJobsSoFar.get(o.id) ?? 0;
+          if (r.busy) {
+            wipeJobsSoFar.set(o.id, before + r.jobs);
+            try { await dd.client.postState(o.id, 'working', 'waiting for a running job to stop'); } catch { /* next check */ }
+            dd.running.delete(busy);
+            return;   // not handled: offered again at the next check
+          }
+          wipeJobsSoFar.delete(o.id);
+          const all = { ...r, jobs: r.jobs + before, nothing: r.nothing && before === 0 };
+          ok = true; words = wipeWords(all);
           dd.log(words);
         } catch (e) { words = `not wiped: ${(e as Error).message?.split('\n')[0]?.slice(0, 120)}`; }
         try { await dd.client.postState(o.id, ok ? 'done' : 'failed', words.slice(0, 200)); dd.handled.add(o.id); } catch { /* next check: wiping again is harmless */ }
