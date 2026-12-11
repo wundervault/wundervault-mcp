@@ -9,6 +9,12 @@ import { VERSION } from './version.js';
 const TIMEOUT = 30_000;
 
 /** How long a tool call waits for the owner to answer an approval. */
+/** Plan I: the admin window that ended last for this agent and key, as the site recorded it. */
+export interface AdminWindow {
+  id: string; opened_at: string | null; ended_at: string; allowed_minutes: number | null;
+  used_minutes: number | null; ended_how: string; words: string;
+}
+
 export const APPROVAL_WAIT_MS = 90_000;
 /**
  * SPEC-agent-asks-release Part D: an admin-key call is HELD until the owner opens admin access
@@ -400,6 +406,27 @@ export class AgentVaultAPI {
     return { entries: result.entries };
   }
 
+  /**
+   * The heartbeat (plan A3, 2026-12-08): which KINDS of key this agent holds, no names, and not
+   * written to the owner's Activity. An older site (404) has no such question, so the listing
+   * answers it instead, as before; any other failure is a failure, never the logged listing.
+   */
+  async entryKinds(): Promise<{ kinds: string[]; vault_locked: boolean }> {
+    try {
+      const r = await this.fetchJson<{ kinds?: unknown; vault_locked?: unknown }>('/agent/vault/kinds');
+      if (!r || !Array.isArray(r.kinds)) throw new Error('the kinds answer was not a list');
+      return { kinds: r.kinds.map((k) => String(k ?? '')), vault_locked: r.vault_locked === true };
+    } catch (e) {
+      if ((e as { status?: number }).status !== 404) throw e;
+    }
+    const list = await this.listSecrets();
+    const entries = list.entries ?? [];
+    return {
+      kinds: [...new Set(entries.map((x) => String(x.entry_mode ?? '')))],
+      vault_locked: entries.some((x) => (x as { vault_locked?: unknown }).vault_locked === true),
+    };
+  }
+
   private async resolveSecret(resp: SecretResponse, id: string, withValue = true): Promise<SecretResponse> {
     // withValue=false here means the META view (full setup, no value): see getSecretMeta.
     if (!this.pins) return resp;
@@ -424,8 +451,9 @@ export class AgentVaultAPI {
   }
 
   /** Is this agent's admin access to one key still on? Never returns a value. */
-  async adminAccessStatus(id: string): Promise<{ admin: boolean; open: boolean; until: string | null }> {
-    return await this.fetchJson(`/agent/vault/admin-access/${id}`);
+  async adminAccessStatus(id: string, withLast = false): Promise<{ admin: boolean; open: boolean; until: string | null; paused?: boolean; last_window?: AdminWindow }> {
+    // `last` (plan I) only when asked: the 3-second session poll stays the cheap question.
+    return await this.fetchJson(`/agent/vault/admin-access/${id}`, withLast ? { last: '1' } : undefined);
   }
 
   async getSecretMeta(id: string): Promise<SecretResponse> {

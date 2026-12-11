@@ -171,6 +171,47 @@ describe('broker update polling', () => {
     expect(postState).toHaveBeenLastCalledWith('new-server-id', 'refused', 'replay');
   });
 
+  // SPEC-batch2b C8: Update now in the helper's own log.
+  it('logs one update line when an order is handed over, and none for a relay after restart', async () => {
+    const recordUpdate = vi.fn();
+    d.recordUpdate = recordUpdate;
+    await pollOnce(d);
+    await pollOnce(d);
+    expect(recordUpdate).toHaveBeenCalledTimes(1);
+    expect(recordUpdate).toHaveBeenCalledWith('agent-a', { outcome: 'sent', version: '2.2.0', order: 'server-id' });
+    const restarted: BrokerUpdateDeps = { ...d, client: { getOrders: vi.fn().mockResolvedValue({ orders: [] }), postState } };
+    await writeFile(d.statusPath, JSON.stringify({ order_id: 'server-id', state: 'installed', detail: '' }));
+    await pollOnce(restarted);
+    expect(recordUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it('logs a refused order once, even when its refusal could not be posted', async () => {
+    const recordUpdate = vi.fn();
+    d.recordUpdate = recordUpdate;
+    orders = [{ id: 'other', agent_id: 'agent-a', ...seal(plaintext({ broker: 'broker-b' })) }];
+    postState.mockRejectedValue(new Error('down'));
+    await pollOnce(d);
+    await pollOnce(d);
+    expect(recordUpdate).toHaveBeenCalledTimes(1);
+    expect(recordUpdate).toHaveBeenCalledWith('agent-a', { outcome: 'refused', order: 'other', reason: 'wrong broker' });
+  });
+
+  it('logs a replay as refused', async () => {
+    const recordUpdate = vi.fn();
+    d.recordUpdate = recordUpdate;
+    await pollOnce(d);
+    orders = [{ id: 'new-server-id', agent_id: 'agent-a', ...seal() }];
+    await pollOnce(d);
+    expect(recordUpdate).toHaveBeenLastCalledWith('agent-a', { outcome: 'refused', order: 'new-server-i', reason: 'replay' });
+  });
+
+  it('a log writer that throws does not stop the order', async () => {
+    d.recordUpdate = () => { throw new Error('disk full'); };
+    await pollOnce(d);
+    expect(await readFile(d.requestPath, 'utf8')).toBe('{"version":"2.2.0","order_id":"server-id"}');
+    expect(postState).toHaveBeenCalledWith('server-id', 'received', '');
+  });
+
   it('does not create a missing spool', async () => {
     await unlink(d.requestPath);
     await pollOnce(d);

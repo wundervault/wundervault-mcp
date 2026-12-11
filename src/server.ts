@@ -59,6 +59,8 @@ export { DIRECTIVE } from './directive.js';
 // involved.
 const MOCK_MODE = process.env.WUNDERVAULT_MOCK === '1' || process.env.WUNDERVAULT_MOCK === 'true';
 const MOCK_NOTE = '\n\n[DEMO MODE — WUNDERVAULT_MOCK is set; no real vault was contacted and no real secret was used.]';
+/** Plan A3: the idle agent's background check (kinds of key held, not logged by the site). */
+export const HEARTBEAT_MS = 300_000;
 
 /** An admin session's command may run only until its admin access ends (site SPEC-admin-access D7). */
 export function adminTimeoutMs(opened: Record<string, unknown>, timeoutMs: number): number {
@@ -214,10 +216,15 @@ export function createServer(args: { url?: string; secretRequests?: SecretReques
     try {
       const b = brokerClient();
       const within = <T,>(p: Promise<T>) => Promise.race([p, new Promise<never>((_, no) => setTimeout(() => no(new Error('slow')), 3000).unref?.())]);
-      const [t, e] = await Promise.all([within(b.send('tools_state')), within(b.send('list_entries'))]);
+      // Plan A3: the kinds of key held, not the listing — the listing is the owner's "Listed its
+      // secrets" row, and this runs with nobody asking. A locked vault answers no kinds: unknown,
+      // so the tools are listed by the switches alone (a lock must not hide them).
+      const [t, e] = await Promise.all([within(b.send('tools_state')), within(b.send('entry_kinds'))]);
       state = {
         switches: t && !t.error && t.tools && typeof t.tools === 'object' ? t.tools as Record<string, boolean> : state.switches,
-        modes: e && !e.error && Array.isArray(e.entries) ? (e.entries as VaultEntry[]).map((x) => String(x.entry_mode ?? '')) : state.modes,
+        modes: e && !e.error && Array.isArray(e.kinds)
+          ? (e.vault_locked === true ? null : (e.kinds as unknown[]).map((x) => String(x ?? '')))
+          : state.modes,
       };
     } catch { /* keep what we knew; the broker refuses anything switched off anyway */ }
     listing = { at: Date.now(), state };
@@ -231,9 +238,10 @@ export function createServer(args: { url?: string; secretRequests?: SecretReques
     if (now !== listed) { listed = now; await server.sendToolListChanged().catch(() => {}); }
   };
 
-  // An agent that is connected but idle still hears when its list changes (review r1 F3).
+  // An agent that is connected but idle still hears when its list changes (review r1 F3). Every
+  // 5 minutes (plan A3): the site counts an agent active if seen in the last 10, so not 10.
   if (!MOCK_MODE) {
-    const watch = setInterval(() => { void noticeChanges(true).catch(() => {}); }, 60_000);
+    const watch = setInterval(() => { void noticeChanges(true).catch(() => {}); }, HEARTBEAT_MS);
     watch.unref?.();
     server.onclose = () => clearInterval(watch);
   }

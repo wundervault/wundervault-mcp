@@ -59,7 +59,10 @@ export function activityCheckPath(): string {
   return path.join(path.dirname(activityLogPath()), 'activity-check.json');
 }
 
-export type ActivityKind = 'call' | 'ssh' | 'git' | 'ssh_closed' | 'pay' | 'sign' | '2fa' | 'save' | 'pruned' | 'gap';
+export type ActivityKind = 'call' | 'ssh' | 'git' | 'ssh_closed' | 'pay' | 'sign' | '2fa' | 'save' | 'pruned' | 'gap'
+  // Plan H (2026-12-08): what a change check found, Accept / Remove, an agent's done, Update now,
+  // pairing and agent accounts on this computer; plan I: one line per admin window that ended.
+  | 'server' | 'done' | 'update' | 'pairing' | 'admin_window';
 export type Approval = 'none' | 'asked' | 'approved' | 'not_approved';
 
 /** What the broker reports about one use. */

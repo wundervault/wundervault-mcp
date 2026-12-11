@@ -78,6 +78,7 @@ import { verifyOperationDefinition, validateArguments } from './opdef.js';
 import { recordDestination, newDestinationNotice, emitToStderr } from './network-store.js';
 import { runtimeDir, systemRoot } from './paths.js';
 import type { VaultEntry } from './types.js';
+import type { AdminWindow } from './api-client.js';
 import { BEARER, bindingFromExecConfig, looksLikePrivateKey, secretForms, validateAgentHeaders, pathBindingProblem } from './delivery.js';
 import { checkAgentHeaders, oauth1FromParts, readValue, scrub as scrubParts, secretFormsAll, validateBindingV2, type BindingV2, type Shape } from './parts.js';
 import { SetupPins, sealT2Detail, t2MatchMac, t2OriginMac, newRequestId, sealIncoming, incomingNameMac } from './setup-seal.js';
@@ -151,7 +152,7 @@ export class BrokerOps {
   /** BUILD 2: this machine's payment record, policy versions and used approvals. */
   private state: SigningState;
   private readonly keyscan: (t: NonNullable<ReturnType<typeof normalizeSshTarget>>) => Promise<string | null>;
-  private ssh = new Map<string, { handle: AgentHandle; timer: NodeJS.Timeout; entryId: string; key?: string; host: string; reason: string; tier: string; adminPoll?: NodeJS.Timeout; adminUntil?: string; endedBy?: string; endRemote?: () => Promise<number> }>();
+  private ssh = new Map<string, { handle: AgentHandle; timer: NodeJS.Timeout; entryId: string; key?: string; host: string; reason: string; tier: string; adminPoll?: NodeJS.Timeout; adminUntil?: string; openedAt?: number; endedBy?: string; endRemote?: () => Promise<number> }>();
 
   /**
    * A server's identity, scanned at most once per two minutes per address. Each scan is a
@@ -228,6 +229,47 @@ export class BrokerOps {
       ...(r.detail ? { detail: r.detail.slice(0, 160) } : {}),
       extra: { job_change: r.change, version: r.version },
     });
+  }
+
+  /**
+   * Plan H: what a change check found, one line per result the helper sends to the site. `lines`
+   * are the report's NEW/GONE lines; `failed` = the check could not run (third try).
+   */
+  recordChangeCheck(r: { entryId: string; destination: string; lines: string[] } | { entryId: string; destination: string; failed: string }): void {
+    if ('failed' in r) {
+      this.record({ kind: 'server', outcome: 'failed', agent: this.agentName, entry_id: r.entryId,
+        address: `ssh://${r.destination}`, reason: 'change check', detail: r.failed.slice(0, 160) });
+      return;
+    }
+    const f = changeFields(r.lines);
+    this.record({ kind: 'server', outcome: Number(f.new) + Number(f.gone) > 0 ? 'changed' : 'unchanged', agent: this.agentName,
+      entry_id: r.entryId, address: `ssh://${r.destination}`, reason: 'change check', extra: f });
+  }
+
+  /**
+   * Plan H: Accept or Remove, from the owner's page. Accept names the changes it made normal: the
+   * last change check THIS helper ran for that admin key (kept in memory), or says it does not know.
+   */
+  recordServerOrder(r: { entryId: string; destination: string; ok: boolean } & (
+    { type: 'accept'; lastCheck: { at: string; lines: string[]; acceptedAt?: string } | null } | { type: 'remove-key'; user: string; fp: string })): void {
+    // Accept makes the server AS IT IS NOW normal (wv-check baseline), not a list: the line names what
+    // this helper's last check had found, and says when that check ran.
+    const extra: Record<string, string | number | boolean> = r.type === 'remove-key'
+      ? { user: r.user, fp: r.fp }
+      : r.lastCheck?.acceptedAt
+        ? { changes: 'no check since the last Accept', accepted_at: r.lastCheck.acceptedAt }
+        : r.lastCheck
+          ? { ...changeFields(r.lastCheck.lines), checked_at: r.lastCheck.at }
+          : { changes: 'not known (the helper restarted since the check)' };
+    this.record({ kind: 'server', outcome: r.ok ? 'sent' : 'failed', agent: this.agentName, entry_id: r.entryId,
+      address: `ssh://${r.destination}`, reason: r.type === 'accept' ? 'accept' : 'remove key', extra });
+  }
+
+  /** Plan H: Update now, handed to the updater (before it replaces this process) or refused. */
+  recordUpdate(r: { outcome: 'sent' | 'refused'; version?: string; order?: string; reason?: string }): void {
+    this.record({ kind: 'update', outcome: r.outcome, agent: this.agentName, reason: 'update now',
+      ...(r.reason ? { detail: r.reason.slice(0, 160) } : {}),
+      extra: { ...(r.version ? { version: r.version } : {}), ...(r.order ? { order: r.order } : {}) } });
   }
 
   /** This agent's route to the server's copy of the log's chain. */
@@ -401,16 +443,32 @@ export class BrokerOps {
     return { entries: data.entries ?? [] };
   }
 
+  /** The heartbeat's question (plan A3): kinds of key held, no names; not in the owner's Activity. */
+  async entryKinds(): Promise<{ kinds: string[]; vault_locked: boolean } | OpError> {
+    try {
+      return await this.api.entryKinds();
+    } catch (e) {
+      return err((e as Error).message, (e as { code?: string }).code);
+    }
+  }
+
   async done(): Promise<{ ended: number; setting: 'end' | 'keep'; ssh_closed?: number } | OpError> {
     try {
       const r = await this.api.agentDone();
-      if (r.setting !== 'end') return r;
+      if (r.setting !== 'end') {
+        this.record({ kind: 'done', outcome: 'sent', agent: this.agentName, extra: { ended: r.ended, setting: r.setting, ssh_closed: 0 } });
+        return r;
+      }
       // D6: "end" also closes this agent's signing sessions here, not only its approvals on
       // the server. "keep" leaves both running.
       let closed = 0;
       for (const id of [...this.ssh.keys()]) { if (this.closeSsh(id, 'done').closed) closed++; }
+      this.record({ kind: 'done', outcome: 'sent', agent: this.agentName,
+        extra: { ended: r.ended, setting: r.setting, ssh_closed: closed } });
       return { ...r, ssh_closed: closed };
     } catch (e) {
+      this.record({ kind: 'done', outcome: 'error', agent: this.agentName,
+        detail: 'the vault did not answer, so nothing was ended there' });
       return err((e as Error).message, (e as { code?: string }).code);
     }
   }
@@ -2288,7 +2346,7 @@ export class BrokerOps {
     }
     this.ssh.set(sessionId, {
       handle, timer, entryId, key: s.name, host: auditedHost, reason: purpose, tier: String(s.access_tier ?? '1'),
-      ...(adminPoll ? { adminPoll, adminUntil: new Date(adminUntilMs!).toISOString() } : {}),
+      ...(adminPoll ? { adminPoll, adminUntil: new Date(adminUntilMs!).toISOString(), openedAt: Date.now() } : {}),
       ...(endRemote ? { endRemote } : {}),
     });
     // Pairs this line with its close. A hash, not the id: the id names the signing socket's
@@ -2407,8 +2465,121 @@ export class BrokerOps {
       key: rec.key, address: `ssh://${rec.host}`, reason: rec.reason, tier: rec.tier,
       extra: { signs, session: sessionRef(sessionId), ...(endedBy ? { ended_by: endedBy } : {}) },
     });
+    if (rec.adminUntil) this.afterAdminSession(rec, endedBy);
     return { closed: true, signs };
   }
+
+  // ── Plan I: one line per admin window, the same words the owner's Activity got ──────────────
+  /** Delays before each ask for the ended window (the site sweeps a run-out window when asked). */
+  static WINDOW_ASK_MS = [0, 5_000, 30_000, 120_000];
+  /** A session closed before its window ended keeps watching that key this often, this long. */
+  static WINDOW_WATCH_MS = 30_000;
+  static WINDOW_WATCH_FOR_MS = 61 * 60_000;
+  private windowLogged = new Set<string>();
+  private windowWatch = new Map<string, NodeJS.Timeout>();
+
+  private afterAdminSession(rec: { entryId: string; key?: string; host: string; openedAt?: number }, _endedBy?: string): void {
+    // However the session ended (End now, done, its own time limit, the agent closing it, the vault
+    // not answering), ask: the answer says whether the window ended or is still running.
+    void this.logEndedWindow(rec, rec.openedAt ?? Date.now());
+  }
+
+  /** The helper and the vault keep their own clocks: a window that ended this much "before" the session still counts. */
+  static WINDOW_SKEW_MS = 5 * 60_000;
+
+  private remember(key: string): boolean {
+    if (this.windowLogged.has(key)) return false;
+    this.windowLogged.add(key);
+    if (this.windowLogged.size > 64) this.windowLogged.delete(this.windowLogged.values().next().value as string);
+    return true;
+  }
+
+  /** Still running (a session's own limit, a pause, no answer): ask again every 30 s until it ends. */
+  private watchWindow(rec: { entryId: string; key?: string; host: string }, since: number): void {
+    if (this.windowWatch.has(rec.entryId)) return;
+    const started = Date.now();
+    const t = setInterval(() => {
+      if (Date.now() - started > BrokerOps.WINDOW_WATCH_FOR_MS) { this.stopWatch(rec.entryId); return; }
+      // With last=1 every time (r2 F1): a window can end while the key stays paused, or a new one
+      // can open before the next tick; either way the ended one is named here.
+      this.api.adminAccessStatus(rec.entryId, true).then((st) => {
+        const ended = this.writeWindow(rec, since, st.last_window);
+        // Stop only once access is over: a window named while another is open or the key is
+        // paused may be an earlier one, written or not (r3 F1).
+        if (!(st.open || st.paused)) {
+          this.stopWatch(rec.entryId);
+          if (ended === 'none') void this.logEndedWindow(rec, since);
+        }
+      }, () => { /* asked again next time */ });
+    }, BrokerOps.WINDOW_WATCH_MS);
+    (t as unknown as { unref?: () => void }).unref?.();
+    this.windowWatch.set(rec.entryId, t);
+  }
+
+  private stopWatch(entryId: string): void {
+    const t = this.windowWatch.get(entryId);
+    if (t) clearInterval(t);
+    this.windowWatch.delete(entryId);
+  }
+
+  /**
+   * Write the named window if it is this session's (ended no earlier than it opened, less the
+   * clock allowance) and not written yet. 'new' = written now (this session's window is over);
+   * 'old' = named but already written (it may be an earlier window: keep tracking, r2 F2);
+   * 'none' = nothing that fits.
+   */
+  private writeWindow(rec: { entryId: string; key?: string; host: string }, since: number, w: AdminWindow | null | undefined): 'new' | 'old' | 'none' {
+    if (!w || typeof w.id !== 'string' || !(Date.parse(w.ended_at) >= since - BrokerOps.WINDOW_SKEW_MS)) return 'none';
+    if (!this.remember(w.id)) return 'old';
+    this.record({ kind: 'admin_window', outcome: 'ended', agent: this.agentName, entry_id: rec.entryId,
+      key: rec.key, address: `ssh://${rec.host}`, reason: String(w.words ?? ''),
+      extra: {
+        allowed_min: typeof w.allowed_minutes === 'number' ? w.allowed_minutes : 'not recorded',
+        used_min: typeof w.used_minutes === 'number' ? w.used_minutes : 'not used',
+        ended: String(w.ended_how ?? ''), window: w.id.slice(0, 200),
+      } });
+    return 'new';
+  }
+
+  /** Ask until the vault names a window that ended after this session opened; write it once. */
+  private async logEndedWindow(rec: { entryId: string; key?: string; host: string }, since: number): Promise<void> {
+    let answered = false; let named = false; let seenOld = false;
+    for (const wait of BrokerOps.WINDOW_ASK_MS) {
+      if (wait) await new Promise((r) => { const t = setTimeout(r, wait); (t as unknown as { unref?: () => void }).unref?.(); });
+      let st;
+      try { st = await this.api.adminAccessStatus(rec.entryId, true); } catch { continue; }
+      answered = true;
+      if (st.last_window !== undefined) named = true;
+      const wrote = this.writeWindow(rec, since, st.last_window);
+      if (wrote !== 'none') seenOld = true;
+      // This session's window is still running (its own limit, a paused key), or a new one opened:
+      // watch for the real end (r1 F1, F4, B5; r2 F2: an already-written earlier window is no stop).
+      if (st.open || st.paused) { this.watchWindow(rec, since); return; }
+      if (seenOld) return;        // closed, and the window it names is written: done
+    }
+    if (!answered) { this.watchWindow(rec, since); return; }   // the vault did not answer: not an ending
+    if (!this.remember(`${rec.entryId}|${since}`)) return;
+    // No window named: an older vault, or a slow sweep.
+    this.record({ kind: 'admin_window', outcome: 'ended', agent: this.agentName, entry_id: rec.entryId,
+      key: rec.key, address: `ssh://${rec.host}`, reason: 'Admin access ended',
+      detail: named ? 'the vault did not name the window in time' : 'the vault did not say how long was allowed or used' });
+  }
+}
+
+/**
+ * Plan H: a change check's NEW/GONE lines as log fields: counts, the first six in short form
+ * (tabs shown as " · "), and how many more there were. Fits the log's caps (12 keys, 200 chars).
+ */
+export function changeFields(lines: string[]): Record<string, string | number> {
+  const changes = lines.filter((l) => /^(NEW|GONE)\t/.test(l));
+  const out: Record<string, string | number> = {
+    new: changes.filter((l) => l.startsWith('NEW\t')).length,
+    gone: changes.filter((l) => l.startsWith('GONE\t')).length,
+  };
+  if (lines.some((l) => l.startsWith('NO-BASELINE'))) out.baseline = 'none yet';
+  changes.slice(0, 6).forEach((l, i) => { out[`c${i + 1}`] = l.split('\t').join(' · ').slice(0, 200); });
+  if (changes.length > 6) out.more = changes.length - 6;
+  return out;
 }
 
 function sessionRef(sessionId: string): string {

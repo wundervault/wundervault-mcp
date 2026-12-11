@@ -4,7 +4,46 @@ Changes to `@wundervault/mcp-server`: the MCP server, the broker (`wundervault-a
 installers. The full history, with the website's changes beside it, is at
 <https://wundervault.com/changelog>.
 
-## [2.10.0] — unreleased
+## [2.12.0] — 2026-12-11
+
+Jobs that belong to you, run by your own computers. Needs vault 1.14.0.
+
+### Added
+- **Computer jobs.** A paired computer runs the jobs you approve in your vault: on itself, or on your servers.
+  Every job and every change is signed by you; the computer refuses anything that isn't. Each run gets a
+  short-lived pass to a jobs account that can only run the task you set up.
+- **Run jobs on this device.** Pairing asks whether this computer should run jobs on itself, and sets that up.
+  `--run-jobs` turns it on or off later.
+- **Backups.** A backup job checks each copy (its files, its databases, that nothing shrank or went stale),
+  seals it with a backup key only you hold, keeps the last few and can deliver them to a folder.
+- **Get a backup back without the vault.** `--recover COPY.age` opens and checks a copy with your backup key,
+  on your own computer. **Test a copy** in the vault has the computer open the newest copy and report back.
+- **Remove everything** from a device you're done with: it deletes its jobs, saved copies and jobs key, and
+  servers stop trusting it.
+- **Replace a computer**: a new computer takes over an old one's jobs on your servers.
+- **Stand-in keys**: a job can use a key without the task ever seeing it.
+- New schedules: some days of the week, every few hours or minutes, monthly.
+- Agents can propose a job for one of your devices; you approve it in the vault.
+- The computer tells your vault its SSH host keys, the room it has for copies, and whether it trusts your vault.
+
+### Fixed
+- Secret requests from agents work again with vault 1.12.0 and later.
+- A secret request card shows the label, reason and agent name exactly as the helper sent them.
+
+## [2.11.0] — 2026-12-08
+
+Calmer alerts and a fuller log on your computer. Works with any vault; best with vault 1.13.0.
+
+### Changed
+- The helper's check-in reads only which kinds of key you have (`GET /agent/vault/kinds`, every 5 minutes), so it
+  no longer fills your Activity. Against an older vault (404) it falls back to the old list.
+
+### Added
+- The log on your computer also notes each server change check and its result, each accepted change or removed
+  key, the end of each admin access window (from the vault's admin status), Update now, and pairing.
+- `--destinations` shows these lines in plain words.
+
+## [2.10.0] — 2026-12-03
 
 Post-quantum sealing. Needed for vault 1.12.0.
 
