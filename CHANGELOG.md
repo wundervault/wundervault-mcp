@@ -4,6 +4,14 @@ Changes to `@wundervault/mcp-server`: the MCP server, the broker (`wundervault-a
 installers. The full history, with the website's changes beside it, is at
 <https://wundervault.com/changelog>.
 
+## [2.12.1] — 2026-12-11
+
+### Fixed
+- **Trusting your vault works in the order the vault shows it.** `--trust-vault` now shows this device's
+  fingerprint first and waits while you compare it in the vault, then picks up the code. Before, it looked
+  for the code straight away and said "Not found." because the vault makes the code only after you confirm
+  the fingerprints match.
+
 ## [2.12.0] — 2026-12-11
 
 Jobs that belong to you, run by your own computers. Needs vault 1.14.0.
