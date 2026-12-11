@@ -428,7 +428,7 @@ describe('room for collected copies (owner 12-10)', () => {
 
 describe('backups: export-file (SPEC-s4 check 8)', () => {
   let RCP = '';
-  const backup = { recipient: '', profile: 'site-wundervault', deliver_to: '/tank/backups/wundervault' };
+  const backup = { recipient: '', profile: 'site-wundervault', deliver_to: '/tank/backups/wundervault', kit_key: Buffer.alloc(32, 7).toString('base64') };
   beforeAll(async () => {
     const age = await import('age-encryption');
     RCP = await age.identityToRecipient(await age.generateHybridIdentity());
@@ -450,7 +450,7 @@ describe('backups: export-file (SPEC-s4 check 8)', () => {
     expect(validateComputerJobOrder(sealed(over as Record<string, unknown>), FP, Date.now()).ok).toBe(false);
   });
   it('fetch-file may carry a backup; without one it is unchanged', () => {
-    expect(validateComputerJobOrder(sealed({ file: { max_bytes: 1000, keep: 7, backup: { recipient: RCP, profile: 'opaque' } } }), FP, Date.now()).ok).toBe(true);
+    expect(validateComputerJobOrder(sealed({ file: { max_bytes: 1000, keep: 7, backup: { recipient: RCP, profile: 'opaque', kit_key: Buffer.alloc(32, 7).toString('base64') } } }), FP, Date.now()).ok).toBe(true);
     const plain = validateComputerJobOrder(sealed(), FP, Date.now());
     expect(plain.ok && plain.job.file).toEqual({ max_bytes: 1_000_000, keep: 7 });
   });

@@ -12,6 +12,7 @@ import { pipeline } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
 import { Encrypter } from 'age-encryption';
 import { bech32 } from '@scure/base';
+import { type CopyEntry, copyTag, writeCopiesList } from './restore.js';
 
 export const BACKUP_PROFILES = ['site-wundervault', 'sqlite-tar', 'opaque'] as const;
 export type BackupProfile = typeof BACKUP_PROFILES[number];
@@ -21,6 +22,8 @@ export interface JobBackup {
   profile: BackupProfile;
   deliver_to?: string;
   stale_days?: number;
+  /** SPEC-s6: base64 of HKDF(backup key) — tags the copies list so `--recover` can trust it. */
+  kit_key: string;
 }
 
 /** The hybrid ML-KEM-768 + X25519 recipient (age v1.3 `age1pq1…`, bech32). Nothing weaker is taken. */
@@ -30,7 +33,7 @@ const DELIVER = /^\/(?:[A-Za-z0-9._ -]+\/)*[A-Za-z0-9._ -]+$/;
 export function validJobBackup(v: unknown): JobBackup | null {
   if (typeof v !== 'object' || v === null || Array.isArray(v)) return null;
   const o = v as Record<string, unknown>;
-  const allowed = ['recipient', 'profile', 'deliver_to', 'stale_days'];
+  const allowed = ['recipient', 'profile', 'deliver_to', 'stale_days', 'kit_key'];
   if (Object.keys(o).some((k) => !allowed.includes(k))) return null;
   if (typeof o.recipient !== 'string' || !RECIPIENT.test(o.recipient)) return null;
   // Review r1 F4: the checksum too, so a damaged key is refused with the order, not at 3 AM.
@@ -40,7 +43,10 @@ export function validJobBackup(v: unknown): JobBackup | null {
     if (d.prefix !== 'age1pq' || bech32.fromWords(d.words).length !== 1216) return null;
   } catch { return null; }
   if (typeof o.profile !== 'string' || !(BACKUP_PROFILES as readonly string[]).includes(o.profile)) return null;
-  const out: JobBackup = { recipient: o.recipient, profile: o.profile as BackupProfile };
+  // SPEC-s6: required; 32 bytes, canonical base64.
+  if (typeof o.kit_key !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(o.kit_key) ||
+      Buffer.from(o.kit_key, 'base64').toString('base64') !== o.kit_key) return null;
+  const out: JobBackup = { recipient: o.recipient, profile: o.profile as BackupProfile, kit_key: o.kit_key };
   if (Object.hasOwn(o, 'deliver_to')) {
     const d = o.deliver_to;
     if (typeof d !== 'string' || d.length > 1024 || !DELIVER.test(d) ||
@@ -324,7 +330,9 @@ export async function sealFile(plain: string, out: string, recipient: string): P
 const DELIVERED = 'delivered.json';
 
 /** Copies the sealed file into the owner's folder, then keeps only the newest `keep` the helper wrote there. */
-export function deliver(opts: { sealed: string; jobDir: string; folder: string; jobName: string; keep: number; now: Date }): string {
+export function deliver(opts: { sealed: string; jobDir: string; folder: string; jobName: string; keep: number; now: Date;
+  /** SPEC-s6 copies list: what the opened copy must be, and the key that tags each entry. */
+  plainSha256: string; bytes: number; profile: BackupProfile; kitKey: string }): string {
   let st: fs.Stats;
   try { st = fs.lstatSync(opts.folder); } catch { throw new Error('the delivery folder does not exist'); }
   if (st.isSymbolicLink() || !st.isDirectory()) throw new Error('the delivery folder is not a plain folder');
@@ -345,13 +353,22 @@ export function deliver(opts: { sealed: string; jobDir: string; folder: string; 
     if (!left.test(n)) continue;
     try { if (fs.lstatSync(path.join(opts.folder, n)).isFile()) fs.unlinkSync(path.join(opts.folder, n)); } catch { /* gone */ }
   }
+  // SPEC-s6: a copies-list write cut short left its temp file; only this job's own pattern.
+  const leftList = new RegExp(`^\\.${safe.replace(/[.]/g, '\\.')}\\.copies\\.json\\.[0-9a-f]{12}\\.tmp$`);
+  for (const n of fs.readdirSync(opts.folder)) {
+    if (!leftList.test(n)) continue;
+    try { if (fs.lstatSync(path.join(opts.folder, n)).isFile()) fs.unlinkSync(path.join(opts.folder, n)); } catch { /* gone */ }
+  }
+  const sealedHash = createHash('sha256');
   const tmp = path.join(opts.folder, `.${name}.tmp`);
   const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o640);
   try {
     const src = fs.openSync(opts.sealed, 'r');
     try {
       const b = Buffer.alloc(1 << 20); let n: number; let pos = 0;
-      while ((n = fs.readSync(src, b, 0, b.length, pos)) > 0) { let off = 0; while (off < n) off += fs.writeSync(fd, b, off, n - off); pos += n; }
+      while ((n = fs.readSync(src, b, 0, b.length, pos)) > 0) {
+        let off = 0; while (off < n) off += fs.writeSync(fd, b, off, n - off); pos += n; sealedHash.update(b.subarray(0, n));
+      }
     } finally { fs.closeSync(src); }
     fs.fsyncSync(fd);
   } catch (e) {
@@ -361,20 +378,32 @@ export function deliver(opts: { sealed: string; jobDir: string; folder: string; 
   // Review r1 B6: the name is recorded BEFORE the file appears, so a crash in between never leaves
   // a copy retention doesn't know it owns.
   const recFile = path.join(opts.jobDir, DELIVERED);
-  let rec: { folder: string; names: string[] } = { folder: opts.folder, names: [] };
+  let rec: { folder: string; names: string[]; copies: CopyEntry[] } = { folder: opts.folder, names: [], copies: [] };
   try {
     const r = JSON.parse(fs.readFileSync(recFile, 'utf8')) as typeof rec;
-    if (r.folder === opts.folder && Array.isArray(r.names)) rec = { folder: r.folder, names: r.names.filter((x) => typeof x === 'string' && /^[A-Za-z0-9._-]+\.age$/.test(x)) };
+    if (r.folder === opts.folder && Array.isArray(r.names)) {
+      const names = r.names.filter((x) => typeof x === 'string' && /^[A-Za-z0-9._-]+\.age$/.test(x));
+      const copies = Array.isArray(r.copies) ? r.copies.filter((c) => c && typeof c === 'object' && names.includes(c.file)) : [];
+      rec = { folder: r.folder, names, copies };
+    }
   } catch { /* first delivery, or a new folder */ }
   rec.names.push(name);
+  const entry = { file: name, sealed_sha256: sealedHash.digest('hex'), plain_sha256: opts.plainSha256, bytes: opts.bytes,
+    made_at: opts.now.toISOString() };
+  rec.copies.push({ ...entry, tag: copyTag(Buffer.from(opts.kitKey, 'base64'), opts.jobName, opts.profile, entry) });
   const t0 = `${recFile}.${randomBytes(6).toString('hex')}.tmp`;
   fs.writeFileSync(t0, JSON.stringify(rec), { mode: 0o600, flag: 'wx' });
   fs.renameSync(t0, recFile);
+  // SPEC-s6: the list names the copies that will be kept, newest first, before the new copy appears;
+  // a crash in between leaves an entry for a missing file, which recover never matches.
+  const kept = rec.copies.filter((c) => rec.names.slice(-opts.keep).includes(c.file)).reverse();
+  writeCopiesList(opts.folder, safe, { v: 1, job: opts.jobName, profile: opts.profile, copies: kept });
   fs.renameSync(tmp, path.join(opts.folder, name));
   while (rec.names.length > opts.keep) {
     const old = rec.names.shift()!;
     const p = path.join(opts.folder, old);
     try { const s = fs.lstatSync(p); if (s.isFile()) fs.unlinkSync(p); } catch { /* already gone */ }
+    rec.copies = rec.copies.filter((c) => c.file !== old);
   }
   const t = `${recFile}.${randomBytes(6).toString('hex')}.tmp`;
   fs.writeFileSync(t, JSON.stringify(rec), { mode: 0o600, flag: 'wx' });

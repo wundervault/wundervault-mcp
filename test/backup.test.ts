@@ -22,7 +22,7 @@ function dir(): string { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'wv-bk-
 const sha = (b: Buffer) => createHash('sha256').update(b).digest('hex');
 const room = () => true;
 
-let IDENTITY = ''; let RECIPIENT = '';
+let IDENTITY = ''; let RECIPIENT = ''; const KK = Buffer.alloc(32, 7).toString('base64');
 beforeAll(async () => { IDENTITY = await generateHybridIdentity(); RECIPIENT = await identityToRecipient(IDENTITY); });
 
 async function open(file: string): Promise<Buffer> {
@@ -62,25 +62,25 @@ async function check(file: string, profile: 'site-wundervault' | 'sqlite-tar' | 
 
 describe('the backup block (check 8)', () => {
   it('accepts only the hybrid post-quantum recipient and the known profiles', async () => {
-    expect(validJobBackup({ recipient: RECIPIENT, profile: 'opaque' })).toEqual({ recipient: RECIPIENT, profile: 'opaque' });
-    expect(validJobBackup({ recipient: RECIPIENT, profile: 'site-wundervault', deliver_to: '/tank/backups/wundervault', stale_days: 2 })).not.toBeNull();
+    expect(validJobBackup({ kit_key: KK, recipient: RECIPIENT, profile: 'opaque' })).toEqual({ kit_key: KK, recipient: RECIPIENT, profile: 'opaque' });
+    expect(validJobBackup({ kit_key: KK, recipient: RECIPIENT, profile: 'site-wundervault', deliver_to: '/tank/backups/wundervault', stale_days: 2 })).not.toBeNull();
     const plain = await identityToRecipient(await generateX25519Identity());
     for (const bad of [
-      { recipient: plain, profile: 'opaque' }, { recipient: RECIPIENT, profile: 'zip' },
-      { recipient: RECIPIENT, profile: 'opaque', deliver_to: 'relative/dir' },
-      { recipient: RECIPIENT, profile: 'opaque', deliver_to: '/tank/../etc' },
-      { recipient: RECIPIENT, profile: 'opaque', deliver_to: '/tank/./x' },
-      { recipient: RECIPIENT, profile: 'opaque', deliver_to: '/tank/$(x)' },
-      { recipient: RECIPIENT, profile: 'opaque', stale_days: 0 }, { recipient: RECIPIENT, profile: 'opaque', extra: 1 },
+      { kit_key: KK, recipient: plain, profile: 'opaque' }, { kit_key: KK, recipient: RECIPIENT, profile: 'zip' },
+      { kit_key: KK, recipient: RECIPIENT, profile: 'opaque', deliver_to: 'relative/dir' },
+      { kit_key: KK, recipient: RECIPIENT, profile: 'opaque', deliver_to: '/tank/../etc' },
+      { kit_key: KK, recipient: RECIPIENT, profile: 'opaque', deliver_to: '/tank/./x' },
+      { kit_key: KK, recipient: RECIPIENT, profile: 'opaque', deliver_to: '/tank/$(x)' },
+      { kit_key: KK, recipient: RECIPIENT, profile: 'opaque', stale_days: 0 }, { kit_key: KK, recipient: RECIPIENT, profile: 'opaque', extra: 1 },
       null, 'x',
     ]) expect(validJobBackup(bad)).toBeNull();
   });
   it('a file block with a backup is accepted; an agent (job-set) order with one is refused', () => {
-    expect(validJobFile({ max_bytes: 10, keep: 2, backup: { recipient: RECIPIENT, profile: 'opaque' } })).not.toBeNull();
+    expect(validJobFile({ max_bytes: 10, keep: 2, backup: { kit_key: KK, recipient: RECIPIENT, profile: 'opaque' } })).not.toBeNull();
     const def = { v: 1, type: 'job-set', broker: 'fp', order_id: 'order_123', issued_at: '2026-03-07T00:00:00.000Z',
       expires_at: '2026-03-07T00:10:00.000Z', job_id: 'job_12345', version: 1, name: 'n', entry_id: 'entry_123',
       destination: 'a@b.example', argv: ['x'], schedule: { kind: 'daily', time: '03:00', tz: 'UTC' }, timeout_s: 300,
-      file: { max_bytes: 10, keep: 2, backup: { recipient: RECIPIENT, profile: 'opaque' } } };
+      file: { max_bytes: 10, keep: 2, backup: { kit_key: KK, recipient: RECIPIENT, profile: 'opaque' } } };
     expect(validateJobOrder(def, 'fp', Date.parse('2026-03-07T00:00:00.000Z'))).toEqual({ ok: false, reason: 'bad file' });
   });
 });
@@ -191,8 +191,8 @@ describe('review r1', () => {
   it('F4: a recipient with a broken checksum is refused with the order', () => {
     const i = RECIPIENT.length - 3;
     const swapped = RECIPIENT.slice(0, i) + (RECIPIENT[i] === 'q' ? 'p' : 'q') + RECIPIENT.slice(i + 1);
-    expect(validJobBackup({ recipient: swapped, profile: 'opaque' })).toBeNull();
-    expect(validJobBackup({ recipient: RECIPIENT, profile: 'opaque' })).not.toBeNull();
+    expect(validJobBackup({ kit_key: KK, recipient: swapped, profile: 'opaque' })).toBeNull();
+    expect(validJobBackup({ kit_key: KK, recipient: RECIPIENT, profile: 'opaque' })).not.toBeNull();
   });
 });
 
@@ -226,7 +226,7 @@ i=tarfile.TarInfo('safe.txt'); i.size=2; t.addfile(i, io.BytesIO(b'hi')); t.clos
   it('F4: a recipient of the wrong length is refused', async () => {
     const { bech32 } = await import('@scure/base');
     const short = bech32.encode('age1pq', bech32.toWords(new Uint8Array(625)), false);
-    expect(validJobBackup({ recipient: short, profile: 'opaque' })).toBeNull();
+    expect(validJobBackup({ kit_key: KK, recipient: short, profile: 'opaque' })).toBeNull();
   });
 });
 
@@ -261,9 +261,12 @@ describe('deliver (check 7)', () => {
     const d = dir(); const job = path.join(d, 'job'); const to = path.join(d, 'out'); fs.mkdirSync(job); fs.mkdirSync(to);
     const s = path.join(job, 's.age'); fs.writeFileSync(s, 'sealed');
     fs.writeFileSync(path.join(to, 'foreign.age'), 'not ours');
-    const names = [0, 1, 2].map((i) => deliver({ sealed: s, jobDir: job, folder: to, jobName: 'Our site / nightly', keep: 2, now: new Date(Date.UTC(2026, 11, 10, 3, i)) }));
+    const names = [0, 1, 2].map((i) => deliver({ sealed: s, jobDir: job, folder: to, jobName: 'Our site / nightly', keep: 2, now: new Date(Date.UTC(2026, 11, 10, 3, i)), plainSha256: '0'.repeat(64), bytes: 1, profile: 'opaque', kitKey: KK }));
     expect(names[0]).toMatch(/^Our-site-nightly-20261210T030000Z-[0-9a-f]{6}\.age$/);
-    expect(fs.readdirSync(to).sort()).toEqual(['foreign.age', names[1], names[2]].sort());
+    expect(fs.readdirSync(to).sort()).toEqual(['Our-site-nightly.copies.json', 'foreign.age', names[1], names[2]].sort());
+    // SPEC-s6: the copies list names exactly the kept copies, newest first.
+    const list = JSON.parse(fs.readFileSync(path.join(to, 'Our-site-nightly.copies.json'), 'utf8'));
+    expect(list.copies.map((c: { file: string }) => c.file)).toEqual([names[2], names[1]]);
     expect(fs.readFileSync(path.join(to, names[2]!), 'utf8')).toBe('sealed');
   });
   it.each(['missing', 'link', 'readonly'])('a delivery folder that is %s is refused', (kind) => {
@@ -273,7 +276,7 @@ describe('deliver (check 7)', () => {
     if (kind === 'link') { fs.mkdirSync(path.join(d, 'real')); fs.symlinkSync(path.join(d, 'real'), to); }
     if (kind === 'readonly') { fs.mkdirSync(to, { mode: 0o500 }); }
     if (kind === 'readonly' && process.getuid?.() === 0) return;     // root writes anywhere
-    expect(() => deliver({ sealed: s, jobDir: job, folder: to, jobName: 'x', keep: 2, now: new Date() })).toThrow();
+    expect(() => deliver({ sealed: s, jobDir: job, folder: to, jobName: 'x', keep: 2, now: new Date(), plainSha256: '0'.repeat(64), bytes: 1, profile: 'opaque', kitKey: KK })).toThrow();
     if (kind === 'link') expect(fs.readdirSync(path.join(d, 'real'))).toEqual([]);
     to = '';
   });
@@ -298,25 +301,25 @@ describe('a backup job run (checks 2, 3, 7)', () => {
   it('keeps only a sealed copy, delivers it, and the plain bytes are nowhere', async () => {
     const r = dir(); const out = path.join(r, 'out'); const to = path.join(r, 'deliver'); fs.mkdirSync(to);
     const bytes = fs.readFileSync(await siteBackup(r));
-    const run = await runJob(sends(bytes), stored(def({ recipient: RECIPIENT, profile: 'site-wundervault', deliver_to: to })), 'schedule', out, () => now, space);
+    const run = await runJob(sends(bytes), stored(def({ kit_key: KK, recipient: RECIPIENT, profile: 'site-wundervault', deliver_to: to })), 'schedule', out, () => now, space);
     expect(run.ok).toBe(true);
     expect(run.backup).toEqual({ checked: true, sealed: true, delivered: true });
     const jobDir = path.join(out, 'job_12345');
     const kept = fs.readdirSync(jobDir);
     expect(kept.filter((n) => n.endsWith('.file') || n.endsWith('.part') || n.endsWith('.tmp'))).toEqual([]);
     expect(kept.filter((n) => n.endsWith('.age'))).toHaveLength(1);
-    const delivered = fs.readdirSync(to);
+    const delivered = fs.readdirSync(to).filter((n) => n.endsWith('.age'));
     expect(delivered).toHaveLength(1);
     expect(sha(await open(path.join(to, delivered[0]!)))).toBe(sha(bytes));
     // the plain backup's content (its .env line) appears in no file the helper kept or delivered
-    for (const f of [...kept.map((n) => path.join(jobDir, n)), path.join(to, delivered[0]!)]) {
+    for (const f of [...kept.map((n) => path.join(jobDir, n)), ...fs.readdirSync(to).map((n) => path.join(to, n))]) {
       expect(fs.readFileSync(f).includes(Buffer.from('SECRET=1'))).toBe(false);
       expect(fs.readFileSync(f).includes(Buffer.from(IDENTITY))).toBe(false);
     }
   });
   it('a failed check fails the run and keeps the earlier copy', async () => {
     const r = dir(); const out = path.join(r, 'out');
-    const d = def({ recipient: RECIPIENT, profile: 'site-wundervault' });
+    const d = def({ kit_key: KK, recipient: RECIPIENT, profile: 'site-wundervault' });
     const first = await runJob(sends(fs.readFileSync(await siteBackup(r, 100))), stored(d), 'schedule', out, () => now, space);
     expect(first.ok).toBe(true);
     const second = await runJob(sends(fs.readFileSync(await siteBackup(r, 50))), stored(d), 'schedule', out, () => now, space);
@@ -329,7 +332,7 @@ describe('a backup job run (checks 2, 3, 7)', () => {
   });
   it('delivery failing: kept, not delivered', async () => {
     const r = dir(); const out = path.join(r, 'out');
-    const run = await runJob(sends(Buffer.from('opaque bytes')), stored(def({ recipient: RECIPIENT, profile: 'opaque', deliver_to: path.join(r, 'nowhere') })), 'schedule', out, () => now, space);
+    const run = await runJob(sends(Buffer.from('opaque bytes')), stored(def({ kit_key: KK, recipient: RECIPIENT, profile: 'opaque', deliver_to: path.join(r, 'nowhere') })), 'schedule', out, () => now, space);
     expect(run.ok).toBe(false);
     expect(run.error).toMatch(/^kept, not delivered: the delivery folder does not exist/);
     expect(run.backup).toEqual({ checked: true, sealed: true, delivered: false });
@@ -337,7 +340,7 @@ describe('a backup job run (checks 2, 3, 7)', () => {
   });
   it('review r1 B3: a collected file without its age fails (old dispatcher)', async () => {
     const r = dir(); const out = path.join(r, 'out');
-    const d = def({ recipient: RECIPIENT, profile: 'opaque' });
+    const d = def({ kit_key: KK, recipient: RECIPIENT, profile: 'opaque' });
     d.computer!.recipe = 'fetch-file'; d.argv = ['fetch-file', 'site', '600'];
     const run = await runJob(sends(Buffer.from('x'), 'wv-job: bringing back a\n'), stored(d), 'schedule', out, () => now, space);
     expect(run.ok).toBe(false);
@@ -348,12 +351,12 @@ describe('a backup job run (checks 2, 3, 7)', () => {
     fs.mkdirSync(jd, { recursive: true, mode: 0o700 });
     fs.writeFileSync(path.join(jd, 'AAAAAAAAAAAAAAAAAAAAAA.file'), 'SECRET=1');
     fs.writeFileSync(path.join(jd, 'a'.repeat(24) + '.db.tmp'), 'db');
-    await runJob(sends(Buffer.from('opaque')), stored(def({ recipient: RECIPIENT, profile: 'opaque' })), 'schedule', out, () => now, space);
+    await runJob(sends(Buffer.from('opaque')), stored(def({ kit_key: KK, recipient: RECIPIENT, profile: 'opaque' })), 'schedule', out, () => now, space);
     expect(fs.readdirSync(jd).filter((n) => n.endsWith('.file') || n.endsWith('.tmp'))).toEqual([]);
   });
   it('a fetched file that is too old is stale', async () => {
     const r = dir(); const out = path.join(r, 'out');
-    const d = def({ recipient: RECIPIENT, profile: 'opaque' });
+    const d = def({ kit_key: KK, recipient: RECIPIENT, profile: 'opaque' });
     d.computer!.recipe = 'fetch-file'; d.argv = ['fetch-file', 'site', '600'];
     const old = Math.floor(now.getTime() / 1000) - 4 * 86400;
     const run = await runJob(sends(Buffer.from('x'), `wv-job: bringing back a\nwv-job: file-mtime ${old}\n`), stored(d), 'schedule', out, () => now, space);

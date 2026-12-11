@@ -26,6 +26,7 @@ import { runSshWithAgent, startAgent, type LoadedIdentity } from './ssh-agent.js
 import { jobCertificate } from './ssh-cert.js';
 import { isSshHostKey, knownHostsLine, normalizeSshTarget } from './ssh-pin.js';
 import { JOBS_ACCOUNT, isLoopback, loopbackGuard, ownHostKeys, readJobsHere, type JobsHere } from './jobs-here.js';
+import { IDENTITY, testNewestCopy } from './restore.js';
 import { MAX_STANDINS, PROFILES, dispatcherLine, startGate, type Gate, type Upstream } from './standin.js';
 export { JOBS_ACCOUNT };
 
@@ -359,6 +360,94 @@ export function openComputerJobOrder(
   return validateComputerJobOrder(signed.value, fingerprint, nowMs);
 }
 
+// ── Test a copy (SPEC-s6 Layer 2) ──────────────────────────────────────────
+
+const TEST_KEYS = ['v', 'type', 'broker', 'order_id', 'issued_at', 'expires_at', 'job_id', 'backup_key', 'reply_key'];
+export const TEST_LIFETIME_MS = 3_600_000;
+export interface TestOrder { order_id: string; job_id: string; backup_key: string; reply_key: string }
+
+/** Owner-signed, sealed to this computer, for one job, at most an hour long. Never written to disk. */
+export function openTestOrder(ciphertext: string, fingerprint: string, nowMs: number, open: (blobB64: string) => Buffer,
+  owner: OwnerKey | null): { ok: true; order: TestOrder } | { ok: false; reason: string } {
+  let raw: Buffer;
+  try {
+    if (typeof ciphertext !== 'string' || ciphertext.length > 40_000) return { ok: false, reason: 'malformed' };
+    if (!Buffer.from(ciphertext, 'base64').subarray(0, 4).equals(Buffer.from('WVB2'))) return { ok: false, reason: 'not post-quantum sealed' };
+    raw = open(ciphertext);
+  } catch { return { ok: false, reason: 'could not open' }; }
+  if (raw.length > 32_000) { raw.fill(0); return { ok: false, reason: 'malformed' }; }
+  let signed: ReturnType<typeof openSignedOrder>;
+  try { signed = openSignedOrder(raw, fingerprint, 'cjob-test', owner); } finally { raw.fill(0); }
+  if (!signed.ok) return signed;
+  const o = signed.value;
+  if (!record(o) || !exact(o, TEST_KEYS) || o.v !== 1 || o.type !== 'cjob-test') return { ok: false, reason: 'malformed' };
+  if (o.broker !== fingerprint) return { ok: false, reason: 'wrong computer' };
+  const issued = isoMs(o.issued_at); const expires = isoMs(o.expires_at);
+  if (!Number.isFinite(nowMs) || !Number.isFinite(issued) || !Number.isFinite(expires) ||
+      expires <= issued || expires - issued > TEST_LIFETIME_MS) return { ok: false, reason: 'malformed' };
+  if (issued > nowMs + 2 * 60_000 || expires <= nowMs) return { ok: false, reason: 'expired' };
+  if (![o.order_id, o.job_id].every((v) => typeof v === 'string' && ID.test(v))) return { ok: false, reason: 'malformed' };
+  if (typeof o.backup_key !== 'string' || !IDENTITY.test(o.backup_key)) return { ok: false, reason: 'malformed' };
+  if (typeof o.reply_key !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(o.reply_key) ||
+      Buffer.from(o.reply_key, 'base64').toString('base64') !== o.reply_key) return { ok: false, reason: 'malformed' };
+  return { ok: true, order: { order_id: o.order_id as string, job_id: o.job_id as string, backup_key: o.backup_key, reply_key: o.reply_key } };
+}
+
+/**
+ * Runs one test in the background (a big copy takes minutes; the minute's job check must go on)
+ * and answers when it ends. The job's run lock is held, so no run starts, prunes or cleans meanwhile.
+ */
+async function answerTestOrder(d: {
+  client: ComputerClient; store: JobStore; fingerprint: string; open: (blobB64: string) => Buffer; now: () => Date;
+  handled: Set<string>; log: (m: string) => void; ownerKey: () => OwnerKey | null; outputDir: string; running: Set<string>;
+  space?: (dir: string) => { free: number; total: number };
+}, o: { id: string; ciphertext: string }): Promise<void> {
+  const busy = `test-order:${o.id}`;
+  if (d.running.has(busy)) return;
+  const opened = openTestOrder(o.ciphertext, d.fingerprint, d.now().getTime(), d.open, d.ownerKey());
+  if (opened.ok && opened.order.order_id !== o.id) { finishTest(d, o.id, undefined, false, 'id mismatch'); return; }
+  if (!opened.ok) { finishTest(d, o.id, undefined, false, opened.reason); return; }
+  const t = opened.order;
+  const job = d.store.get(t.job_id);
+  const b = job?.def.type === 'cjob-set' ? job.def.file?.backup : undefined;
+  if (!job || !b) { finishTest(d, o.id, t.reply_key, false, 'this job does not keep sealed copies here'); return; }
+  const lock = `job:${t.job_id}`;
+  if (d.running.has(lock)) return;            // a run is going: the order is offered again next minute
+  d.running.add(lock); d.running.add(busy);
+  void (async () => {
+    let ok = false; let message = 'the test stopped';
+    try {
+      const dir = path.join(d.outputDir, t.job_id);
+      const space = d.space ?? diskSpace;
+      const r = await testNewestCopy({ jobDir: dir, identity: t.backup_key, profile: b.profile,
+        room: (n) => { const { free, total } = space(dir); return free - n >= diskReserve(total); } });
+      ok = r.ok; message = r.message;
+    } catch (e) {
+      message = `the test stopped: ${(e as Error).message?.split('\n')[0]?.slice(0, 120)}`;
+    } finally {
+      d.running.delete(lock);
+    }
+    d.log(`Job "${job.def.name}" copy test: ${ok ? 'passed' : 'failed'}`);
+    await finishTest(d, o.id, t.reply_key, ok, message);
+    d.running.delete(busy);
+  })();
+}
+
+async function finishTest(d: { client: ComputerClient; fingerprint: string; handled: Set<string> },
+  id: string, replyKey: string | undefined, ok: boolean, message: string): Promise<void> {
+  if (replyKey) {
+    const sealed = sealReply(replyKey, orderReplyAad(d.fingerprint, id),
+      { v: 1, order_id: id, type: 'cjob-test', ok, lines: [`${ok ? 'PASS' : 'FAIL'} ${message}`] });
+    try { await d.client.postResult(id, sealed); } catch (e) {
+      if ((e as { status?: number }).status !== 409) return;    // offered again; a test is safe to repeat
+    }
+  }
+  try {
+    await d.client.postState(id, ok ? 'done' : 'failed', (ok ? message : `not tested: ${message}`).slice(0, 200));
+    d.handled.add(id);
+  } catch { /* next check */ }
+}
+
 /** AES-256-GCM under the job's reply key; the owner's page opens it with the same key and AAD. */
 export function sealReply(replyKeyB64: string, aad: string, value: unknown): { ciphertext: string; nonce: string } {
   const key = Buffer.from(replyKeyB64, 'base64');
@@ -522,10 +611,19 @@ export async function handleComputerOrders(d: {
   now: () => Date; handled: Set<string>; log: (m: string) => void;
   /** Read for each check, so a key pinned with --trust-vault counts without a restart. */
   ownerKey?: () => OwnerKey | null;
+  /** SPEC-s6 "Test a copy": where job folders are, and the run locks shared with the scheduler. */
+  outputDir?: string; running?: Set<string>;
+  space?: (dir: string) => { free: number; total: number };
 }): Promise<void> {
   const { orders } = await d.client.getOrders();
   for (const o of orders ?? []) {
     if (!o || typeof o.id !== 'string' || !ID.test(o.id) || d.handled.has(o.id)) continue;
+    if (o.kind === 'cjob-test') {
+      if (!d.outputDir || !d.running || d.running.has(`test-order:${o.id}`)) continue;
+      try { await d.client.postState(o.id, 'working', ''); } catch { continue; }
+      await answerTestOrder({ ...d, ownerKey: d.ownerKey ?? readOwnerKey, outputDir: d.outputDir, running: d.running }, o);
+      continue;
+    }
     // The site unreachable: leave the order for the next check rather than answer it half.
     try { await d.client.postState(o.id, 'working', ''); } catch { continue; }
     let ok = false; let reason = ''; let reply: string | undefined; let def: JobDefinition | undefined;

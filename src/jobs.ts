@@ -542,7 +542,8 @@ async function runFileJob(
       if (/^[A-Za-z0-9_-]{22}\.part$/.test(name)) fs.unlinkSync(path.join(dir, name));
       // Review r1 B1 (SPEC-s4): a crash mid-check or mid-seal left a plain copy or a temporary
       // database; with sealing on, no plain copy may outlive its run.
-      if (file.backup && (/^[A-Za-z0-9_-]{22}\.file$/.test(name) || /^[0-9a-f]{24}\.db\.tmp$/.test(name))) {
+      // SPEC-s6: a "Test a copy" cut short left its opened file.
+      if (file.backup && (/^[A-Za-z0-9_-]{22}\.file$/.test(name) || /^[0-9a-f]{24}\.db\.tmp$/.test(name) || /^[0-9a-f]{24}\.test\.tmp$/.test(name))) {
         fs.unlinkSync(path.join(dir, name));
       }
     }
@@ -673,7 +674,8 @@ async function keepBackup(run: LocalJobRun, def: JobDefinition, file: JobFile, d
   }
   if (b.deliver_to) {
     try {
-      run.delivered_name = deliver({ sealed, jobDir: dir, folder: b.deliver_to, jobName: def.name, keep: file.keep, now: nowFn() });
+      run.delivered_name = deliver({ sealed, jobDir: dir, folder: b.deliver_to, jobName: def.name, keep: file.keep, now: nowFn(),
+        plainSha256: run.sha256!, bytes: run.bytes, profile: b.profile, kitKey: b.kit_key });
       run.backup.delivered = true;
     } catch (e) {
       run.ok = false;

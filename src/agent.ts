@@ -863,7 +863,8 @@ class AgentDaemon {
           .catch(() => console.error('[wundervault-agent] Computer jobs could not run this time'));
         try {
           await handleComputerOrders({ client: c.client, store: cjobs, fingerprint, open: c.open,
-            now: () => new Date(), handled: handledOrders, log: (m) => console.error(`[wundervault-agent] ${m}`) });
+            now: () => new Date(), handled: handledOrders, log: (m) => console.error(`[wundervault-agent] ${m}`),
+            outputDir: c.route.outputDir, running: jobRunning });
         } catch { console.error('[wundervault-agent] Computer job orders could not be fetched this time'); }
       });
     }
@@ -2249,6 +2250,7 @@ if (invokedDirectly && !process.env.WUNDERVAULT_AGENT_NO_AUTOSTART) {
 Wundervault secret broker ${VERSION}
 
 Usage: wundervault-agent [--pair] [--run-jobs [off]] [--trust-vault] [--unpair] [--enrol] [--migrate [--finish]] [--destinations]
+       wundervault-agent --recover COPY.age [--copies LIST] [--out FILE]
 
 With no arguments it runs as the secret broker: the process that holds your agents'
 credentials so the agents cannot read them. It is normally started by systemd as the
@@ -2277,10 +2279,50 @@ credentials so the agents cannot read them. It is normally started by systemd as
                 so your agents cannot read it. The page is opened and then DELETED,
                 because it is a copy your agents could otherwise read.
   --keep        With --destinations: leave the page on disk instead.
+  --recover     Open a backup copy with your backup key when the vault is down. Checks the
+                copy against its .copies.json list (kept beside it), opens it, re-runs its
+                checks and writes the backup next to it (or to --out). Needs no vault,
+                no network and no running helper. The key is asked for, never typed
+                on the command line.
 
 State lives in ${systemRoot()} and is readable only by ${SYSTEM_ACCOUNT}.
 `);
     process.exit(0);
+  }
+
+  if (argv.includes('--recover')) {
+    // SPEC-s6 Layer 4: no vault, no daemon, no network, no helper state. The key is read from a
+    // hidden prompt (or stdin when piped), never from the command line.
+    const { recover, IDENTITY } = await import('./restore.js');
+    const fsMod = await import('node:fs');
+    const val = (flag: string) => { const i = argv.indexOf(flag); return i >= 0 && argv[i + 1] && !argv[i + 1]!.startsWith('--') ? argv[i + 1] : undefined; };
+    const copy = val('--recover');
+    if (!copy) { console.error('Usage: wundervault-agent --recover COPY.age [--copies LIST.copies.json] [--out FILE]'); process.exit(2); }
+    const readKey = async (): Promise<string> => {
+      if (!process.stdin.isTTY) {
+        const text = fsMod.readFileSync(0, 'utf8');
+        return text.split(/\r?\n/).map((l) => l.trim()).find((l) => IDENTITY.test(l)) ?? '';
+      }
+      process.stderr.write('Paste your backup key (it starts AGE-SECRET-KEY-PQ-1; it will not show), then press Enter: ');
+      return new Promise((resolve) => {
+        let buf = '';
+        process.stdin.setRawMode(true); process.stdin.resume(); process.stdin.setEncoding('utf8');
+        const done = (v: string) => { process.stdin.setRawMode(false); process.stdin.pause(); process.stdin.off('data', on); process.stderr.write('\n'); resolve(v); };
+        const on = (ch: string) => {
+          for (const c of ch) {
+            if (c === '\r' || c === '\n') return done(buf);
+            if (c === '\u0003') { process.stderr.write('\n'); process.exit(130); }
+            if (c === '\u007f' || c === '\b') buf = buf.slice(0, -1); else buf += c;
+          }
+        };
+        process.stdin.on('data', on);
+      });
+    };
+    const code = await recover({ copy, copies: val('--copies'), out: val('--out') }, {
+      readKey, say: (l) => console.log(l),
+      freeBytes: (dir) => { const st = fsMod.statfsSync(dir); return st.bavail * st.bsize; },
+    });
+    process.exit(code);
   }
 
   if (argv.includes('--destinations')) {
