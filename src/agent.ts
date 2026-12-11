@@ -2503,13 +2503,24 @@ State lives in ${systemRoot()} and is readable only by ${SYSTEM_ACCOUNT}.
     void (async () => {
       const { trustVault } = await import('./pair.js');
       try {
-        const done = await trustVault({ askCode: (fp) => {
+        const done = await trustVault({ ready: async (fp, again) => {
+          // 2.12.1: the fingerprint comes FIRST, before anything is fetched (owner 12-11: the vault makes
+          // the code only after you say the fingerprints match, so the old order said "Not found.").
+          if (!again) {
+            console.log('');
+            console.log(`  This device's fingerprint: ${fp}`);
+            console.log('  In your vault, open this device and press "Trust this device". If the fingerprint');
+            console.log('  it shows is exactly this one, press "The fingerprints match" there.');
+          } else {
+            console.log('  No code is waiting yet. Press "The fingerprints match" in your vault first.');
+          }
           console.log('');
-          console.log(`  This device's fingerprint: ${fp}`);
-          console.log('  Your vault shows a fingerprint beside the code. If they are not exactly the same,');
-          console.log('  press Enter without typing the code: something other than this device got the offer.');
+          const answer = await askLine('  Then press Enter here (or type q to stop): ');
+          return answer.trim().toLowerCase() !== 'q';
+        }, askCode: () => {
           console.log('');
-          return askLine('  Code from your vault: ');
+          console.log('  Found it. Your vault now shows a short code.');
+          return askLine('  Type the code from your vault: ');
         } });
         console.log('');
         console.log(`  This device now trusts your vault (key ${done.id}). Jobs you approve can run here.`);

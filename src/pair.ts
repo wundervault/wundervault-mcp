@@ -27,6 +27,8 @@ import { VERSION } from './version.js';
 
 const UA = `WunderVault-Agent-Daemon/${VERSION}`;
 const TIMEOUT = 20_000;
+/** 2.12.1: how long --trust-vault keeps offering "press Enter to look again" (the vault's code lasts 10 minutes). */
+const OFFER_WAIT_MS = 10 * 60_000;
 const MAX_RESPONSE_BYTES = 256 * 1024;
 
 export function pairedMarkerPath(): string {
@@ -409,18 +411,46 @@ export async function burnClaim(code: string, apiKeyHmac: string): Promise<boole
  * card, the vault seals its key offer to this device and shows a code, and this asks for it.
  * Root only, like --pair: it writes next to the broker key.
  */
-export async function trustVault(opts: { askCode: (fingerprint: string) => Promise<string>; now?: () => number }): Promise<{ id: string }> {
+export async function trustVault(opts: {
+  askCode: (fingerprint: string) => Promise<string>;
+  now?: () => number;
+  /**
+   * 2.12.1 (owner 12-11): shown BEFORE anything is fetched. The vault seals its offer only after the owner
+   * says the fingerprints match, so the device must show its fingerprint first. Resolves when the owner
+   * says to look for the code (true), or to stop (false). Called again, with `again` set, while none is waiting.
+   */
+  ready?: (fingerprint: string, again: boolean) => Promise<boolean>;
+  /** Tests only: the offer fetch. */
+  fetchOffer?: (url: string) => Promise<string | null>;
+}): Promise<{ id: string }> {
   const rec = readPaired();
   if (!rec) throw new Error('This device is not paired. Run --pair: it includes this step.');
   const identity = loadOrCreateIdentity();
   if (identity.fingerprint !== rec.fingerprint) {
     throw new Error('This device\'s key is not the one that was paired. Run --pair again.');
   }
-  const res = await getJson(`${rec.origin}/api/broker/owner-pin/${encodeURIComponent(identity.fingerprint)}`);
-  const offer = typeof res?.owner_pin === 'string' ? res.owner_pin : '';
+  const url = `${rec.origin}/api/broker/owner-pin/${encodeURIComponent(identity.fingerprint)}`;
+  const fetchOffer = opts.fetchOffer ?? (async (u: string) => {
+    const resp = await fetch(u, { headers: { 'user-agent': UA }, signal: AbortSignal.timeout(TIMEOUT) });
+    if (resp.status === 404) return null;   // none waiting yet: ask again, never a bare "Not found."
+    const text = await readCapped(resp, u);
+    let parsed: any = null;
+    try { parsed = JSON.parse(text); } catch { /* reported below */ }
+    if (!resp.ok) throw new Error(parsed?.detail ?? `HTTP ${resp.status} from ${u}`);
+    return typeof parsed?.owner_pin === 'string' ? parsed.owner_pin : null;
+  });
+  let offer = '';
+  const startedAt = (opts.now ?? Date.now)();
+  for (let again = false; ; again = true) {
+    if (opts.ready && !(await opts.ready(identity.fingerprint, again))) throw new Error('Stopped. Nothing was changed.');
+    // Past 10 minutes no fetch: the code any compare made has run out (review r1 F8).
+    if (again && (opts.now ?? Date.now)() - startedAt > OFFER_WAIT_MS) break;
+    offer = (await fetchOffer(url)) ?? '';
+    if (offer || !opts.ready) break;
+  }
   if (!offer || !Buffer.from(offer.slice(0, 8), 'base64').subarray(0, 4).equals(Buffer.from('WVB2'))) {
-    throw new Error('Your vault has no code waiting for this device. On its card in Devices, press '
-      + '"Trust this device" first, then run this again within 10 minutes.');
+    throw new Error('Your vault has no code waiting for this device. In Devices, open this device, press '
+      + '"Trust this device", check the fingerprints, then run this again within 10 minutes.');
   }
   let opened: Buffer;
   try { opened = openBrokerBlob(identity.privateKeyPem, offer); } catch {
