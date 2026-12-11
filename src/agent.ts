@@ -841,7 +841,7 @@ class AgentDaemon {
       })();
       // SPEC-devices C: report host keys + trusted owner key now and every 6 hours (a --trust-vault
       // shows up at the next report; the page's "Trusts your vault" reads it). Failures are quiet.
-      // Checked every 5 minutes, sent when something changed (so a --trust-vault shows within minutes)
+      // Checked every minute, sent when something changed (so pairing or --trust-vault shows within a minute)
       // or every 6 hours anyway.
       void (async () => {
         let sent = ''; let sentAt = 0;
@@ -850,7 +850,9 @@ class AgentDaemon {
           if (text !== sent || Date.now() - sentAt > 6 * 3_600_000) {
             try { await client.putFacts(facts); sent = text; sentAt = Date.now(); } catch { /* next time */ }
           }
-          await new Promise<void>((r) => { const t = setTimeout(r, 5 * 60_000); t.unref?.(); });
+          // Every minute (sent only when changed): right after pairing the Devices card otherwise waited up to five
+          // minutes to learn that the device trusts the vault (rehearsal 12-11).
+          await new Promise<void>((r) => { const t = setTimeout(r, 60_000); t.unref?.(); });
         }
       })();
     } catch (e) {
