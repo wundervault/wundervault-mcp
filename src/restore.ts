@@ -39,8 +39,11 @@ export const copiesListName = (safe: string, jobId: string) => `${safe}.${jobId.
 /** Written to a temp name and renamed, so a reader never sees half a list. */
 export function writeCopiesList(folder: string, listName: string, list: CopiesList): void {
   const tmp = path.join(folder, `.${listName}.${randomBytes(6).toString('hex')}.tmp`);
-  fs.writeFileSync(tmp, JSON.stringify(list, null, 1) + '\n', { mode: 0o640, flag: 'wx' });
+  // Review s6 r2 B1: on disk before the rename, and the rename itself on disk, so a power cut keeps it.
+  const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o640);
+  try { fs.writeSync(fd, JSON.stringify(list, null, 1) + '\n'); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
   try { fs.renameSync(tmp, path.join(folder, listName)); } catch (e) { fs.rmSync(tmp, { force: true }); throw e; }
+  try { const d = fs.openSync(folder, 'r'); try { fs.fsyncSync(d); } finally { fs.closeSync(d); } } catch { /* not every system syncs a folder */ }
 }
 
 // ── opening a copy ─────────────────────────────────────────────────────────
@@ -221,14 +224,23 @@ function sha256File(p: string): string {
   return h.digest('hex');
 }
 
-/** Never overwrites: a hard link fails if `out` exists; a drive without hard links (exFAT) gets an exclusive copy. */
+/**
+ * Never overwrites: a hard link fails if `out` exists. A drive without hard links (exFAT) gets a
+ * rename from the work folder beside it (same drive: atomic, no second copy — review s6 r2 F2), after
+ * a last check that nothing appeared there.
+ */
 function publish(tmp: string, out: string): void {
   try { fs.linkSync(tmp, out); return; } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
     if (code !== 'EPERM' && code !== 'ENOTSUP' && code !== 'EOPNOTSUPP' && code !== 'ENOSYS') throw e;
   }
-  try { fs.copyFileSync(tmp, out, fs.constants.COPYFILE_EXCL); fs.chmodSync(out, 0o600); }
-  catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EEXIST') fs.rmSync(out, { force: true }); throw e; }
+  if (fs.existsSync(out)) throw Object.assign(new Error(`${out} appeared meanwhile`), { code: 'EEXIST' });
+  fs.renameSync(tmp, out);
+}
+
+/** This boot's id where the system has one (Linux), so a process id from before a restart counts as dead. */
+function bootId(): string {
+  try { return fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(); } catch { return ''; }
 }
 
 /**
@@ -242,7 +254,11 @@ export function sweepRecoverLeftovers(dir: string): void {
     try {
       if (!fs.lstatSync(w).isDirectory()) continue;
       let pid = 0;
-      try { pid = Number(fs.readFileSync(path.join(w, 'pid'), 'utf8')); } catch {
+      try {
+        const [p, boot] = fs.readFileSync(path.join(w, 'pid'), 'utf8').trim().split(' ');
+        // Review s6 r2 B3: after a restart the same number is another process.
+        pid = boot && bootId() && boot !== bootId() ? -1 : Number(p);
+      } catch {
         // Killed before it was written, or another recover that just started: only once it's a minute old.
         if (Date.now() - fs.lstatSync(w).mtimeMs < 60_000) continue;
       }
@@ -268,12 +284,13 @@ export async function recover(args: { copy: string; copies?: string; out?: strin
   const out = path.resolve(args.out ?? copy.replace(/\.age$/, '') + ext);
   if (fs.existsSync(out)) { io.say(`${out} already exists; nothing was written. Give another place with --out.`); return 2; }
   const outDir = path.dirname(out);
+  // Review s6 r2 F3: a killed earlier recover's work is cleared BEFORE counting free space.
+  sweepRecoverLeftovers(outDir);
   if (io.freeBytes(outDir) < v.entry.bytes + RESERVE) {
     io.say(`Not enough free space in ${outDir}: the opened copy needs ${sizeWords(v.entry.bytes)} plus 1 GB to spare.`); return 4;
   }
-  sweepRecoverLeftovers(outDir);
   const work = fs.mkdtempSync(path.join(outDir, '.wv-recover-'));
-  fs.writeFileSync(path.join(work, 'pid'), String(process.pid), { mode: 0o600 });
+  fs.writeFileSync(path.join(work, 'pid'), `${process.pid} ${bootId()}`, { mode: 0o600 });
   const tmp = path.join(work, 'copy');
   const room = (n: number) => io.freeBytes(outDir) >= n + RESERVE / 2;
   try {

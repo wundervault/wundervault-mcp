@@ -766,3 +766,21 @@ describe('review s6 r1', () => {
     expect(fs.existsSync(fresh)).toBe(true);
   });
 });
+
+describe('review s6 r2', () => {
+  it('F3: a dead recover work folder is cleared before free space is counted', async () => {
+    const r = dir(); const to = path.join(r, 'to'); fs.mkdirSync(to);
+    const a = await deliverOne(r, to, 'job_aaaaaaaa', 'Site', 2, new Date(Date.UTC(2026, 11, 10, 1)), 'small');
+    const dead = path.join(to, '.wv-recover-DDDDDD'); fs.mkdirSync(dead); fs.writeFileSync(path.join(dead, 'pid'), '999999999');
+    // Free space is short while the dead work folder is there.
+    const freeBytes = () => (fs.existsSync(dead) ? 0 : 1e12);
+    expect(await recover({ copy: a }, { readKey: async () => IDENTITY, say: () => {}, freeBytes })).toBe(0);
+  });
+  it.skipIf(!fs.existsSync('/proc/sys/kernel/random/boot_id'))('B3: a work folder from before a restart is cleared even if its pid is alive now', () => {
+    const r = dir();
+    const old = path.join(r, '.wv-recover-EEEEEE'); fs.mkdirSync(old);
+    fs.writeFileSync(path.join(old, 'pid'), `${process.pid} 00000000-0000-0000-0000-000000000000`);
+    sweepRecoverLeftovers(r);
+    expect(fs.existsSync(old)).toBe(false);
+  });
+});

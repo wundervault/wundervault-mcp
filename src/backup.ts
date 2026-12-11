@@ -404,11 +404,17 @@ export function deliver(opts: { sealed: string; jobDir: string; folder: string; 
   const listOf = (copies: CopyEntry[]) => ({ v: 1 as const, job: opts.jobName, profile: opts.profile, copies: [...copies].reverse() });
   writeCopiesList(opts.folder, listName, listOf(rec.copies));
   fs.renameSync(tmp, path.join(opts.folder, name));
-  while (rec.names.length > opts.keep) {
-    const old = rec.names.shift()!;
+  // Review s6 r2 F1: a copy that couldn't be deleted stays tracked and listed; the next delivery tries again.
+  const surplus = rec.names.slice(0, Math.max(0, rec.names.length - opts.keep));
+  for (const old of surplus) {
     const p = path.join(opts.folder, old);
-    try { const s = fs.lstatSync(p); if (s.isFile()) fs.unlinkSync(p); } catch { /* already gone */ }
-    rec.copies = rec.copies.filter((c) => c.file !== old);
+    let gone = false;
+    try { const s = fs.lstatSync(p); if (s.isFile()) fs.unlinkSync(p); gone = true; }
+    catch (e) { gone = (e as NodeJS.ErrnoException).code === 'ENOENT'; }
+    if (gone) {
+      rec.names = rec.names.filter((n) => n !== old);
+      rec.copies = rec.copies.filter((c) => c.file !== old);
+    }
   }
   writeCopiesList(opts.folder, listName, listOf(rec.copies));
   const t = `${recFile}.${randomBytes(6).toString('hex')}.tmp`;
