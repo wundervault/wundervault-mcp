@@ -256,7 +256,9 @@ export async function checkCopy(opts: {
   try {
     const byName = new Map(members.map((m) => [m.name, m]));
     if (opts.profile === 'site-wundervault') {
-      for (const need of ['.env', 'MANIFEST']) if (!byName.has(need)) throw new Error(`the backup has no ${need}`);
+      // 12-14: the site's own backup (wv-backup) names them env and ORACLE_MANIFEST; the first night failed on this.
+      if (!byName.has('.env') && !byName.has('env')) throw new Error('the backup has no .env');
+      if (!byName.has('MANIFEST') && !byName.has('ORACLE_MANIFEST')) throw new Error('the backup has no MANIFEST');
       if (!members.some((m) => m.sqlite)) throw new Error('the backup has no database');
     }
     if (sums !== undefined) {

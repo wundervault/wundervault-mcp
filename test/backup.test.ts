@@ -92,6 +92,23 @@ describe('checks (check 4, 5)', () => {
     expect(Object.values(r.rows!)).toEqual([30]);
     expect(JSON.stringify(r)).not.toMatch(/site\.db|"t"/);           // review r1 F5: no names kept
   });
+  it('12-14: the real site backup (wv-backup: env, ORACLE_MANIFEST, plain names) passes', async () => {
+    // The first night failed: the check wanted .env and MANIFEST, which only this file's own fixture had.
+    const root = dir();
+    const d = path.join(root, 'real'); fs.mkdirSync(d);
+    fs.writeFileSync(path.join(d, 'env'), 'WUNDERVault_SECRET_KEY=1\n');
+    fs.writeFileSync(path.join(d, 'deleted_accounts.txt'), '');
+    fs.writeFileSync(path.join(d, 'listmonk.sql'), '-- dump\n');
+    fs.writeFileSync(path.join(d, 'ORACLE_MANIFEST'), 'taken=x\nmethod=sqlite3_backup_api\n');
+    await sqlite(path.join(d, 'wundervault.db'), 12);
+    const names = ['deleted_accounts.txt', 'env', 'listmonk.sql', 'ORACLE_MANIFEST', 'wundervault.db'];
+    fs.writeFileSync(path.join(d, 'SHA256SUMS'), names.map((f) => `${sha(fs.readFileSync(path.join(d, f)))}  ${f}`).join('\n') + '\n');
+    const out = path.join(root, 'real.tgz');
+    // Plain names, as wv-backup writes them (tar -C W -czf - -- $(ls -1)), not ./names.
+    execFileSync('tar', ['--numeric-owner', '--owner=0', '--group=0', '-C', d, '-czf', out, '--', ...names, 'SHA256SUMS']);
+    const r = await check(out, 'site-wundervault');
+    expect(r.databases).toBe(1);
+  });
   it('empty', async () => {
     const f = path.join(dir(), 'e'); fs.writeFileSync(f, '');
     await expect(checkCopy({ file: f, bytes: 0, sha256: sha(Buffer.alloc(0)), profile: 'opaque', tmpDir: dir(), room })).rejects.toThrow('the backup is empty');
