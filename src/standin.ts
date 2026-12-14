@@ -18,7 +18,7 @@ import { pinnedLookup, resolvePinned } from './http-broker.js';
 
 // ── the LSE profile ──────────────────────────────────────────────────────────
 
-type Api = 'vault' | 'v3';
+type Api = 'vault' | 'v3' | 'web';
 interface Operation { id: string; api: Api; method: 'GET' | 'POST'; segs: string[] }
 
 const VAULT_GET = ['meta', 'catalog', 'reference', 'usage', 'candles', 'series', 'ref/:name', 'options/chain',
@@ -32,8 +32,12 @@ export interface Profile {
   id: string;
   name: string;
   /** First path segment → the provider origin it goes to. */
-  hosts: Record<Api, { host: string; port: number }>;
+  hosts: Partial<Record<Api, { host: string; port: number }>>;
   keyHeader: string;
+  /** SPEC-1.20 G2: the key goes as `Authorization: Bearer <key>` (the task sends its stand-in the same way). */
+  bearer?: boolean;
+  /** SPEC-1.20 G2: one website the owner approved; any path, GET or POST, the body passed as sent (1 MB). */
+  open?: boolean;
   operations: Operation[];
   query: Set<string>;
   requestHeaders: Set<string>;
@@ -71,6 +75,29 @@ export const LSE_PROFILE: Profile = {
 };
 
 export const PROFILES: Record<string, Profile> = { lse: LSE_PROFILE };
+/** Stand-in profiles a request may name: the fixed ones, and web (one website, approved on the card). */
+export const STANDIN_PROFILES = ['lse', 'web'] as const;
+
+// SPEC-1.20 G2: any web API key, limited to the one website the owner approved. A DNS name only (no
+// address, no port): the gate resolves it once and refuses internal addresses, as for LSE.
+export const WEB_HOST = /^(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
+// The header the key goes in: bearer, or one plain header name that isn't one the gate itself sets.
+export const WEB_HEADER = /^[a-z][a-z0-9_-]{1,40}$/;
+const WEB_HEADER_DENY = new Set(['host', 'content-length', 'content-type', 'transfer-encoding', 'connection', 'accept-encoding',
+  'cookie', 'te', 'upgrade', 'proxy-authorization', 'authorization']);
+export const webHeaderOk = (h: unknown): h is string => h === 'bearer' || (typeof h === 'string' && WEB_HEADER.test(h) && !WEB_HEADER_DENY.has(h));
+export function webProfile(host: string, header: string): Profile {
+  if (!WEB_HOST.test(host) || !webHeaderOk(header)) throw new Error('a web stand-in needs a website name and a header');
+  return {
+    id: 'web', name: host, hosts: { web: { host, port: 443 } }, open: true,
+    keyHeader: header === 'bearer' ? 'authorization' : header, bearer: header === 'bearer',
+    operations: [{ id: 'web/GET', api: 'web', method: 'GET', segs: [] }, { id: 'web/POST', api: 'web', method: 'POST', segs: [] }],
+    query: new Set(), requestHeaders: new Set(['accept', 'accept-language', 'range', 'if-none-match', 'if-match', 'if-modified-since',
+      'if-unmodified-since', 'idempotency-key', 'user-agent', 'content-type']),
+    postFields: new Set(), limits: { requests: 100_000, bytes: 50 * 2 ** 30, concurrent: 16 },
+    keyEnv: ['WV_API_KEY', 'WV_API_KEY_2', 'WV_API_KEY_3', 'WV_API_KEY_4'],
+  };
+}
 export const MAX_STANDINS = 4;
 
 // ── matching ────────────────────────────────────────────────────────────────
@@ -95,12 +122,37 @@ export function matchRequest(profile: Profile, method: string, target: string): 
   const rawQuery = q < 0 ? '' : target.slice(q + 1);
   const raw = rawPath.slice(1).split('/');
   const segs: string[] = [];
-  for (const r of raw) {
+  for (const [i, r] of raw.entries()) {
+    // Review G r1 F8: on one approved website an encoded slash is a normal identifier (GitLab's group%2Fproject);
+    // it is decoded once and sent encoded again, so it never becomes a second segment.
+    if (profile.open) {
+      if (/%(25|5c|00)/i.test(r) || r.includes('\\') || r.length > 1024) return { ok: false, status: 403, reason: 'encoded path' };
+      let w: string;
+      try { w = decodeURIComponent(r); } catch { return { ok: false, status: 400, reason: 'bad path' }; }
+      if (w === '' && i === raw.length - 1) { segs.push(w); continue; }
+      if (!w || CTRL.test(w) || w === '.' || w === '..' || /[\\]/.test(w)) return { ok: false, status: 403, reason: 'bad path' };
+      segs.push(w); continue;
+    }
     if (/%(2f|2e|25|5c|00)/i.test(r) || r.includes('\\')) return { ok: false, status: 403, reason: 'encoded path' };
     let d: string;
     try { d = decodeURIComponent(r); } catch { return { ok: false, status: 400, reason: 'bad path' }; }
     if (!SEG.test(d) || d === '.' || d === '..') return { ok: false, status: 403, reason: 'bad path' };
     segs.push(d);
+  }
+  if (profile.open) {
+    // G2: any path of plain segments on the one website; any query of printable names and values, rebuilt.
+    const op = profile.operations.find((o) => o.method === method);
+    if (!op) return { ok: false, status: 403, reason: 'operation not allowed' };
+    const out = new URLSearchParams(); let n = 0;
+    if (rawQuery) {
+      let parsed: URLSearchParams;
+      try { parsed = new URLSearchParams(rawQuery); } catch { return { ok: false, status: 400, reason: 'bad query' }; }
+      for (const [k, v] of parsed) {
+        if (++n > 100 || k.length > 128 || v.length > 2048 || CTRL.test(k) || CTRL.test(v)) return { ok: false, status: 403, reason: 'query not allowed' };
+        out.append(k, v);
+      }
+    }
+    return { ok: true, op, api: 'web', path: '/' + segs.map(encodeURIComponent).join('/'), query: out.toString() };
   }
   const api = segs[0];
   if (api !== 'vault' && api !== 'v3') return { ok: false, status: 404, reason: 'unknown host' };
@@ -162,7 +214,7 @@ function sameKey(a: string, b: string): boolean {
 // ── the gate ────────────────────────────────────────────────────────────────
 
 export interface UpstreamRequest {
-  host: string; port: number; method: string; path: string; headers: Record<string, string>; body?: string;
+  host: string; port: number; method: string; path: string; headers: Record<string, string>; body?: string | Buffer;
   /** Aborted when the run ends (review r2 F2): nothing is sent after that. */
   signal?: AbortSignal;
 }
@@ -230,7 +282,8 @@ export async function startGate(opts: {
       if (closed) return refuse(res, 401, 'run ended');
       if (now() > opts.deadlineMs) return refuse(res, 429, 'time limit for this run');   // spec check 7 (review r2 F3)
       // Which stand-in, compared in constant time against each. Not a stand-in of this run: 401.
-      const presented = req.headers[profile.keyHeader];
+      const raw = req.headers[profile.keyHeader];
+      const presented = typeof raw === 'string' && profile.bearer ? (/^Bearer (\S+)$/.exec(raw)?.[1] ?? '') : raw;
       const real = typeof presented === 'string'
         ? keys.find((k) => sameKey(k.standin, presented))?.value : undefined;
       if (!real) return refuse(res, 401, 'unknown stand-in key');
@@ -241,8 +294,13 @@ export async function startGate(opts: {
       if (inFlight >= profile.limits.concurrent) return refuse(res, 429, 'too many requests at once'); // review r1 B3
       inFlight++;
       try {
-      let body: string | undefined;
-      if (m.op.method === 'POST') {
+      let body: string | Buffer | undefined;
+      if (m.op.method === 'POST' && profile.open) {
+        // G2: passed as sent (1 MB at most), with the task's content-type; the key is never in it.
+        const chunks: Buffer[] = []; let n = 0;
+        for await (const c of req) { n += (c as Buffer).length; if (n > 1 << 20) return refuse(res, 413, 'body too large'); chunks.push(c as Buffer); }
+        body = Buffer.concat(chunks);
+      } else if (m.op.method === 'POST') {
         const chunks: Buffer[] = []; let n = 0;
         for await (const c of req) { n += (c as Buffer).length; if (n > 2048) return refuse(res, 413, 'body too large'); chunks.push(c as Buffer); }
         const checked = checkPostBody(profile, Buffer.concat(chunks));
@@ -254,10 +312,13 @@ export async function startGate(opts: {
       for (const [k, v] of Object.entries(req.headers)) {
         if (profile.requestHeaders.has(k) && typeof v === 'string' && v.length <= 512 && !CTRL.test(v)) headers[k] = v;
       }
-      headers[profile.keyHeader] = real;
+      headers[profile.keyHeader] = profile.bearer ? `Bearer ${real}` : real;
       headers['accept-encoding'] = 'identity';
-      if (body !== undefined) { headers['content-type'] = 'application/json'; headers['content-length'] = String(Buffer.byteLength(body)); }
-      const dest = profile.hosts[m.api];
+      if (body !== undefined) {
+        if (!profile.open || !headers['content-type']) headers['content-type'] = 'application/json';
+        headers['content-length'] = String(Buffer.byteLength(body));
+      }
+      const dest = profile.hosts[m.api]!;
       const up = await upstream({ host: dest.host, port: dest.port, method: m.op.method,
         path: m.path + (m.query ? '?' + m.query : ''), headers, ...(body !== undefined ? { body } : {}), signal: ended.signal });
       if (closed) { up.destroy(); return refuse(res, 401, 'run ended'); }
@@ -284,7 +345,7 @@ export async function startGate(opts: {
         try {
           const j = JSON.parse(text) as Record<string, unknown>;
           const u = j.download_url;
-          const base = `https://${profile.hosts.v3.host}/`;
+          const base = `https://${profile.hosts.v3!.host}/`;
           if (typeof u === 'string' && u.startsWith(base)) { j.download_url = '/' + u.slice(base.length); text = JSON.stringify(j); }
         } catch { /* not JSON after all: passed as is */ }
         const b = Buffer.from(text);
@@ -332,7 +393,8 @@ export async function startGate(opts: {
   await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
   const port = (server.address() as { port: number }).port;
   const base = `http://127.0.0.1:${port}`;
-  const env: Record<string, string> = { WV_STANDIN_URL: base, LSE_DATA_URL: base, LSE_VAULT_URL: base + '/vault' };
+  const env: Record<string, string> = profile.open ? { WV_STANDIN_URL: base }
+    : { WV_STANDIN_URL: base, LSE_DATA_URL: base, LSE_VAULT_URL: base + '/vault' };
   keys.forEach((k, i) => { env[profile.keyEnv[i]!] = k.standin; });
   return {
     port, env, standins: keys.map((k) => k.standin), stats,

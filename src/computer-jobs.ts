@@ -13,6 +13,7 @@
  * relays bytes it cannot read.
  */
 import { openSignedOrder, readOwnerKey, type OwnerKey } from './owner-key.js';
+import { newer, versionParts } from './broker-update.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -27,7 +28,13 @@ import { jobCertificate } from './ssh-cert.js';
 import { isSshHostKey, knownHostsLine, normalizeSshTarget } from './ssh-pin.js';
 import { JOBS_ACCOUNT, isLoopback, loopbackGuard, ownHostKeys, readJobsHere, type JobsHere } from './jobs-here.js';
 import { IDENTITY, testNewestCopy } from './restore.js';
-import { MAX_STANDINS, PROFILES, dispatcherLine, startGate, type Gate, type Upstream } from './standin.js';
+import { MAX_STANDINS, PROFILES, WEB_HOST, dispatcherLine, startGate, webHeaderOk, webProfile, type Gate, type Profile, type Upstream } from './standin.js';
+/** The profile a job's stand-ins use: a fixed one, or web for the one website the owner approved (SPEC-1.20 G2). */
+function profileFor(standins: StandinRef[]): Profile | null {
+  const f = standins[0]!;
+  if (f.profile !== 'web') return PROFILES[f.profile] ?? null;
+  try { return webProfile(f.host ?? '', f.header ?? ''); } catch { return null; }
+}
 export { JOBS_ACCOUNT };
 
 export const COMPUTER_ROUTE_ID = 'computer-jobs';
@@ -216,14 +223,17 @@ export function validStandins(v: unknown): StandinRef[] | null {
   if (!Array.isArray(v) || v.length < 1 || v.length > MAX_STANDINS) return null;
   const out: StandinRef[] = [];
   for (const x of v) {
-    if (!record(x) || !exact(x, STANDIN_KEYS) || typeof x.profile !== 'string' || !Object.hasOwn(PROFILES, x.profile) ||
+    const web = record(x) && x.profile === 'web';
+    if (!record(x) || !exact(x, web ? [...STANDIN_KEYS, 'host', 'header'] : STANDIN_KEYS) || typeof x.profile !== 'string' ||
+        (!web && !Object.hasOwn(PROFILES, x.profile)) || (web && (typeof x.host !== 'string' || !WEB_HOST.test(x.host) || !webHeaderOk(x.header))) ||
         typeof x.entry_id !== 'string' || !ID.test(x.entry_id) || typeof x.name !== 'string' || !STANDIN_NAME.test(x.name) ||
         !Number.isInteger(x.generation) || (x.generation as number) < 1 || (x.generation as number) > 1e9 ||
         typeof x.value !== 'string' || x.value.length < 1 || x.value.length > 4096 || /[\u0000-\u001f\u007f]/.test(x.value)) {
       return null;
     }
-    if (out.some((y) => y.entry_id === x.entry_id) || out.some((y) => y.profile !== x.profile)) return null;
-    out.push({ profile: x.profile, entry_id: x.entry_id, name: x.name, generation: x.generation as number, value: x.value });
+    if (out.some((y) => y.entry_id === x.entry_id) || out.some((y) => y.profile !== x.profile || y.host !== x.host || y.header !== x.header)) return null;
+    out.push({ profile: x.profile, entry_id: x.entry_id, name: x.name, generation: x.generation as number, value: x.value,
+      ...(web ? { host: x.host as string, header: x.header as string } : {}) });
   }
   return out;
 }
@@ -478,6 +488,43 @@ export function openWipeOrder(ciphertext: string, fingerprint: string, nowMs: nu
   return { ok: true, order_id: o.order_id };
 }
 
+/** Device-route update orders this process handed to the updater (a restart forgets: the status file then answers). */
+const deviceUpdatesHanded = new Set<string>();
+const UPDATE_KEYS = ['v', 'type', 'broker', 'order_id', 'version', 'issued_at', 'expires_at'];
+const UPDATE_LIFETIME_MS = 24 * 60 * 60_000;
+
+/**
+ * 1.20 A2: "Update now" for a device on its own route (it may have no agent). Sealed to this device (WVB2) and
+ * signed by the owner key this device trusts, like its job orders; the site only relays it. Same checks as
+ * the agent-route update order: this device, a well-formed newer version, inside its 24-hour life. The
+ * updater then checks the signed release itself; this order only says "this version, now".
+ */
+export function openDeviceUpdateOrder(ciphertext: string, fingerprint: string, nowMs: number, open: (blobB64: string) => Buffer,
+  owner: OwnerKey | null, ownVersion: string): { ok: true; order_id: string; version: string } | { ok: false; reason: string } {
+  let raw: Buffer;
+  try {
+    if (typeof ciphertext !== 'string' || ciphertext.length > 40_000) return { ok: false, reason: 'malformed' };
+    if (!Buffer.from(ciphertext, 'base64').subarray(0, 4).equals(Buffer.from('WVB2'))) return { ok: false, reason: 'not post-quantum sealed' };
+    raw = open(ciphertext);
+  } catch { return { ok: false, reason: 'could not open' }; }
+  if (raw.length > 32_000) return { ok: false, reason: 'malformed' };
+  let signed: ReturnType<typeof openSignedOrder>;
+  try { signed = openSignedOrder(raw, fingerprint, 'device-update', owner); } finally { raw.fill(0); }
+  if (!signed.ok) return signed;
+  const o = signed.value;
+  if (!record(o) || !exact(o, UPDATE_KEYS) || o.v !== 1 || o.type !== 'device-update') return { ok: false, reason: 'malformed' };
+  if (o.broker !== fingerprint) return { ok: false, reason: 'wrong computer' };
+  if (typeof o.order_id !== 'string' || !ID.test(o.order_id)) return { ok: false, reason: 'malformed' };
+  const version = versionParts(o.version); const own = versionParts(ownVersion);
+  const issued = isoMs(o.issued_at); const expires = isoMs(o.expires_at);
+  if (!version || !own || !Number.isFinite(nowMs) || !Number.isFinite(issued) || !Number.isFinite(expires) ||
+      expires <= issued || expires - issued > UPDATE_LIFETIME_MS) return { ok: false, reason: 'malformed' };
+  if (issued > nowMs + 2 * 60_000 || expires <= nowMs - 2 * 60_000) return { ok: false, reason: 'expired' };
+  // Already on it: the update this order asked for happened (a restart before the updater's status reached us).
+  if (!newer(version, own)) return { ok: false, reason: newer(own, version) ? 'not newer' : 'already on this version' };
+  return { ok: true, order_id: o.order_id, version: o.version as string };
+}
+
 /** Per open wipe order: jobs already taken off on a try that then waited for a running job. Kept so the
  *  next try still waits for THEM (review s8a r2 F1) and counts them. A restart ends their runs anyway. */
 const wipeJobsSoFar = new Map<string, string[]>();
@@ -568,7 +615,7 @@ export function passRunner(store: JobStore, deps: PassDeps): ServerRunner {
       // Stand-ins: checked again here (the stored job is re-read, never trusted), only on this device.
       const standins = def.computer.standins;
       if (standins && (def.computer.recipe !== 'run-task' || !isLoopback(dest.host) || def.argv[0] !== 'run-task-keys' ||
-          standins.length < 1 || standins.length > MAX_STANDINS || !PROFILES[standins[0]!.profile])) {
+          standins.length < 1 || standins.length > MAX_STANDINS || !profileFor(standins))) {
         return { error: 'stand-in keys are only for a task on this device' };
       }
       if (!standins && def.argv[0] === 'run-task-keys') return { error: 'the job does not match what the owner approved' };
@@ -584,7 +631,7 @@ export function passRunner(store: JobStore, deps: PassDeps): ServerRunner {
       const handle = startAgent({ ...runKey, certBlob, certOnly: true }, undefined, dest.host,
         { dir, pinnedHostKey: def.computer.host_key, pinnedUser: dest.user });
       try {
-        const profile = standins ? PROFILES[standins[0]!.profile]! : null;
+        const profile = standins ? profileFor(standins) : null;
         if (standins && profile) {
           gate = await startGate({ profile, values: standins.map((x) => x.value),
             deadlineMs: (deps.now ?? Date.now)() + def.timeout_s * 1000 + 45_000,
@@ -689,10 +736,43 @@ export async function handleComputerOrders(d: {
   /** Tests: how long a wipe waits for a running job (default 10 minutes). */
   wipeWaitMs?: number;
   space?: (dir: string) => { free: number; total: number };
+  /** 1.20 A2: Update now on this route. Absent: such an order is left for a helper that can take it. */
+  update?: { version: string; handOver: (order: { version: string; order_id: string }) => Promise<void>;
+    status: () => Promise<{ order_id: string; state: string; detail: string } | null> };
 }): Promise<void> {
   const { orders } = await d.client.getOrders();
+  // Read once per check: the updater's word on an update this route handed over (it may have restarted us).
+  const upd = d.update && (orders ?? []).some((o) => o && o.kind === 'device-update') ? await d.update.status() : null;
   for (const o of orders ?? []) {
     if (!o || typeof o.id !== 'string' || !ID.test(o.id) || d.handled.has(o.id)) continue;
+    if (o.kind === 'device-update') {
+      if (!d.update) continue;
+      // Already handed over (this process or the one before the update): pass on what the updater says.
+      if (upd && upd.order_id === o.id) {
+        try {
+          await d.client.postState(o.id, upd.state, upd.detail);
+          if (['refused', 'installed', 'rolled back', 'rollback failed', 'failed'].includes(upd.state)) d.handled.add(o.id);
+        } catch { /* next check */ }
+        continue;
+      }
+      if (deviceUpdatesHanded.has(o.id)) continue;   // handed over; the updater hasn't written its status yet
+      const u = openDeviceUpdateOrder(o.ciphertext, d.fingerprint, d.now().getTime(), d.open, (d.ownerKey ?? readOwnerKey)(), d.update.version);
+      if (!u.ok || u.order_id !== o.id) {
+        const done = !u.ok && u.reason === 'already on this version';
+        try { await d.client.postState(o.id, done ? 'installed' : 'refused', u.ok ? 'id mismatch' : u.reason); d.handled.add(o.id); } catch { /* next check */ }
+        continue;
+      }
+      try {
+        await d.update.handOver({ version: u.version, order_id: u.order_id });
+      } catch {
+        try { await d.client.postState(o.id, 'failed', 'no spool'); d.handled.add(o.id); } catch { /* next check */ }
+        continue;
+      }
+      deviceUpdatesHanded.add(o.id);
+      d.log(`update to ${u.version} handed to the updater (order ${o.id})`);
+      try { await d.client.postState(o.id, 'received', ''); } catch { /* the updater's status is relayed next check */ }
+      continue;
+    }
     if (o.kind === 'cjob-wipe') {
       if (!d.outputDir || !d.running || !d.root || d.running.has(`wipe-order:${o.id}`)) continue;
       try { await d.client.postState(o.id, 'working', ''); } catch { continue; }

@@ -1,7 +1,7 @@
 {
   "name": "@wundervault/mcp-server",
   "mcpName": "io.github.wundervault/wundervault-mcp",
-  "version": "2.13.2",
+  "version": "2.14.0",
   "description": "AI agents use your API keys, SSH keys and wallets through a local helper app, never holding them",
   "files": [
     "dist",

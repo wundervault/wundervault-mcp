@@ -49,7 +49,9 @@ export interface ComputerJobFields {
 }
 
 /** One approved key for a task: the profile it may be used with, and the value the owner sealed here. */
-export interface StandinRef { profile: string; entry_id: string; name: string; generation: number; value: string }
+export interface StandinRef { profile: string; entry_id: string; name: string; generation: number; value: string;
+  /** SPEC-1.20 G2, profile web only: the one website the owner approved, and the header the key goes in. */
+  host?: string; header?: string }
 
 /** Checks a definition: the sealed order on apply, the stored copy on every read. */
 export type JobValidator = (o: unknown, fingerprint: string, nowMs: number) =>

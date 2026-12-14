@@ -51,7 +51,7 @@ import {
   type Endpoint, type HelloSigner,
 } from './endpoint.js';
 import { loadOrCreateIdentity, logSignerFromIdentity, brokerPublicKeyObject } from './broker-key.js';
-import { startPolling, updateSpoolDir } from './broker-update.js';
+import { readUpdateStatus, startPolling, updateSpoolDir, writeUpdateRequest } from './broker-update.js';
 import { JobStore, runDue, type JobRoute } from './jobs.js';
 import { ComputerClient, computerRoute, deviceFacts, handleComputerOrders, jobsCaBinding, loadOrCreateJobsCa,
   startComputerLoop, validateStoredComputerJob } from './computer-jobs.js';
@@ -59,7 +59,7 @@ import { sweepTestLeftovers } from './restore.js';
 import { BrokerSigner } from './broker-sign.js';
 import { openBrokerBlob } from './broker-key.js';
 import { allowedOrigins } from './enrol.js';
-import { SetupRecords, bundledScript, runSetup, runRemoveOrAccept, runJobsAccess, runListKeys, runChangeCheck, sealForOwner, resultAad, checkAad, fitLines, adminDestination } from './server-setup.js';
+import { SetupRecords, bundledScript, runSetup, runRemoveOrAccept, runJobsAccess, runStep, runListKeys, runChangeCheck, sealForOwner, resultAad, checkAad, fitLines, adminDestination } from './server-setup.js';
 import type { OrderClient } from './broker-update.js';
 import { load as loadNetworkShape } from './network-store.js';
 import { BrokerOps, type ActivitySink } from './broker-ops.js';
@@ -872,7 +872,10 @@ class AgentDaemon {
         try {
           await handleComputerOrders({ client: c.client, store: cjobs, fingerprint, open: c.open,
             now: () => new Date(), handled: handledOrders, log: (m) => console.error(`[wundervault-agent] ${m}`),
-            outputDir: c.route.outputDir, running: jobRunning, root: systemRoot() });
+            outputDir: c.route.outputDir, running: jobRunning, root: systemRoot(),
+            // 1.20 A2: Update now on the device's own route; the same spool and root updater as the agent route.
+            update: { version: VERSION, handOver: (order) => writeUpdateRequest(path.join(spool, 'request.json'), order),
+              status: () => readUpdateStatus(path.join(spool, 'status.json')) } });
         } catch { console.error('[wundervault-agent] Computer job orders could not be fetched this time'); }
       });
     }
@@ -908,6 +911,8 @@ class AgentDaemon {
                 ? await runListKeys(route.ops, records.get(order.entry_id), order.destination)
                 : order.type === 'allow-jobs' || order.type === 'stop-jobs' || order.type === 'swap-jobs'
                   ? await runJobsAccess(route.ops, order, script)
+                  : order.type === 'add-step' || order.type === 'remove-step'
+                    ? await runStep(route.ops, order, script, systemRoot())
                   : await runRemoveOrAccept(route.ops, order, script);
           } catch (e) {
             outcome = { ok: false, lines: [`FAIL the helper app stopped: ${String((e as Error).message ?? e).split('\n')[0]!.slice(0, 160)}`] };
@@ -1336,6 +1341,18 @@ class AgentDaemon {
         // SPEC-d19: only the proposal's own fields; the message also carries op and the agent's token.
         const { proposalFromMessage } = await import('./device-job-request.js');
         const proposal = proposalFromMessage(msg as Record<string, unknown>);
+        // SPEC-1.20 G1: the agent tool packed the job's code; it is kept here until the owner's order names it.
+        const st = proposal.step as Record<string, unknown> | undefined;
+        if (st && typeof st === 'object' && Object.hasOwn(st, 'code')) {
+          const c = st.code as Record<string, unknown> | null;
+          if (!c || typeof c !== 'object' || Object.keys(c).join(',') !== 'bundle_b64' || typeof c.bundle_b64 !== 'string') {
+            return { error: 'step.code must be {folder: "/absolute/path"}; the agent tool packs it.' };
+          }
+          try {
+            const { storeCode } = await import('./code-bundle.js');
+            proposal.step = { ...st, code: storeCode(systemRoot(), Buffer.from(c.bundle_b64, 'base64')) };
+          } catch (e) { return { error: (e as Error).message }; }
+        }
         const { readPaired } = await import('./pair.js');
         return await ops.deviceJobRequest(proposal, readPaired()?.fingerprint ?? null) as unknown as Record<string, unknown>;
       }

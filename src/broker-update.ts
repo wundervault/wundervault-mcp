@@ -45,14 +45,14 @@ type OpenResult =
   | { ok: true; order: { version: string; order_id: string } }
   | { ok: false; reason: string };
 
-function versionParts(value: unknown): bigint[] | null {
+export function versionParts(value: unknown): bigint[] | null {
   if (typeof value !== 'string' || !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(value)) {
     return null;
   }
   return value.split('.').map(part => BigInt(part));
 }
 
-function newer(version: bigint[], own: bigint[]): boolean {
+export function newer(version: bigint[], own: bigint[]): boolean {
   for (let i = 0; i < 3; i++) {
     if (version[i] !== own[i]) return version[i]! > own[i]!;
   }
@@ -67,7 +67,7 @@ function decodeBase64(value: string, maxLength = 16_384): Buffer {
   return Buffer.from(value, 'base64');
 }
 
-function isoTime(value: unknown): number {
+export function isoTime(value: unknown): number {
   if (typeof value !== 'string') return NaN;
   const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,3})?(Z|[+-]\d{2}:\d{2})$/.exec(value);
   if (!match) return NaN;
@@ -242,8 +242,13 @@ async function remember(d: BrokerUpdateDeps, state: PollState, ids: string[]): P
 }
 
 async function writeRequest(d: BrokerUpdateDeps, order: { version: string; order_id: string }): Promise<void> {
+  await writeUpdateRequest(d.requestPath, order);
+}
+
+/** 1.20 A2: the same hand-over for an update that came on the device's own route. */
+export async function writeUpdateRequest(requestPath: string, order: { version: string; order_id: string }): Promise<void> {
   // WHY: root owns the directory entry. Never create, replace, or follow it.
-  const handle = await open(d.requestPath, constants.O_WRONLY | constants.O_NOFOLLOW);
+  const handle = await open(requestPath, constants.O_WRONLY | constants.O_NOFOLLOW);
   try {
     const stat = await handle.stat();
     if (!stat.isFile() || stat.nlink !== 1) throw new Error('invalid spool');
@@ -258,6 +263,35 @@ async function writeRequest(d: BrokerUpdateDeps, order: { version: string; order
 const relayStates = new Set<string>([
   'refused', 'working', 'installed', 'rolled back', 'rollback failed', 'failed',
 ]);
+
+/** 1.20 A2: the root updater's last status, or null (no file, unreadable, or not well formed). */
+export async function readUpdateStatus(statusPath: string): Promise<{ order_id: string; state: OrderState; detail: string } | null> {
+  let value: unknown;
+  try {
+    const handle = await open(statusPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      if (!(await handle.stat()).isFile()) return null;
+      const buffer = Buffer.alloc(4097);
+      let size = 0;
+      while (size < buffer.length) {
+        const result = await handle.read(buffer, size, buffer.length - size, null);
+        if (result.bytesRead === 0) break;
+        size += result.bytesRead;
+      }
+      if (size > 4096) return null;
+      value = JSON.parse(buffer.subarray(0, size).toString('utf8'));
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return null;
+  }
+  if (!value || typeof value !== 'object') return null;
+  const st = value as Record<string, unknown>;
+  if (typeof st.order_id !== 'string' || typeof st.state !== 'string' || !relayStates.has(st.state) ||
+      typeof st.detail !== 'string') return null;
+  return { order_id: st.order_id, state: st.state as OrderState, detail: st.detail.slice(0, 200) };
+}
 
 async function relay(d: BrokerUpdateDeps, state: PollState): Promise<void> {
   let value: unknown;

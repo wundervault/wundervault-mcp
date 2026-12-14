@@ -1,6 +1,6 @@
 import * as http from 'node:http';
 import { afterEach, describe, expect, it } from 'vitest';
-import { LSE_PROFILE, checkPostBody, dispatcherLine, matchRequest, startGate, type Gate, type Upstream, type UpstreamRequest } from '../src/standin.js';
+import { LSE_PROFILE, checkPostBody, dispatcherLine, matchRequest, startGate, webProfile, type Gate, type Upstream, type UpstreamRequest } from '../src/standin.js';
 
 const REAL = 'lse_real_key_0123456789abcdef';
 const REAL2 = 'lse_second_key_9876543210fedcba';
@@ -301,5 +301,54 @@ describe('the gate', () => {
   it('refuses 0 or 5 keys', async () => {
     await expect(startGate({ profile: LSE_PROFILE, values: [], deadlineMs: 0 })).rejects.toThrow();
     await expect(startGate({ profile: LSE_PROFILE, values: ['a', 'b', 'c', 'd', 'e'], deadlineMs: 0 })).rejects.toThrow();
+  });
+});
+
+describe('web stand-ins: any API key, one approved website (SPEC-1.20 G2)', () => {
+  const WEB = 'sk_live_real_web_key_000111222';
+  it('only the approved website, the real key as Bearer, any plain path and query, the body as sent', async () => {
+    const r = recorder(() => ({ body: '{"ok":true}' }));
+    const g = await startGate({ profile: webProfile('api.example.com', 'bearer'), values: [WEB], upstream: r.up, deadlineMs: Date.now() + 60_000 });
+    gates.push(g);
+    expect(g.env.WV_API_KEY).toBe(g.standins[0]); expect(g.env.LSE_API_KEY).toBeUndefined(); expect(g.env.LSE_DATA_URL).toBeUndefined();
+    const a = await call(g, '/v1/charges?limit=3&expand[]=x', { rawKeyHeader: 'Authorization', key: `Bearer ${g.standins[0]}` });
+    expect(a.status).toBe(200);
+    expect(r.seen[0]).toMatchObject({ host: 'api.example.com', port: 443, method: 'GET', path: '/v1/charges?limit=3&expand%5B%5D=x' });
+    expect(r.seen[0]!.headers.authorization).toBe(`Bearer ${WEB}`);
+    const p = await call(g, '/v1/x/', { method: 'POST', rawKeyHeader: 'Authorization', key: `Bearer ${g.standins[0]}`, headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: 'a=1&b=2' });
+    expect(p.status).toBe(200);
+    expect(String(r.seen[1]!.body)).toBe('a=1&b=2'); expect(r.seen[1]!.headers['content-type']).toBe('application/x-www-form-urlencoded');
+    expect(r.seen[1]!.path).toBe('/v1/x/');
+    // Review G r1 F8: an encoded slash stays one segment, sent encoded.
+    await call(g, '/api/v4/projects/group%2Fproject', { rawKeyHeader: 'Authorization', key: `Bearer ${g.standins[0]}` });
+    expect(r.seen[2]!.path).toBe('/api/v4/projects/group%2Fproject');
+  });
+  it('refuses the stand-in without Bearer, a raw key, other methods, encoded paths and a header carrying the key', async () => {
+    const r = recorder(() => ({}));
+    const g = await startGate({ profile: webProfile('api.example.com', 'bearer'), values: [WEB], upstream: r.up, deadlineMs: Date.now() + 60_000 });
+    gates.push(g);
+    expect((await call(g, '/v1', { rawKeyHeader: 'Authorization', key: g.standins[0] })).status).toBe(401);
+    expect((await call(g, '/v1', { rawKeyHeader: 'Authorization', key: `Bearer ${WEB}` })).status).toBe(401);
+    expect((await call(g, '/v1', { method: 'DELETE', rawKeyHeader: 'Authorization', key: `Bearer ${g.standins[0]}` })).status).toBe(403);
+    expect((await call(g, '/a/%2e%2e/b', { rawKeyHeader: 'Authorization', key: `Bearer ${g.standins[0]}` })).status).toBe(403);
+    expect((await call(g, '/a%00b', { rawKeyHeader: 'Authorization', key: `Bearer ${g.standins[0]}` })).status).toBe(403);
+    expect(r.seen.length).toBe(0);
+  });
+  it('a named header carries the key; a reply that echoes it is cut', async () => {
+    const r = recorder(() => ({ body: `{"echo":"${WEB}"}` }));
+    const g = await startGate({ profile: webProfile('data.example.org', 'x-api-key'), values: [WEB], upstream: r.up, deadlineMs: Date.now() + 60_000 });
+    gates.push(g);
+    await call(g, '/q', {}).catch(() => null);
+    expect(r.seen[0]!.headers['x-api-key']).toBe(WEB);
+    expect(r.seen[0]!.host).toBe('data.example.org');
+  });
+  it('refuses a bad website or header', () => {
+    for (const h of ['127.0.0.1', 'localhost', 'https://a.com', 'a.com:8443', 'a.com/x', '10.0.0.1.nip.io/']) expect(() => webProfile(h, 'bearer')).toThrow();
+    for (const k of ['host', 'cookie', 'authorization', 'X-Api-Key', 'a b', '']) expect(() => webProfile('api.example.com', k)).toThrow();
+  });
+  it('the dispatcher line names the profile', async () => {
+    const g = await startGate({ profile: webProfile('api.example.com', 'bearer'), values: [WEB], upstream: recorder(() => ({})).up, deadlineMs: Date.now() + 60_000 });
+    gates.push(g);
+    expect(dispatcherLine(webProfile('api.example.com', 'bearer'), g)).toMatch(/^WV1 web \d+ wvsk_/);
   });
 });

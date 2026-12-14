@@ -269,6 +269,8 @@ out=$(printf 'WV1 lse 4567 %s\n' "$SK1" | job "run-task-keys hello 60" 2>/dev/nu
 expect "run-task-keys: the task gets the stand-in address and key" '[[ $out == *"LSE_API_KEY=$SK1"* && $out == *"LSE_DATA_URL=http://127.0.0.1:4567"* && $out == *"LSE_VAULT_URL=http://127.0.0.1:4567/vault"* && $out == *"WV_STANDIN_URL=http://127.0.0.1:4567"* && $out != *LSE_API_KEY_2* ]]'
 out=$(printf 'WV1 lse 4567 %s %s\n' "$SK1" "$SK2" | job "run-task-keys hello 60" 2>/dev/null)
 expect "run-task-keys: a second stand-in is LSE_API_KEY_2" '[[ $out == *"LSE_API_KEY=$SK1"* && $out == *"LSE_API_KEY_2=$SK2"* ]]'
+out=$(printf 'WV1 web 4567 %s %s\n' "$SK1" "$SK2" | job "run-task-keys hello 60" 2>/dev/null)
+expect "G2: a web stand-in is WV_API_KEY (and _2), with no LSE names" '[[ $out == *"WV_API_KEY=$SK1"* && $out == *"WV_API_KEY_2=$SK2"* && $out == *"WV_STANDIN_URL=http://127.0.0.1:4567"* && $out != *LSE_* ]]'
 daily 'printf "#!/bin/sh\nsleep 1\nps -eo args= > /tmp/wv-ps-\$\$\ngrep -c -F -- \"\$LSE_API_KEY\" /tmp/wv-ps-\$\$\nrm -f /tmp/wv-ps-\$\$\nhead -c 5 | wc -c\n" > ~/wv-tasks/pscheck && chmod 700 ~/wv-tasks/pscheck'
 out=$(printf 'WV1 lse 4567 %s\n' "$SK1" | job "run-task-keys pscheck 60" 2>/dev/null)
 expect "run-task-keys: the stand-in is in no process's arguments while the task runs; the task's stdin is empty" '[[ $(echo "$out" | sed -n 1p) == 0 && $(echo "$out" | sed -n 2p) == 0 ]]'
@@ -345,6 +347,149 @@ out=$(admin "sudo sh -s -- allow-jobs ev2 '$JCA' $JFP2" < "$B" 2>&1)
 podman exec "$CT" userdel -r ev2 >/dev/null 2>&1
 out=$(admin "sudo sh -s -- stop-jobs ev2 $JFP2" < "$B" 2>&1)
 expect "r1 F4: stop-jobs still takes the line off wv-jobs when the everyday account is gone" '[[ $out != *FAIL* ]] && ! podman exec "$CT" grep -q "wundervault-jobs-ca:$JFP2" /home/wv-jobs/.ssh/authorized_keys && podman exec "$CT" grep -q "wundervault-jobs-ca:$JFP" /home/wv-jobs/.ssh/authorized_keys'
+# ── SPEC-1.20 C: add-step / remove-step (the step a job runs, installed from the vault) ────────────
+# No systemd in this container: the refusal is checked first, then a stand-in systemctl and a root loop
+# that does what the path unit does, so the request -> root -> copy -> task protocol runs for real.
+cert 900; jcert wv-job 30
+out=$(admin "sudo sh -s -- add-step export bk folder /srv/data" < "$B" 2>&1)
+expect "C2: without systemd, add-step export refuses and installs nothing" '[[ $out == *"doesn'"'"'t run systemd"* ]] && ! podman exec "$CT" test -e /etc/wundervault/tasks/wv-jobs/export-bk && ! podman exec "$CT" test -e /var/lib/wundervault-exports/bk'
+podman exec "$CT" sh -c 'mkdir -p /run/systemd/system /srv/data && printf "#!/bin/sh\nexit 0\n" > /usr/local/bin/systemctl && chmod 755 /usr/local/bin/systemctl && echo root-only > /srv/data/secret && chmod 600 /srv/data/secret && chmod 700 /srv/data'
+for bad in "export bk folder relative" "export bk folder /srv/../etc" "export bk folder /" "export bk folder /." "export bk folder //" "export bk folder /srv/./data" "export bk folder /nope" "export bk other" "export Bad folder /srv/data" "export bk folder '/srv/data;id'" "export ../x folder /srv/data"; do
+  out=$(admin "sudo sh -s -- add-step $bad" < "$B" 2>&1)
+  expect "C2: add-step refuses '$bad'" '[[ $out == *FAIL* && $out != *PASS\ backup\ step* ]]'
+done
+out=$(admin "sudo sh -s -- add-step export site site-wundervault" < "$B" 2>&1)
+expect "C2: site-wundervault needs the site backup program" '[[ $out == *"has no Wundervault site backup"* ]]'
+out=$(admin "sudo sh -s -- add-step export bk folder /srv/data" < "$B" 2>&1)
+expect "C2: add-step export (folder) installs" '[[ $out == *"PASS backup step bk installed"* && $out != *FAIL* ]]'
+expect "C2: producer, runner, task root 755; ask/ root:wv-jobs 1770; out/ root:wv-jobs 750; units 644" '[[ $(podman exec "$CT" stat -c "%U:%G %a" /usr/local/lib/wundervault/exports/bk /usr/local/lib/wundervault/wv-export-run /etc/wundervault/tasks/wv-jobs/export-bk | sort -u) == "root:root 755" && $(podman exec "$CT" stat -c "%U:%G %a" /var/lib/wundervault-exports/bk/ask) == "root:wv-jobs 1770" && $(podman exec "$CT" stat -c "%U:%G %a" /var/lib/wundervault-exports/bk/out) == "root:wv-jobs 750" && $(podman exec "$CT" stat -c %a /etc/systemd/system/wv-export@.path /etc/systemd/system/wv-export@.service | sort -u) == 644 ]]'
+expect "C2: the jobs account still has no sudo at all" '! podman exec "$CT" sudo -n -l -U wv-jobs 2>/dev/null | grep -qi "may run"'
+expect "C2: the jobs account cannot change the copy folder or the producer" '! podman exec -u wv-jobs "$CT" sh -c "touch /var/lib/wundervault-exports/bk/out/x" 2>/dev/null && ! podman exec -u wv-jobs "$CT" sh -c "echo id >> /usr/local/lib/wundervault/exports/bk" 2>/dev/null'
+# What the .path unit does: when a request appears, root runs wv-export-run.
+podman exec -d "$CT" sh -c 'while :; do { [ -e /var/lib/wundervault-exports/bk/ask/request ] || [ -e /var/lib/wundervault-exports/bk/ask/done ]; } && /usr/local/lib/wundervault/wv-export-run bk; sleep 1; done'
+out=$(jobw "export-file bk 60" 2>/dev/null | tar -xzOf - ./secret 2>/dev/null)
+expect "C2: export-file through the step brings back a root-only file, made by root on request" '[[ $out == root-only ]]'
+sleep 3
+expect "r1 B2: once collected, root deletes the copy (nothing left waiting on the server)" '! podman exec "$CT" test -e /var/lib/wundervault-exports/bk/ask/request && ! podman exec "$CT" test -e /var/lib/wundervault-exports/bk/out/backup'
+out=$(admin "sudo sh -s -- add-step export bk folder /srv/data" < "$B" 2>&1)
+expect "r1 F6: the same backup step again is fine" '[[ $out == *"PASS backup step bk installed"* && $out != *FAIL* ]]'
+podman exec "$CT" mkdir -p /srv/other
+out=$(admin "sudo sh -s -- add-step export bk folder /srv/other" < "$B" 2>&1)
+expect "r1 F6: a different backup step of the same name is refused, the first left as it was" '[[ $out == *"a different backup step named bk"* ]] && podman exec "$CT" grep -q "/srv/data" /usr/local/lib/wundervault/exports/bk'
+podman exec "$CT" sh -c 'printf "#!/bin/sh\nexit 3\n" > /usr/local/lib/wundervault/exports/bk'
+out=$(jobw "export-file bk 60" 2>&1); rc=$?
+expect "C2: a failed backup is a failed job (exit 70), never the old copy" '[[ $rc == 70 && $out == *"backup failed on the server (code 3)"* && $out != *root-only* ]]'
+podman exec "$CT" sh -c 'pkill -f "wundervault-exports/bk/ask/request" || true'
+# C3: task steps
+TS=$(printf '#!/bin/sh\necho step-ran-as-$(id -un)\n'); TB=$(printf '%s\n' "$TS" | base64 -w0); TH=$(printf '%s\n' "$TS" | sha256sum | cut -d' ' -f1)
+out=$(admin "sudo sh -s -- add-step task lse-flow 0000000000000000000000000000000000000000000000000000000000000000 $TB" < "$B" 2>&1)
+expect "C3: a script that isn't the approved one (fingerprint differs) is refused" '[[ $out == *"isn'"'"'t the one you approved"* ]] && ! podman exec "$CT" test -e /etc/wundervault/tasks/wv-jobs/lse-flow'
+NB=$(printf 'echo no-shebang\n' | base64 -w0); NH=$(printf 'echo no-shebang\n' | sha256sum | cut -d' ' -f1)
+out=$(admin "sudo sh -s -- add-step task lse-flow $NH $NB" < "$B" 2>&1); expect "C3: a script without #! is refused" '[[ $out == *"must start with #!"* ]]'
+out=$(admin "sudo sh -s -- add-step task export-bk $TH $TB" < "$B" 2>&1); expect "r2 F4: a task can't take a backup's task name" '[[ $out == *"can'"'"'t start with export-"* ]]'
+out=$(admin "sudo sh -s -- remove-step task export-bk" < "$B" 2>&1); expect "r2 F4: remove-step task export-NAME is refused" '[[ $out == "FAIL arguments" ]]'
+out=$(admin "sudo sh -s -- add-step task lse-flow $TH $TB" < "$B" 2>&1)
+expect "C3: add-step task installs the approved script, root 755" '[[ $out == *"PASS task step lse-flow installed"* && $(podman exec "$CT" stat -c "%U %a" /etc/wundervault/tasks/wv-jobs/lse-flow) == "root 755" ]]'
+expect "C3: it runs as wv-jobs through the dispatcher" '[[ $(jobw "run-task lse-flow 60" 2>/dev/null) == step-ran-as-wv-jobs ]]'
+out=$(admin "sudo sh -s -- add-step task lse-flow $TH $TB" < "$B" 2>&1); expect "r1 F6: the same script again is fine" '[[ $out == *"already installed"* && $out != *FAIL* ]]'
+T2=$(printf '#!/bin/sh\necho other\n'); T2B=$(printf '%s\n' "$T2" | base64 -w0); T2H=$(printf '%s\n' "$T2" | sha256sum | cut -d' ' -f1)
+out=$(admin "sudo sh -s -- add-step task lse-flow $T2H $T2B" < "$B" 2>&1)
+expect "r1 F6: a different script under a name in use is refused; the first keeps running" '[[ $out == *"a different task named lse-flow"* && $(jobw "run-task lse-flow 60" 2>/dev/null) == step-ran-as-wv-jobs ]]'
+out=$(admin "sudo sh -s -- add-step task bk $TH $TB" < "$B" 2>&1)
+out=$(admin "sudo sh -s -- allow-jobs wv-agent '$JCA' $JFP" < "$B" 2>&1)
+expect "C: allow-jobs still passes after steps are added (the jobs account has no sudo)" '[[ $out != *FAIL* ]]'
+# ── SPEC-1.20 G: a task brings its code, its Python packages, a folder it writes ─────────────────
+# The helper sends the code bundle ahead of the script exactly like this (src/server-setup.ts codePrelude).
+withcode() { printf 'WV_CODE=$(mktemp /tmp/.wv-code.XXXXXX) || exit 2\ntrap '"'"'rm -f "$WV_CODE"'"'"' EXIT\nbase64 -d > "$WV_CODE" <<'"'"'WVCODEB64'"'"'\n'; base64 -w76 "$1"; printf 'WVCODEB64\n'; cat "$B"; }
+mkdir -p "$W/code/sub"; printf 'hello-from-code\n' > "$W/code/sub/msg.txt"; printf '#!/bin/sh\necho run\n' > "$W/code/run.sh"; chmod 700 "$W/code/run.sh"; chmod 600 "$W/code/sub/msg.txt"
+tar -C "$W/code" -czf "$W/code.tgz" .; CH=$(sha256sum "$W/code.tgz" | cut -d' ' -f1)
+GS=$(printf '#!/bin/sh\ncat /usr/local/lib/wundervault/code/gtask/sub/msg.txt\n'); GB=$(printf '%s\n' "$GS" | base64 -w0); GH=$(printf '%s\n' "$GS" | sha256sum | cut -d' ' -f1)
+gone() { ! podman exec "$CT" test -e /etc/wundervault/tasks/wv-jobs/gtask && ! podman exec "$CT" test -e /usr/local/lib/wundervault/code/gtask; }
+out=$(admin "sudo sh -s -- add-step task gtask $GH $GB code $CH" < "$B" 2>&1)
+expect "G1: code named but not sent: refused, nothing installed" '[[ $out == *"code bundle didn'"'"'t arrive"* ]] && gone'
+out=$(withcode "$W/code.tgz" | admin "sudo sh -s -- add-step task gtask $GH $GB code $(printf %064d 0)" 2>&1)
+expect "G1: a bundle that isn't the approved one is refused, nothing installed" '[[ $out == *"code bundle isn'"'"'t the one you approved"* ]] && gone'
+mkdir -p "$W/codel"; ln -s /etc/shadow "$W/codel/x"; tar -C "$W/codel" -czf "$W/codel.tgz" .; LH=$(sha256sum "$W/codel.tgz" | cut -d' ' -f1)
+out=$(withcode "$W/codel.tgz" | admin "sudo sh -s -- add-step task gtask $GH $GB code $LH" 2>&1)
+expect "G1: a bundle with a link is refused, nothing installed" '[[ $out == *"link"* && $out == *FAIL* ]] && gone'
+printf 'x\n' > "$W/evil"; tar -C "$W" -czf "$W/codeu.tgz" --transform 's,^evil,../evil,' evil; UH=$(sha256sum "$W/codeu.tgz" | cut -d' ' -f1)
+out=$(withcode "$W/codeu.tgz" | admin "sudo sh -s -- add-step task gtask $GH $GB code $UH" 2>&1)
+expect "G1: a bundle with a ../ name is refused, nothing installed" '[[ $out == *"plain relative path"* ]] && gone && ! podman exec "$CT" test -e /usr/local/lib/wundervault/evil'
+out=$(withcode "$W/code.tgz" | admin "sudo sh -s -- add-step task gtask $GH $GB code $CH" 2>&1)
+expect "G1: the approved bundle installs root-owned, read-only to the jobs account, task last" '[[ $out == *"PASS code gtask installed"* && $out == *"PASS task step gtask installed"* && $(podman exec "$CT" stat -c "%U %a" /usr/local/lib/wundervault/code/gtask/sub/msg.txt /usr/local/lib/wundervault/code/gtask/run.sh | tr "\n" " ") == "root 644 root 755 " ]]'
+expect "G1: the task reads its code as wv-jobs" '[[ $(jobw "run-task gtask 60" 2>/dev/null) == hello-from-code ]] && ! podman exec "$CT" runuser -u wv-jobs -- touch /usr/local/lib/wundervault/code/gtask/x 2>/dev/null'
+out=$(withcode "$W/code.tgz" | admin "sudo sh -s -- add-step task gtask $GH $GB code $CH" 2>&1)
+expect "G1: the same bundle again is fine" '[[ $out == *"already installed (the same bundle)"* && $out != *FAIL* ]]'
+printf 'changed\n' > "$W/code/sub/msg.txt"; tar -C "$W/code" -czf "$W/code2.tgz" .; C2H=$(sha256sum "$W/code2.tgz" | cut -d' ' -f1)
+out=$(withcode "$W/code2.tgz" | admin "sudo sh -s -- add-step task gtask $GH $GB code $C2H" 2>&1)
+expect "G1: different code under a name in use is refused; the old keeps running" '[[ $out == *"different code named gtask"* && $(jobw "run-task gtask 60" 2>/dev/null) == hello-from-code ]]'
+expect "G1: no temp copy of the bundle is left behind" '[[ -z $(podman exec "$CT" sh -c "ls /tmp/.wv-code.* 2>/dev/null") ]]'
+# G8: a folder the jobs account may write
+for bad in /etc/wv-x /home/opc/x /var/lib/x /srv /usr/local/x '/srv/a/../b' /srv//a; do
+  out=$(admin "sudo sh -s -- add-step task wtask $TH $TB writes '$bad'" < "$B" 2>&1)
+  expect "G8: refuses to let jobs write $bad" '[[ $out == *FAIL* ]] && ! podman exec "$CT" test -e /etc/wundervault/tasks/wv-jobs/wtask'
+done
+podman exec "$CT" sh -c 'install -d -o opc -m 755 /srv/opcown'
+out=$(admin "sudo sh -s -- add-step task wtask $TH $TB writes /srv/opcown/data" < "$B" 2>&1)
+expect "G8: refuses a folder under one another account can change" '[[ $out == *"can be changed by someone other than root"* ]] && ! podman exec "$CT" test -e /srv/opcown/data'
+out=$(admin "sudo sh -s -- add-step task wtask $TH $TB writes /srv/jobdata/lse" < "$B" 2>&1)
+expect "G8: a new folder is made and the jobs account can write there" '[[ $out == *"PASS wv-jobs can write in /srv/jobdata/lse"* && $out == *"PASS task step wtask installed"* ]] && podman exec "$CT" runuser -u wv-jobs -- sh -c "echo d > /srv/jobdata/lse/f"'
+out=$(admin "sudo sh -s -- add-step task wtask $TH $TB writes /srv/jobdata/other" < "$B" 2>&1)
+expect "G8: the same step can't switch to another folder" '[[ $out == *"already writes to another folder"* ]]'
+out=$(admin "sudo sh -s -- remove-step task wtask" < "$B" 2>&1)
+expect "G8: taking the step out ends the writing, keeps the files" '[[ $out == *"can no longer write in /srv/jobdata/lse"* ]] && ! podman exec "$CT" runuser -u wv-jobs -- sh -c "echo d > /srv/jobdata/lse/g" 2>/dev/null && podman exec "$CT" test -f /srv/jobdata/lse/f'
+expect "G r1 F7: a file the jobs account made there can't be changed by it any more" '! podman exec "$CT" runuser -u wv-jobs -- sh -c "echo x >> /srv/jobdata/lse/f" 2>/dev/null && [[ $(podman exec "$CT" stat -c %U /srv/jobdata/lse/f) == root ]]'
+# G7: Python packages (wheels only, exact pins)
+podman exec "$CT" sh -c 'mv /usr/bin/python3 /root/py3-hidden 2>/dev/null; true'
+out=$(admin "sudo sh -s -- add-step task ptask $TH $TB python six==1.16.0" < "$B" 2>&1)
+expect "G7: no python3: refused, nothing installed" '[[ $out == *"no python3"* ]] && ! podman exec "$CT" test -e /etc/wundervault/tasks/wv-jobs/ptask'
+podman exec "$CT" sh -c 'mv /root/py3-hidden /usr/bin/python3 2>/dev/null; true'
+for bad in six 'six>=1' 'six==1;id' '--index-url=http://x'; do
+  out=$(admin "sudo sh -s -- add-step task ptask $TH $TB python '$bad'" < "$B" 2>&1)
+  expect "G7: refuses the pin '$bad'" '[[ $out == *FAIL* ]] && ! podman exec "$CT" test -e /usr/local/lib/wundervault/venv/ptask'
+done
+if [ "$CT" = wv-admin-test-ol9 ]; then podman exec "$CT" sh -c 'dnf -y -q install python3 acl >/dev/null 2>&1'
+else podman exec "$CT" sh -c 'apt-get update -qq >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-venv acl >/dev/null 2>&1'; fi
+out=$(admin "sudo sh -s -- add-step task ptask $TH $TB python six==1.16.0" < "$B" 2>&1)
+expect "G7: exact pins install as wheels; the jobs account can use them, not change them" '[[ $out == *"PASS Python packages for ptask installed: six==1.16.0"* ]] && podman exec "$CT" runuser -u wv-jobs -- /usr/local/lib/wundervault/venv/ptask/bin/python -c "import six" && ! podman exec "$CT" runuser -u wv-jobs -- touch /usr/local/lib/wundervault/venv/ptask/x 2>/dev/null'
+out=$(admin "sudo sh -s -- add-step task dtask $TH $TB python requests==2.32.3" < "$B" 2>&1)
+expect "G r1 B3: a package whose dependencies aren't all listed is refused, nothing installed" '[[ $out == *"didn'"'"'t install"* ]] && ! podman exec "$CT" test -e /usr/local/lib/wundervault/venv/dtask && ! podman exec "$CT" test -e /etc/wundervault/tasks/wv-jobs/dtask'
+out=$(admin "sudo sh -s -- add-step task ptask $TH $TB python six==1.15.0" < "$B" 2>&1)
+expect "G7: other packages under a name in use are refused" '[[ $out == *"different Python packages named ptask"* ]]'
+out=$(admin "sudo sh -s -- add-step task atask $TH $TB writes /srv/jobdata/acl" < "$B" 2>&1)
+expect "G8: with ACLs the jobs account writes there and new files stay writable to it" '[[ $out == *"PASS wv-jobs can write"* ]] && podman exec "$CT" sh -c "mkdir /srv/jobdata/acl/sub" && podman exec "$CT" runuser -u wv-jobs -- sh -c "echo x > /srv/jobdata/acl/sub/f"'
+out=$(admin "sudo sh -s -- add-step task btask $TH $TB writes /srv/jobdata/acl" < "$B" 2>&1)
+out=$(admin "sudo sh -s -- remove-step task atask" < "$B" 2>&1)
+expect "G r1 B1: a folder another step writes stays writable when one step is taken out" '[[ $out == *"stays writable: step btask"* ]] && podman exec "$CT" runuser -u wv-jobs -- sh -c "echo y > /srv/jobdata/acl/sub/g"'
+out=$(admin "sudo sh -s -- add-step task ctask $TH $TB writes /srv/jobdata/acl/inner" < "$B" 2>&1)
+expect "G r2: a folder inside one the jobs account can write is refused (it could swap it)" '[[ $out == *"can be changed by someone other than root"* ]] && ! podman exec "$CT" test -e /srv/jobdata/acl/inner'
+admin "sudo sh -s -- remove-step task btask" < "$B" >/dev/null 2>&1
+out=$(admin "sudo sh -s -- add-step task ctask $TH $TB writes /srv/jobdata/nest/inner" < "$B" 2>&1)
+out=$(admin "sudo sh -s -- add-step task etask $TH $TB writes /srv/jobdata/nest" < "$B" 2>&1)
+out=$(admin "sudo sh -s -- remove-step task etask" < "$B" 2>&1)
+expect "G r2 B3: a folder with another step's folder inside it stays writable" '[[ $out == *"stays writable: step ctask"* ]] && podman exec "$CT" runuser -u wv-jobs -- sh -c "echo z > /srv/jobdata/nest/inner/h"'
+out=$(admin "sudo sh -s -- add-step task ftask $TH $TB writes /srv/jobdata/par/kid" < "$B" 2>&1)
+out=$(admin "sudo sh -s -- add-step task htask $TH $TB writes /srv/jobdata/par" < "$B" 2>&1)
+out=$(admin "sudo sh -s -- remove-step task htask" < "$B" 2>&1)
+expect "G r3 F1: the outer folder is held while a step inside it remains" '[[ $out == *"stays writable: step ftask"* ]]'
+out=$(admin "sudo sh -s -- remove-step task ftask" < "$B" 2>&1)
+expect "G r3 F1: ...and taken back with the last step, both folders" '[[ $out == *"can no longer write in /srv/jobdata/par"* ]] && ! podman exec "$CT" runuser -u wv-jobs -- sh -c "echo q > /srv/jobdata/par/x" 2>/dev/null && ! podman exec "$CT" runuser -u wv-jobs -- sh -c "echo q > /srv/jobdata/par/kid/x" 2>/dev/null'
+podman exec "$CT" sh -c 'mv "$(command -v setfacl)" /root/setfacl-hidden'
+out=$(admin "sudo sh -s -- remove-step task ctask" < "$B" 2>&1)
+expect "G r2 F6: a take-back that can't be done fails and keeps the record" '[[ $out == *"could not take back"* ]] && podman exec "$CT" sh -c "ls /var/lib/wundervault*/writes/.held-ctask"'
+podman exec "$CT" sh -c 'mv /root/setfacl-hidden /usr/bin/setfacl'
+out=$(admin "sudo sh -s -- remove-step task ctask" < "$B" 2>&1)
+expect "G r2 F6: ...and the next try takes it back" '[[ $out == *"can no longer write in /srv/jobdata/nest/inner"* ]] && ! podman exec "$CT" runuser -u wv-jobs -- sh -c "echo z > /srv/jobdata/nest/inner/k" 2>/dev/null'
+out=$(admin "sudo sh -s -- remove-step task ptask" < "$B" 2>&1); admin "sudo sh -s -- remove-step task gtask" < "$B" >/dev/null 2>&1
+expect "G: remove-step task takes out its code and Python packages too" '! podman exec "$CT" test -e /usr/local/lib/wundervault/venv/ptask && ! podman exec "$CT" test -e /usr/local/lib/wundervault/code/gtask && ! podman exec "$CT" test -e /usr/local/lib/wundervault/code/.gtask.sha256'
+# C6
+out=$(admin "sudo sh -s -- remove-step export bk" < "$B" 2>&1)
+expect "r1 F7: removing the backup bk leaves the task bk" 'podman exec "$CT" test -e /etc/wundervault/tasks/wv-jobs/bk'
+admin "sudo sh -s -- remove-step task lse-flow" < "$B" >/dev/null 2>&1; admin "sudo sh -s -- remove-step task bk" < "$B" >/dev/null 2>&1
+expect "C6: remove-step takes out the task, producer and spool, and nothing else" '[[ $out == *"PASS backup step bk removed"* ]] && ! podman exec "$CT" test -e /etc/wundervault/tasks/wv-jobs/export-bk && ! podman exec "$CT" test -e /usr/local/lib/wundervault/exports/bk && ! podman exec "$CT" test -e /var/lib/wundervault-exports/bk && ! podman exec "$CT" test -e /etc/wundervault/tasks/wv-jobs/lse-flow && podman exec "$CT" test -e /etc/wundervault/tasks/wv-jobs/whoami'
+out=$(admin "sudo sh -s -- remove-step task '../whoami'" < "$B" 2>&1); expect "C6: remove-step refuses a path" '[[ $out == "FAIL arguments" ]] && podman exec "$CT" test -e /etc/wundervault/tasks/wv-jobs/whoami'
+podman exec "$CT" sh -c 'rm -f /usr/local/bin/systemctl; rmdir /run/systemd/system 2>/dev/null || true'
+
 # ── SPEC-replace-a-computer: swap-jobs moves one computer's jobs line to another ─────────────
 ssh-keygen -q -t ed25519 -N '' -C jobsca3 -f "$W/jobsca3"; JCA3=$(cut -d' ' -f1,2 "$W/jobsca3.pub"); JFP3=NEWC-EFGH-JKMN-PQRS
 jcert3() { ssh-keygen -q -s "$W/jobsca3" -I "wv-job test" -n wv-job -V "-1m:+5m" -O clear "$W/run.pub"; }

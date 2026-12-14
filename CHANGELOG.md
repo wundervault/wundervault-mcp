@@ -4,6 +4,29 @@ Changes to `@wundervault/mcp-server`: the MCP server, the broker (`wundervault-a
 installers. The full history, with the website's changes beside it, is at
 <https://wundervault.com/changelog>.
 
+## [2.14.0] — 2026-12-14
+
+### Added
+- **Update now for a computer with no agent.** A device that only runs jobs (a NAS, a server) now takes
+  Update now from its own card: the owner signs the order and seals it to that device; the site only relays it.
+- **Add the step a job runs, from the vault.** `wv-setup.sh add-step` / `remove-step`, run inside an admin access
+  the owner approves. A backup step lets the jobs account *ask* for a backup that the server makes as root and
+  deletes once collected; the jobs account never gets sudo. A task step installs the owner-approved script
+  (its SHA-256 is signed into the order and checked again on the server). A step never replaces a different
+  one of the same name.
+- **A task step can bring its code, Python packages and a folder it writes.** `step.code: {folder}` is packed on the
+  agent's computer (hidden files and `__pycache__` left out, 512 KB) and kept by the helper; the order signs its
+  fingerprint and file list. `python`: exact pins listing the whole environment (installed `--no-deps`, then checked).
+  `writes`: a folder the jobs account may write, never a system folder or a home; taking the step out takes that back.
+- **Stand-in keys for any web API**: `standins: [{profile: "web", entry_id, host, header}]`, usable only on that one
+  website; the task gets `WV_STANDIN_URL` and `WV_API_KEY`.
+- **Job requests can carry their step and their keys.** `vault_device_job_request` takes `step` (installed by the
+  owner's same approval, shown in full on the card) and `standins` (vault keys a task uses through stand-ins).
+
+### Fixed
+- **Site backups pass their check.** The check wanted `.env` and `MANIFEST`; the site's backup names them `env`
+  and `ORACLE_MANIFEST`, so the first nightly backup was thrown away. A test now builds the real backup.
+
 ## [2.13.2] — 2026-12-13
 
 ### Fixed
