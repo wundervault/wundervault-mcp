@@ -4,6 +4,14 @@ Changes to `@wundervault/mcp-server`: the MCP server, the broker (`wundervault-a
 installers. The full history, with the website's changes beside it, is at
 <https://wundervault.com/changelog>.
 
+## [2.13.0] — 2026-12-13
+
+### Added
+- **An agent's backup request can say where the copies go.** `vault_device_job_request` takes an optional
+  `backup` for an export job: the backup kind and, if wanted, the folder on your device that keeps the sealed
+  copies. The vault shows them on the request card, so approving it needs one button and nothing typed but
+  the backup key check.
+
 ## [2.12.1] — 2026-12-11
 
 ### Fixed

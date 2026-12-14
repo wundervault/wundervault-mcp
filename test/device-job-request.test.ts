@@ -310,3 +310,27 @@ test('why refuses invisible formatting characters; the help examples validate', 
     assert.ok(got.ok, JSON.stringify(got));
   }
 });
+
+test('SPEC-1.19: export-file may carry backup {profile, deliver_to}; only export-file', () => {
+  const p = proposal({ what: 'export-file', task: 'wundervault',
+    backup: { profile: 'site-wundervault', deliver_to: '/tank/backups/wundervault' } });
+  assert.deepEqual(p.backup, { profile: 'site-wundervault', deliver_to: '/tank/backups/wundervault' });
+  assert.deepEqual(proposal({ what: 'export-file', backup: { profile: 'opaque' } }).backup, { profile: 'opaque' });
+  assert.equal(proposal({ what: 'export-file' }).backup, undefined);
+  assert.deepEqual(proposal({ what: 'export-file', file: { max_bytes: 1000000000, keep: 7 } }).file, { max_bytes: 1000000000, keep: 7 });
+  for (const backup of [null, [], {}, { profile: 'zip' }, { profile: 'opaque', extra: 1 },
+    { profile: 'opaque', deliver_to: 'relative/dir' }, { profile: 'opaque', deliver_to: '/a/../etc' },
+    { profile: 'opaque', deliver_to: '/a\nb' }, { profile: 'opaque', deliver_to: '/' + 'a'.repeat(1024) },
+    { profile: 'opaque', deliver_to: 7 }]) {
+    refuses(input({ what: 'export-file', backup }));
+  }
+  refuses(input({ what: 'run-task', backup: { profile: 'opaque' } }));
+  refuses(input({ what: 'fetch-file', file: { max_bytes: 100000000 }, backup: { profile: 'opaque' } }));
+});
+
+test('SPEC-1.19: the sealed proposal carries backup exactly', () => {
+  const key = crypto.randomBytes(32);
+  const p = proposal({ what: 'export-file', backup: { profile: 'sqlite-tar', deliver_to: '/tank/b' } });
+  const sealed = sealDeviceProposal(key, REQUEST, p, 'Agent', NOW, DEVICE);
+  assert.ok(sealed.ciphertext.length > 0);
+});

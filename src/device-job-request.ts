@@ -9,6 +9,7 @@ import {
 } from './computer-jobs.js';
 import { canonicalDestination, sealForOwner } from './server-setup.js';
 import type { JobDefinition } from './jobs.js';
+import { BACKUP_PROFILES, DELIVER } from './backup.js';
 
 export type DeviceJobRunOn = 'this device' | { entry_id: string; destination: string } | { device: string };
 
@@ -21,10 +22,12 @@ export interface DeviceJobProposal {
   schedule: JobDefinition['schedule'];
   timeout_s: number;
   file?: NonNullable<JobDefinition['file']>;
+  /** SPEC-1.19: a backup (export-file) may say what is checked and where sealed copies go, so the owner only approves. */
+  backup?: { profile: (typeof BACKUP_PROFILES)[number]; deliver_to?: string };
   why: string;
 }
 
-const FIELDS = ['name', 'what', 'task', 'device', 'run_on', 'schedule', 'timeout_s', 'file', 'why'];
+const FIELDS = ['name', 'what', 'task', 'device', 'run_on', 'schedule', 'timeout_s', 'file', 'backup', 'why'];
 const REQUIRED = ['name', 'what', 'task', 'schedule', 'why'];
 const ENTRY_ID = /^[A-Za-z0-9_-]{8,64}$/;
 // Fingerprints are opaque identifiers from vault_jobs, not device names or addresses.
@@ -83,6 +86,15 @@ export const DEVICE_JOB_PROPOSAL_SCHEMA = {
       },
       required: ['max_bytes'],
     },
+    backup: {
+      type: 'object', additionalProperties: false,
+      description: 'export-file only: what the backup is checked as, and the folder on the device where sealed copies are delivered.',
+      properties: {
+        profile: { type: 'string', enum: [...BACKUP_PROFILES] },
+        deliver_to: { type: 'string', maxLength: 1024, description: 'Absolute folder path on the device, e.g. /tank/backups/site.' },
+      },
+      required: ['profile'],
+    },
     why: {
       type: 'string', minLength: 1, maxLength: 300,
       pattern: '^(?=[\\s\\S]*\\S)[^\\u0000-\\u001f\\u007f-\\u009f]{1,300}$',
@@ -90,8 +102,9 @@ export const DEVICE_JOB_PROPOSAL_SCHEMA = {
   },
   required: REQUIRED,
   oneOf: [
-    { properties: { what: { enum: ['run-task'] } }, not: { required: ['file'] } },
-    { properties: { what: { enum: ['fetch-file'] } }, required: ['file'] },
+    { properties: { what: { enum: ['run-task'] } }, not: { anyOf: [{ required: ['file'] }, { required: ['backup'] }] } },
+    { properties: { what: { enum: ['fetch-file'] } }, required: ['file'], not: { required: ['backup'] } },
+    { properties: { what: { enum: ['export-file'] } } },
   ],
 } as const;
 
@@ -119,7 +132,7 @@ export function validateDeviceJobProposal(
     return { ok: false, reason: 'name must be 1 to 80 characters, without control characters or surrounding whitespace' };
   }
   if (!(RECIPES as readonly unknown[]).includes(o.what)) {
-    return { ok: false, reason: 'what must be run-task or fetch-file' };
+    return { ok: false, reason: 'what must be run-task, fetch-file or export-file' };
   }
   if (typeof o.task !== 'string' || !JOB_ARG.test(o.task)) {
     return { ok: false, reason: 'task must be 1 to 48 lowercase letters, digits, underscores or hyphens, starting with a letter or digit' };
@@ -165,8 +178,24 @@ export function validateDeviceJobProposal(
   }
 
   const hasFile = Object.hasOwn(o, 'file');
-  if (hasFile !== (o.what === 'fetch-file')) {
+  if ((o.what === 'fetch-file' && !hasFile) || (o.what === 'run-task' && hasFile)) {
     return { ok: false, reason: 'file is required for fetch-file and is not allowed for run-task' };
+  }
+  let backup: DeviceJobProposal['backup'];
+  if (Object.hasOwn(o, 'backup')) {
+    const b = o.backup;
+    if (o.what !== 'export-file') return { ok: false, reason: 'backup is only for export-file' };
+    if (!record(b) || !(exact(b, ['profile']) || exact(b, ['profile', 'deliver_to'])) ||
+        !(BACKUP_PROFILES as readonly unknown[]).includes(b.profile)) {
+      return { ok: false, reason: `backup must be {profile: one of ${BACKUP_PROFILES.join(', ')}, deliver_to?: absolute folder}` };
+    }
+    if (Object.hasOwn(b, 'deliver_to')) {
+      const d = b.deliver_to;
+      if (typeof d !== 'string' || d.length > 1024 || !DELIVER.test(d) || d.split('/').some((x) => x === '.' || x === '..')) {
+        return { ok: false, reason: 'backup.deliver_to must be an absolute folder path (letters, digits, . _ - and spaces)' };
+      }
+      backup = { profile: b.profile as (typeof BACKUP_PROFILES)[number], deliver_to: d };
+    } else backup = { profile: b.profile as (typeof BACKUP_PROFILES)[number] };
   }
   let file: DeviceJobProposal['file'];
   if (hasFile) {
@@ -183,7 +212,7 @@ export function validateDeviceJobProposal(
     proposal: {
       name: o.name, what: o.what as DeviceJobProposal['what'], task: o.task,
       device: device as string, run_on: runOn, schedule: schedule.schedule,
-      timeout_s: timeout, ...(file ? { file } : {}), why: o.why,
+      timeout_s: timeout, ...(file ? { file } : {}), ...(backup ? { backup } : {}), why: o.why,
     },
   };
 }
@@ -210,6 +239,7 @@ export function sealDeviceProposal(
     schedule: proposal.schedule,
     timeout_s: proposal.timeout_s,
     ...(proposal.file ? { file: proposal.file } : {}),
+    ...(proposal.backup ? { backup: proposal.backup } : {}),
     why: proposal.why,
   });
 }
