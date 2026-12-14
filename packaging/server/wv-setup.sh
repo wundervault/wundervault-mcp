@@ -46,8 +46,9 @@
 #   add-step task NAME SHA256 SCRIPT_BASE64
 #       SPEC-1.20 C3: the owner-approved script as the task NAME (root 755); runs as wv-jobs, no sudo.
 #       Its SHA-256 must match; at most 32 KB; it must start with #!.
-#   remove-step NAME
-#       C6: takes out what add-step made for NAME (task, backup task, producer, spool). Nothing else.
+#   remove-step task|export NAME
+#       C6: takes out what add-step made for that kind and NAME only (a task, or a backup's task, producer
+#       and spool). Nothing else. add-step never replaces a different step of the same name: it refuses.
 set -eu
 umask 077
 LIB=/usr/local/lib/wundervault
@@ -364,6 +365,12 @@ add_export() {
   for _p in "$LIB/exports" "$EXPORTS" "$EXPORTS/$name" "$EXPORTS/$name/ask" "$EXPORTS/$name/out"; do
     [ -L "$_p" ] && { rm -f -- "${w:?}"; die "$_p is a link; refusing"; }
   done
+  # Review 1.20 r1 F6: a backup step of this name made some other way (or for another folder) is never replaced.
+  if [ -e "$TASKS/export-$name" ] || [ -L "$TASKS/export-$name" ]; then
+    if [ ! -f "$LIB/exports/$name" ] || [ -L "$LIB/exports/$name" ] || ! cmp -s "$w" "$LIB/exports/$name"; then
+      rm -f -- "${w:?}"; die "a different backup step named $name is already on this server; take it out first"
+    fi
+  fi
   install -d -o root -g root -m 755 "$LIB/exports"
   put_root "$LIB/exports/$name" "$w" 755
   cat > "$w" <<'WVEXPORTRUN'
@@ -376,7 +383,7 @@ WVEXPORTRUN
   install -d -o root -g "$JOBS" -m 750 "$EXPORTS/$name/out"
   printf '[Unit]\nDescription=Wundervault backup request %%i\n\n[Path]\nPathExists=%s/%%i/ask/request\nUnit=wv-export@%%i.service\n\n[Install]\nWantedBy=multi-user.target\n' "$EXPORTS" > "$w"
   put_root /etc/systemd/system/wv-export@.path "$w" 644
-  printf '[Unit]\nDescription=Wundervault backup %%i (asked for by the jobs account)\n\n[Service]\nType=oneshot\nExecStart=%s/wv-export-run %%i\n' "$LIB" > "$w"
+  printf '[Unit]\nDescription=Wundervault backup %%i (asked for by the jobs account)\n\n[Service]\nType=oneshot\nTimeoutStartSec=21600\nExecStart=%s/wv-export-run %%i\n' "$LIB" > "$w"
   put_root /etc/systemd/system/wv-export@.service "$w" 644
   cat > "$w" <<WVEXPORTTASK
 #!/bin/sh
@@ -391,7 +398,10 @@ while :; do
     set -- \$(cat "\$D/out/result")
     if [ "\${2:-}" = "\$token" ]; then
       [ "\$1" = ok ] || { echo "the backup failed on the server (code \${4:-?})" >&2; exit 70; }
-      exec cat "\$D/out/backup"
+      cat "\$D/out/backup"; rc=\$?
+      # Collected: root deletes the copy now, so it never waits on the server for anyone else (review 1.20 r1 B2).
+      printf done > "\$D/ask/request" 2>/dev/null
+      exit \$rc
     fi
   fi
   sleep 2
@@ -413,19 +423,31 @@ add_task() {
   [ "$(sha256sum "$w" | cut -d' ' -f1)" = "$sum" ] || { rm -f -- "${w:?}"; die "the script isn't the one you approved (its fingerprint differs)"; }
   [ "$(wc -c < "$w")" -le 32768 ] || { rm -f -- "${w:?}"; die "the script is over 32 KB"; }
   [ "$(head -c 2 "$w")" = '#!' ] || { rm -f -- "${w:?}"; die "the script must start with #!"; }
+  # Review 1.20 r1 F6: another job may run a step of this name; it is never replaced unseen.
+  if [ -e "$TASKS/$name" ] || [ -L "$TASKS/$name" ]; then
+    if [ -f "$TASKS/$name" ] && [ ! -L "$TASKS/$name" ] && [ "$(sha256sum "$TASKS/$name" | cut -d' ' -f1)" = "$sum" ]; then
+      rm -f -- "${w:?}"; ok "task step $name is already installed (the same script)"; return 0
+    fi
+    rm -f -- "${w:?}"; die "a different task named $name is already on this server; take it out first"
+  fi
   put_root "$TASKS/$name" "$w" 755
   rm -f -- "${w:?}"
   ok "task step $name installed ($(printf '%s' "$sum" | cut -c1-12)); it runs as $JOBS, with no admin rights"
 }
+# Review 1.20 r1 F7: a task and a backup may share a name; only the kind named is taken out.
 remove_step() {
-  name=$1
+  kind=$1; name=$2
+  if [ "$kind" = task ]; then
+    rm -f -- "${TASKS:?}/${name:?}"
+    ok "task step $name removed"; return 0
+  fi
   if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     systemctl disable --now "wv-export@$name.path" >/dev/null 2>&1 || true
   fi
-  rm -f -- "${TASKS:?}/${name:?}" "${TASKS:?}/export-${name:?}" "${LIB:?}/exports/${name:?}"
+  rm -f -- "${TASKS:?}/export-${name:?}" "${LIB:?}/exports/${name:?}"
   if [ -L "${EXPORTS:?}/${name:?}" ]; then rm -f -- "${EXPORTS:?}/${name:?}"
   elif [ -d "${EXPORTS:?}/${name:?}" ]; then rm -r -f -- "${EXPORTS:?}/${name:?}"; fi
-  ok "step $name removed"
+  ok "backup step $name removed"
 }
 
 # The allow-jobs work, shared by allow-jobs (admin window) and jobs-here (the device itself).
@@ -691,9 +713,10 @@ add-step)
   report_then_baseline
   ;;
 remove-step)
-  name=${1:-}
-  step_name_ok "$name" || die "arguments"
-  remove_step "$name"
+  kind=${1:-}; name=${2:-}
+  case $kind in task|export) ;; *) die "arguments";; esac
+  [ $# -eq 2 ] && step_name_ok "$name" || die "arguments"
+  remove_step "$kind" "$name"
   report_then_baseline
   ;;
 *) die "unknown step (prepare | finalize | status | remove-key | accept | allow-jobs | swap-jobs | stop-jobs | jobs-here | jobs-here-off | add-step | remove-step)";;

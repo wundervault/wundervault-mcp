@@ -35,7 +35,7 @@ export type ServerOrder =
   // export: a backup root makes on the jobs account's request (profile site-wundervault, or folder + path).
   // task: the owner-approved script; its SHA-256 is signed into the order and checked again on the server.
   | Base & { type: 'add-step'; step: AddStep }
-  | Base & { type: 'remove-step'; name: string };
+  | Base & { type: 'remove-step'; kind: 'task' | 'export'; name: string };
 
 export type AddStep =
   | { kind: 'export'; name: string; profile: 'site-wundervault' }
@@ -83,7 +83,7 @@ const FIELDS: Record<ServerOrderType, string[]> = {
   'stop-jobs': ['everyday_user', 'computer'],
   'swap-jobs': ['everyday_user', 'jobs_ca', 'computer', 'replaces'],
   'add-step': ['step'],
-  'remove-step': ['name'],
+  'remove-step': ['kind', 'name'],
 };
 
 function isoMs(v: unknown): number {
@@ -158,8 +158,8 @@ export function validateServerOrder(
     return { ok: true, order: { ...base, type, step } };
   }
   if (type === 'remove-step') {
-    if (typeof o.name !== 'string' || !STEP_NAME.test(o.name)) return { ok: false, reason: 'malformed' };
-    return { ok: true, order: { ...base, type, name: o.name } };
+    if (typeof o.name !== 'string' || !STEP_NAME.test(o.name) || (o.kind !== 'task' && o.kind !== 'export')) return { ok: false, reason: 'malformed' };
+    return { ok: true, order: { ...base, type, kind: o.kind, name: o.name } };
   }
   if (type === 'remove-key') {
     if (typeof o.user !== 'string' || !USER.test(o.user) || typeof o.fp !== 'string' || !FP.test(o.fp)) {
@@ -355,7 +355,7 @@ export async function runStep(ops: ServerRunner, o: Extract<ServerOrder, { type:
   const admin = canonicalDestination(o.destination)!.user;
   const sudo = admin === 'root' ? [] : ['sudo', '-n'];
   let argv: string[];
-  if (o.type === 'remove-step') argv = ['remove-step', o.name];
+  if (o.type === 'remove-step') argv = ['remove-step', o.kind, o.name];
   else if (o.step.kind === 'task') argv = ['add-step', 'task', o.step.name, o.step.sha256, Buffer.from(o.step.script, 'utf8').toString('base64')];
   else if (o.step.profile === 'folder') argv = ['add-step', 'export', o.step.name, 'folder', o.step.folder];
   else argv = ['add-step', 'export', o.step.name, 'site-wundervault'];

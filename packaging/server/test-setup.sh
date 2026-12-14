@@ -367,7 +367,13 @@ expect "C2: the jobs account cannot change the copy folder or the producer" '! p
 podman exec -d "$CT" sh -c 'while :; do [ -e /var/lib/wundervault-exports/bk/ask/request ] && /usr/local/lib/wundervault/wv-export-run bk; sleep 1; done'
 out=$(jobw "export-file bk 60" 2>/dev/null | tar -xzOf - ./secret 2>/dev/null)
 expect "C2: export-file through the step brings back a root-only file, made by root on request" '[[ $out == root-only ]]'
-expect "...and the request is gone, the copy readable by wv-jobs only (640)" '! podman exec "$CT" test -e /var/lib/wundervault-exports/bk/ask/request && [[ $(podman exec "$CT" stat -c "%U:%G %a" /var/lib/wundervault-exports/bk/out/backup) == "root:wv-jobs 640" ]]'
+sleep 3
+expect "r1 B2: once collected, root deletes the copy (nothing left waiting on the server)" '! podman exec "$CT" test -e /var/lib/wundervault-exports/bk/ask/request && ! podman exec "$CT" test -e /var/lib/wundervault-exports/bk/out/backup'
+out=$(admin "sudo sh -s -- add-step export bk folder /srv/data" < "$B" 2>&1)
+expect "r1 F6: the same backup step again is fine" '[[ $out == *"PASS backup step bk installed"* && $out != *FAIL* ]]'
+podman exec "$CT" mkdir -p /srv/other
+out=$(admin "sudo sh -s -- add-step export bk folder /srv/other" < "$B" 2>&1)
+expect "r1 F6: a different backup step of the same name is refused, the first left as it was" '[[ $out == *"a different backup step named bk"* ]] && podman exec "$CT" grep -q "/srv/data" /usr/local/lib/wundervault/exports/bk'
 podman exec "$CT" sh -c 'printf "#!/bin/sh\nexit 3\n" > /usr/local/lib/wundervault/exports/bk'
 out=$(jobw "export-file bk 60" 2>&1); rc=$?
 expect "C2: a failed backup is a failed job (exit 70), never the old copy" '[[ $rc == 70 && $out == *"backup failed on the server (code 3)"* && $out != *root-only* ]]'
@@ -381,12 +387,19 @@ out=$(admin "sudo sh -s -- add-step task lse-flow $NH $NB" < "$B" 2>&1); expect 
 out=$(admin "sudo sh -s -- add-step task lse-flow $TH $TB" < "$B" 2>&1)
 expect "C3: add-step task installs the approved script, root 755" '[[ $out == *"PASS task step lse-flow installed"* && $(podman exec "$CT" stat -c "%U %a" /etc/wundervault/tasks/wv-jobs/lse-flow) == "root 755" ]]'
 expect "C3: it runs as wv-jobs through the dispatcher" '[[ $(jobw "run-task lse-flow 60" 2>/dev/null) == step-ran-as-wv-jobs ]]'
+out=$(admin "sudo sh -s -- add-step task lse-flow $TH $TB" < "$B" 2>&1); expect "r1 F6: the same script again is fine" '[[ $out == *"already installed"* && $out != *FAIL* ]]'
+T2=$(printf '#!/bin/sh\necho other\n'); T2B=$(printf '%s\n' "$T2" | base64 -w0); T2H=$(printf '%s\n' "$T2" | sha256sum | cut -d' ' -f1)
+out=$(admin "sudo sh -s -- add-step task lse-flow $T2H $T2B" < "$B" 2>&1)
+expect "r1 F6: a different script under a name in use is refused; the first keeps running" '[[ $out == *"a different task named lse-flow"* && $(jobw "run-task lse-flow 60" 2>/dev/null) == step-ran-as-wv-jobs ]]'
+out=$(admin "sudo sh -s -- add-step task bk $TH $TB" < "$B" 2>&1)
 out=$(admin "sudo sh -s -- allow-jobs wv-agent '$JCA' $JFP" < "$B" 2>&1)
 expect "C: allow-jobs still passes after steps are added (the jobs account has no sudo)" '[[ $out != *FAIL* ]]'
 # C6
-out=$(admin "sudo sh -s -- remove-step bk" < "$B" 2>&1); admin "sudo sh -s -- remove-step lse-flow" < "$B" >/dev/null 2>&1
-expect "C6: remove-step takes out the task, producer and spool, and nothing else" '[[ $out == *"PASS step bk removed"* ]] && ! podman exec "$CT" test -e /etc/wundervault/tasks/wv-jobs/export-bk && ! podman exec "$CT" test -e /usr/local/lib/wundervault/exports/bk && ! podman exec "$CT" test -e /var/lib/wundervault-exports/bk && ! podman exec "$CT" test -e /etc/wundervault/tasks/wv-jobs/lse-flow && podman exec "$CT" test -e /etc/wundervault/tasks/wv-jobs/whoami'
-out=$(admin "sudo sh -s -- remove-step '../whoami'" < "$B" 2>&1); expect "C6: remove-step refuses a path" '[[ $out == "FAIL arguments" ]] && podman exec "$CT" test -e /etc/wundervault/tasks/wv-jobs/whoami'
+out=$(admin "sudo sh -s -- remove-step export bk" < "$B" 2>&1)
+expect "r1 F7: removing the backup bk leaves the task bk" 'podman exec "$CT" test -e /etc/wundervault/tasks/wv-jobs/bk'
+admin "sudo sh -s -- remove-step task lse-flow" < "$B" >/dev/null 2>&1; admin "sudo sh -s -- remove-step task bk" < "$B" >/dev/null 2>&1
+expect "C6: remove-step takes out the task, producer and spool, and nothing else" '[[ $out == *"PASS backup step bk removed"* ]] && ! podman exec "$CT" test -e /etc/wundervault/tasks/wv-jobs/export-bk && ! podman exec "$CT" test -e /usr/local/lib/wundervault/exports/bk && ! podman exec "$CT" test -e /var/lib/wundervault-exports/bk && ! podman exec "$CT" test -e /etc/wundervault/tasks/wv-jobs/lse-flow && podman exec "$CT" test -e /etc/wundervault/tasks/wv-jobs/whoami'
+out=$(admin "sudo sh -s -- remove-step task '../whoami'" < "$B" 2>&1); expect "C6: remove-step refuses a path" '[[ $out == "FAIL arguments" ]] && podman exec "$CT" test -e /etc/wundervault/tasks/wv-jobs/whoami'
 podman exec "$CT" sh -c 'rm -f /usr/local/bin/systemctl; rmdir /run/systemd/system 2>/dev/null || true'
 
 # ── SPEC-replace-a-computer: swap-jobs moves one computer's jobs line to another ─────────────

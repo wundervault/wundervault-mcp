@@ -21,7 +21,8 @@ describe('add-step orders', () => {
     expect(ok(order('add-step', { step: { kind: 'export', name: 'site', profile: 'site-wundervault' } }))).toBe(true);
     expect(ok(order('add-step', { step: { kind: 'export', name: 'bk', profile: 'folder', folder: '/srv/data' } }))).toBe(true);
     expect(ok(order('add-step', { step: { kind: 'task', name: 'lse-flow', sha256: sha(SCRIPT), script: SCRIPT } }))).toBe(true);
-    expect(ok(order('remove-step', { name: 'lse-flow' }))).toBe(true);
+    expect(ok(order('remove-step', { kind: 'task', name: 'lse-flow' }))).toBe(true);
+    expect(ok(order('remove-step', { name: 'lse-flow' }))).toBe(false);
   });
   it('refuses anything else', () => {
     const bad: unknown[] = [
@@ -43,8 +44,9 @@ describe('add-step orders', () => {
     for (const step of bad) expect(ok(order('add-step', { step })), JSON.stringify(step)).toBe(false);
     const big = '#!/bin/sh\n' + 'x'.repeat(STEP_SCRIPT_MAX);
     expect(ok(order('add-step', { step: { kind: 'task', name: 'x', sha256: sha(big), script: big } }))).toBe(false);
-    expect(ok(order('remove-step', { name: '../whoami' }))).toBe(false);
-    expect(ok(order('remove-step', { name: 'x', extra: 1 }))).toBe(false);
+    expect(ok(order('remove-step', { kind: 'task', name: '../whoami' }))).toBe(false);
+    expect(ok(order('remove-step', { kind: 'shell', name: 'x' }))).toBe(false);
+    expect(ok(order('remove-step', { kind: 'task', name: 'x', extra: 1 }))).toBe(false);
   });
 });
 
@@ -67,6 +69,6 @@ describe('runStep sends fixed words', () => {
       .toEqual(['sudo', '-n', 'sh', '-s', '--', 'add-step', 'export', 'bk', 'folder', '/srv/data']);
     expect(await argvOf(order('add-step', { step: { kind: 'export', name: 'site', profile: 'site-wundervault' } })))
       .toEqual(['sudo', '-n', 'sh', '-s', '--', 'add-step', 'export', 'site', 'site-wundervault']);
-    expect(await argvOf(order('remove-step', { name: 'bk' }))).toEqual(['sudo', '-n', 'sh', '-s', '--', 'remove-step', 'bk']);
+    expect(await argvOf(order('remove-step', { kind: 'export', name: 'bk' }))).toEqual(['sudo', '-n', 'sh', '-s', '--', 'remove-step', 'export', 'bk']);
   });
 });
