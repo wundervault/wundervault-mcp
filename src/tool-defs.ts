@@ -112,7 +112,7 @@ export const TOOL_DEFS = [
     name: 'vault_device_job_request',
     description: 'Propose a job for one of the owner\'s devices; nothing runs until the owner approves it with their passkey. '
       + 'run_on names this device, one of your SSH keys + its destination as vault_entries_list shows it, or a device from vault_jobs\' devices list. '
-      + 'Once approved it is the owner\'s job: only the owner can test-run it, on its Jobs page.',
+      + 'Only the owner can test-run it.',
     inputSchema: DEVICE_JOB_PROPOSAL_SCHEMA,
   },
   {
@@ -122,7 +122,7 @@ export const TOOL_DEFS = [
   },
   {
     name: 'vault_job_run_now',
-    description: 'Run one of your approved jobs once now, exactly as stored (at most once per 10 minutes). Not a device job: the owner runs those from Jobs.',
+    description: 'Run one of your approved jobs once now, exactly as stored (at most once per 10 minutes). Not device jobs.',
     inputSchema: { type: 'object', additionalProperties: false, properties: { job_id: S, purpose }, required: ['job_id', 'purpose'] },
   },
   {

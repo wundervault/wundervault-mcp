@@ -114,9 +114,7 @@ export const DEVICE_JOB_PROPOSAL_SCHEMA = {
       required: ['profile'],
     },
     step: {
-      description: 'Optional, run_on a server only: what the vault installs there (with the owner\'s same approval) for this job to run. '
-        + 'export-file: {kind:"export", profile:"site-wundervault"} (this site\'s backup) or {kind:"export", profile:"folder", folder:"/abs/path"} (a tar of that folder, made by root on request). '
-        + 'run-task: {kind:"task", script:"#!/bin/sh ..."} (at most 8 KB; shown to the owner in full; runs as the jobs account, never root).',
+      description: 'Server jobs only: installed there by the same approval. export-file: site-wundervault backup, or a folder tar. run-task: a script (8 KB max, runs as the jobs account).',
       oneOf: [
         { type: 'object', additionalProperties: false, properties: { kind: { type: 'string', enum: ['export'] }, profile: { type: 'string', enum: ['site-wundervault'] } }, required: ['kind', 'profile'] },
         { type: 'object', additionalProperties: false, properties: { kind: { type: 'string', enum: ['export'] }, profile: { type: 'string', enum: ['folder'] },
@@ -126,8 +124,7 @@ export const DEVICE_JOB_PROPOSAL_SCHEMA = {
     },
     standins: {
       type: 'array', minItems: 1, maxItems: MAX_STANDINS,
-      description: 'run-task on "this device" only: vault keys (web-service entries from vault_entries_list) the task uses ' +
-        'through stand-in keys; the task never holds them. Profile "lse" = London Strategic Edge.',
+      description: 'run-task on "this device" only: vault keys the task uses through stand-ins (profile lse = London Strategic Edge).',
       items: {
         type: 'object', additionalProperties: false,
         properties: { profile: { type: 'string', enum: Object.keys(PROFILES) }, entry_id: { type: 'string', pattern: ENTRY_ID.source } },
