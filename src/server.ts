@@ -19,6 +19,7 @@ import { renderBody } from './render.js';
 import { readSaveSource } from './save-source.js';
 import { SecretRequests } from './secret-request.js';
 import { TOOL_DEFAULTS } from './tool-switches.js';
+import { DEVICE_JOB_PROPOSAL_SCHEMA } from './device-job-request.js';
 import { visibleTools, type ListingState } from './tool-defs.js';
 import { TOOL_HELP } from './tool-help.js';
 import { describeLogins, everydayPartners, permissionDeniedHint } from './ssh-logins.js';
@@ -422,7 +423,8 @@ export function createServer(args: { url?: string; secretRequests?: SecretReques
           // SPEC-d19: every field passes through as given; the helper validates them all (extra fields refused).
           if (typeof a.why !== 'string' || !a.why.trim()) return fail('vault_device_job_request needs why.');
           // Only the tool's fields reach the helper; anything else is refused there as an extra field.
-          const allowed = ['name', 'what', 'task', 'device', 'run_on', 'schedule', 'timeout_s', 'file', 'why'];
+          // 2.13.1: read from the tool's own schema, so a field the tool lists can't be refused here (2.13.0 refused backup).
+          const allowed = Object.keys(DEVICE_JOB_PROPOSAL_SCHEMA.properties);
           const extra = Object.keys(a).filter((k) => !allowed.includes(k));
           if (extra.length) return fail(`vault_device_job_request does not take: ${extra.join(', ')}.`);
           r = await broker.send('device_job_request', { ...a });
