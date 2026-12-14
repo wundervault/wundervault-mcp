@@ -8,6 +8,17 @@ import { codePrelude, listCode, loadCode, packCode, storeCode } from '../src/cod
 import { runStep, validStep } from '../src/server-setup.js';
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'wv-code-'));
+// The servers that unpack a bundle run GNU tar, so these checks need GNU tar, not the bsdtar a Mac
+// ships as `tar`. Use `gtar` where it exists; with no GNU tar at all, the listing test skips here
+// and the Linux CI jobs still run it.
+function findGnuTar(): string | null {
+  for (const bin of ['gtar', 'tar']) {
+    try { if (/GNU tar/.test(execFileSync(bin, ['--version']).toString())) return bin; } catch { /* not installed */ }
+  }
+  return null;
+}
+const GNU_TAR = findGnuTar();
+const gnuTar = (args: string[]) => execFileSync(GNU_TAR as string, args);
 function folder(): string {
   const d = tmp();
   fs.mkdirSync(path.join(d, 'sub'));
@@ -27,14 +38,14 @@ describe('code bundles (SPEC-1.20 G1)', () => {
     expect(a.info.files.map((f) => f.path)).toEqual(['a.py', 'run.sh', 'sub/b.txt']);
     expect(JSON.stringify(a.info)).not.toMatch(/\.env|pycache/);
   });
-  it('GNU tar reads it as plain files and folders, modes 755/644, root-owned', () => {
+  it.skipIf(!GNU_TAR)('GNU tar reads it as plain files and folders, modes 755/644, root-owned', () => {
     const { bundle } = packCode(folder());
     const f = path.join(tmp(), 'b.tgz'); fs.writeFileSync(f, bundle);
-    const lines = execFileSync('tar', ['-tvzf', f, '--numeric-owner']).toString().trim().split('\n');
+    const lines = gnuTar(['-tvzf', f, '--numeric-owner']).toString().trim().split('\n');
     expect(lines.every((l) => /^[-d]/.test(l) && !/ -> | link to /.test(l))).toBe(true);
     expect(lines.find((l) => l.endsWith(' run.sh'))).toMatch(/^-rwxr-xr-x 0\/0 /);
     expect(lines.find((l) => l.endsWith(' a.py'))).toMatch(/^-rw-r--r-- 0\/0 /);
-    const out = tmp(); execFileSync('tar', ['-xzf', f, '-C', out]);
+    const out = tmp(); gnuTar(['-xzf', f, '-C', out]);
     expect(fs.readFileSync(path.join(out, 'sub', 'b.txt'), 'utf8')).toBe('b\n');
   });
   it('refuses a link, an odd name, and an empty folder', () => {
@@ -45,11 +56,13 @@ describe('code bundles (SPEC-1.20 G1)', () => {
     expect(() => packCode(tmp())).toThrow(/no files/);
     expect(() => packCode('rel/path')).toThrow(/absolute/);
   });
-  it('listCode refuses a tar with a link or a ../ name (made by GNU tar)', () => {
+  it('listCode refuses a tar with a link or a ../ name (made by the system tar)', () => {
     const d = tmp(); fs.writeFileSync(path.join(d, 'f'), 'x'); fs.symlinkSync('f', path.join(d, 'l'));
     const f = path.join(tmp(), 'l.tgz'); execFileSync('tar', ['-czf', f, '-C', d, 'f', 'l']);
     expect(() => listCode(fs.readFileSync(f))).toThrow(/link or a special file/);
-    const g = path.join(tmp(), 'u.tgz'); execFileSync('tar', ['-czf', g, '-C', d, '--transform', 's,^f,../f,', 'f']);
+    const g = path.join(tmp(), 'u.tgz'); // GNU tar renames with --transform, bsdtar (macOS) with -s.
+    const rename = GNU_TAR === 'tar' ? ['--transform', 's,^f,../f,'] : ['-P', '-s', ',^f,../f,'];
+    execFileSync('tar', ['-czf', g, '-C', d, ...rename, 'f']);
     expect(() => listCode(fs.readFileSync(g))).toThrow(/plain relative path/);
   });
   it('a stored bundle loads only with its fingerprint and its exact file list', () => {
