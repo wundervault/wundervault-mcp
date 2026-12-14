@@ -468,9 +468,15 @@ out=$(admin "sudo sh -s -- add-step task ctask $TH $TB writes /srv/jobdata/nest/
 out=$(admin "sudo sh -s -- add-step task etask $TH $TB writes /srv/jobdata/nest" < "$B" 2>&1)
 out=$(admin "sudo sh -s -- remove-step task etask" < "$B" 2>&1)
 expect "G r2 B3: a folder with another step's folder inside it stays writable" '[[ $out == *"stays writable: step ctask"* ]] && podman exec "$CT" runuser -u wv-jobs -- sh -c "echo z > /srv/jobdata/nest/inner/h"'
+out=$(admin "sudo sh -s -- add-step task ftask $TH $TB writes /srv/jobdata/par/kid" < "$B" 2>&1)
+out=$(admin "sudo sh -s -- add-step task htask $TH $TB writes /srv/jobdata/par" < "$B" 2>&1)
+out=$(admin "sudo sh -s -- remove-step task htask" < "$B" 2>&1)
+expect "G r3 F1: the outer folder is held while a step inside it remains" '[[ $out == *"stays writable: step ftask"* ]]'
+out=$(admin "sudo sh -s -- remove-step task ftask" < "$B" 2>&1)
+expect "G r3 F1: ...and taken back with the last step, both folders" '[[ $out == *"can no longer write in /srv/jobdata/par"* ]] && ! podman exec "$CT" runuser -u wv-jobs -- sh -c "echo q > /srv/jobdata/par/x" 2>/dev/null && ! podman exec "$CT" runuser -u wv-jobs -- sh -c "echo q > /srv/jobdata/par/kid/x" 2>/dev/null'
 podman exec "$CT" sh -c 'mv "$(command -v setfacl)" /root/setfacl-hidden'
 out=$(admin "sudo sh -s -- remove-step task ctask" < "$B" 2>&1)
-expect "G r2 F6: a take-back that can't be done fails and keeps the record" '[[ $out == *"could not take back"* ]] && podman exec "$CT" test -f /var/lib/wundervault/writes/ctask -o -f /var/lib/wundervault-server/writes/ctask'
+expect "G r2 F6: a take-back that can't be done fails and keeps the record" '[[ $out == *"could not take back"* ]] && podman exec "$CT" sh -c "ls /var/lib/wundervault*/writes/.held-ctask"'
 podman exec "$CT" sh -c 'mv /root/setfacl-hidden /usr/bin/setfacl'
 out=$(admin "sudo sh -s -- remove-step task ctask" < "$B" 2>&1)
 expect "G r2 F6: ...and the next try takes it back" '[[ $out == *"can no longer write in /srv/jobdata/nest/inner"* ]] && ! podman exec "$CT" runuser -u wv-jobs -- sh -c "echo z > /srv/jobdata/nest/inner/k" 2>/dev/null'

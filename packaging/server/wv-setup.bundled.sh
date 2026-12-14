@@ -1015,30 +1015,41 @@ grant_writes() {
   printf '%s\n%s\n' "$folder" "$_mode" > "$STATE/writes/$name"
   ok "$JOBS can write in $folder (for step $name)"
 }
-revoke_writes() {
-  name=$1; [ -f "$STATE/writes/$name" ] || return 0
-  folder=$(sed -n 1p "$STATE/writes/$name"); _mode=$(sed -n 2p "$STATE/writes/$name")
-  # Review G r1 B1 / r2 B3: another step writing this folder, one inside it or one above it keeps it.
-  for _o in "$STATE"/writes/*; do
-    [ -f "$_o" ] && [ "$_o" != "$STATE/writes/$name" ] || continue
-    _f=$(sed -n 1p "$_o")
-    case "$_f/" in "$folder/"*) _keep=1;; *) case "$folder/" in "$_f/"*) _keep=1;; *) _keep=0;; esac;; esac
-    if [ "$_keep" = 1 ]; then rm -f -- "$STATE/writes/$name"; ok "$folder stays writable: step $(basename "$_o") writes $_f"; return 0; fi
-  done
-  if [ -d "$folder" ] && [ ! -L "$folder" ]; then
-    # Review G r1 F7: what the jobs account made there becomes root's, so it can't change it any more.
-    find "$folder" -xdev -user "$JOBS" -exec chown -h root -- {} + 2>/dev/null || true
-    # Review G r2 F6: a take-back that can't be done is said, and the record stays for the next try.
-    if [ "$_mode" = acl ]; then
-      command -v setfacl >/dev/null 2>&1 && setfacl -R -P -x "u:$JOBS" -x "d:u:$JOBS" -- "$folder" \
-        || die "could not take back $JOBS's access to $folder (setfacl); the step's record is kept, try again"
-    else
-      find "$folder" -xdev -group "$JOBS" -exec chgrp -h root -- {} + && chmod 755 -- "$folder" \
-        || die "could not take back $JOBS's access to $folder; the step's record is kept, try again"
-    fi
+# Review G r3 F1: a step's write grant is taken back only once no step writes that folder, one inside it or one
+# above it (a recursive take-back would reach theirs). Until then its record is held, and settled with the last one.
+overlaps() { case "$1/" in "$2/"*) return 0;; esac; case "$2/" in "$1/"*) return 0;; esac; return 1; }
+take_back() {
+  folder=$1; _mode=$2
+  [ -d "$folder" ] && [ ! -L "$folder" ] || return 0
+  # Review G r1 F7: what the jobs account made there becomes root's, so it can't change it any more.
+  # Review G r3 B2: no -xdev, so it reaches every filesystem the grant reached.
+  find "$folder" -user "$JOBS" -exec chown -h root -- {} + 2>/dev/null || true
+  # Review G r2 F6: a take-back that can't be done is said, and the record stays for the next try.
+  if [ "$_mode" = acl ]; then
+    command -v setfacl >/dev/null 2>&1 && setfacl -R -P -x "u:$JOBS" -x "d:u:$JOBS" -- "$folder" \
+      || die "could not take back $JOBS's access to $folder (setfacl); the step's record is kept, try again"
+  else
+    find "$folder" -group "$JOBS" -exec chgrp -h root -- {} + && chmod 755 -- "$folder" \
+      || die "could not take back $JOBS's access to $folder; the step's record is kept, try again"
   fi
-  rm -f -- "$STATE/writes/$name"
-  ok "$JOBS can no longer write in $folder (the files stay, now the administrator's)"
+}
+settle_writes() {
+  for _h in "$STATE"/writes/.held-*; do
+    [ -f "$_h" ] || continue
+    _hf=$(sed -n 1p "$_h"); _hm=$(sed -n 2p "$_h"); _busy=
+    for _o in "$STATE"/writes/*; do
+      [ -f "$_o" ] && overlaps "$_hf" "$(sed -n 1p "$_o")" && { _busy=$(basename "$_o"); break; }
+    done
+    if [ -n "$_busy" ]; then ok "$_hf stays writable: step $_busy writes there or inside it"; continue; fi
+    take_back "$_hf" "$_hm"
+    rm -f -- "$_h"
+    ok "$JOBS can no longer write in $_hf (the files stay, now the administrator's)"
+  done
+}
+revoke_writes() {
+  name=$1
+  [ -f "$STATE/writes/$name" ] && mv -f -- "$STATE/writes/$name" "$STATE/writes/.held-$name"
+  settle_writes
 }
 add_task() {
   name=$1; sum=$2; b64=$3; code=${4:-}; pins=${5:-}; writes=${6:-}

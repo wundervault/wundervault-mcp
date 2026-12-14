@@ -82,7 +82,7 @@ export const STANDIN_PROFILES = ['lse', 'web'] as const;
 // address, no port): the gate resolves it once and refuses internal addresses, as for LSE.
 export const WEB_HOST = /^(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 // The header the key goes in: bearer, or one plain header name that isn't one the gate itself sets.
-export const WEB_HEADER = /^[a-z][a-z0-9-]{1,40}$/;
+export const WEB_HEADER = /^[a-z][a-z0-9_-]{1,40}$/;
 const WEB_HEADER_DENY = new Set(['host', 'content-length', 'content-type', 'transfer-encoding', 'connection', 'accept-encoding',
   'cookie', 'te', 'upgrade', 'proxy-authorization', 'authorization']);
 export const webHeaderOk = (h: unknown): h is string => h === 'bearer' || (typeof h === 'string' && WEB_HEADER.test(h) && !WEB_HEADER_DENY.has(h));
