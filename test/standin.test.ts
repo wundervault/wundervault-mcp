@@ -319,6 +319,9 @@ describe('web stand-ins: any API key, one approved website (SPEC-1.20 G2)', () =
     expect(p.status).toBe(200);
     expect(String(r.seen[1]!.body)).toBe('a=1&b=2'); expect(r.seen[1]!.headers['content-type']).toBe('application/x-www-form-urlencoded');
     expect(r.seen[1]!.path).toBe('/v1/x/');
+    // Review G r1 F8: an encoded slash stays one segment, sent encoded.
+    await call(g, '/api/v4/projects/group%2Fproject', { rawKeyHeader: 'Authorization', key: `Bearer ${g.standins[0]}` });
+    expect(r.seen[2]!.path).toBe('/api/v4/projects/group%2Fproject');
   });
   it('refuses the stand-in without Bearer, a raw key, other methods, encoded paths and a header carrying the key', async () => {
     const r = recorder(() => ({}));
@@ -327,7 +330,8 @@ describe('web stand-ins: any API key, one approved website (SPEC-1.20 G2)', () =
     expect((await call(g, '/v1', { rawKeyHeader: 'Authorization', key: g.standins[0] })).status).toBe(401);
     expect((await call(g, '/v1', { rawKeyHeader: 'Authorization', key: `Bearer ${WEB}` })).status).toBe(401);
     expect((await call(g, '/v1', { method: 'DELETE', rawKeyHeader: 'Authorization', key: `Bearer ${g.standins[0]}` })).status).toBe(403);
-    expect((await call(g, '/a%2f..%2fb', { rawKeyHeader: 'Authorization', key: `Bearer ${g.standins[0]}` })).status).toBe(403);
+    expect((await call(g, '/a/%2e%2e/b', { rawKeyHeader: 'Authorization', key: `Bearer ${g.standins[0]}` })).status).toBe(403);
+    expect((await call(g, '/a%00b', { rawKeyHeader: 'Authorization', key: `Bearer ${g.standins[0]}` })).status).toBe(403);
     expect(r.seen.length).toBe(0);
   });
   it('a named header carries the key; a reply that echoes it is cut', async () => {

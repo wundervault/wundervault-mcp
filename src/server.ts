@@ -429,6 +429,7 @@ export function createServer(args: { url?: string; secretRequests?: SecretReques
           if (extra.length) return fail(`vault_device_job_request does not take: ${extra.join(', ')}.`);
           // SPEC-1.20 G1: the job's code is packed here, where the agent's files are readable; the helper keeps it.
           let send: Record<string, unknown> = { ...a };
+          let leftOut: string[] = [];
           const st = a.step as Record<string, unknown> | undefined;
           if (st && typeof st === 'object' && Object.hasOwn(st, 'code')) {
             const c = st.code as Record<string, unknown> | null;
@@ -437,12 +438,16 @@ export function createServer(args: { url?: string; secretRequests?: SecretReques
             }
             try {
               const { packCode } = await import('./code-bundle.js');
-              send = { ...a, step: { ...st, code: { bundle_b64: packCode(c.folder).bundle.toString('base64') } } };
+              const packed = packCode(c.folder);
+              leftOut = packed.skipped;
+              send = { ...a, step: { ...st, code: { bundle_b64: packed.bundle.toString('base64') } } };
             } catch (e) { return fail((e as Error).message); }
           }
           r = await broker.send('device_job_request', send);
           if (!r.error) {
             text = `Request ${r.request_id}: ${r.state}.\n${r.notice}\nExpires: ${r.expires_at}.`;
+            // Review G r1 B5: what the code bundle left out, so a task that needs one of them can be fixed first.
+            if (leftOut.length) text += `\nLeft out of the code (hidden files and __pycache__ are never sent): ${leftOut.slice(0, 20).join(', ')}${leftOut.length > 20 ? ` and ${leftOut.length - 20} more` : ''}.`;
           }
         } else if (request.params.name === 'vault_job_status'
             || (request.params.name === 'vault_jobs' && typeof a.request_id === 'string' && a.request_id.trim())) {

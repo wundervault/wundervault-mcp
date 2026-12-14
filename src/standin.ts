@@ -122,10 +122,19 @@ export function matchRequest(profile: Profile, method: string, target: string): 
   const raw = rawPath.slice(1).split('/');
   const segs: string[] = [];
   for (const [i, r] of raw.entries()) {
+    // Review G r1 F8: on one approved website an encoded slash is a normal identifier (GitLab's group%2Fproject);
+    // it is decoded once and sent encoded again, so it never becomes a second segment.
+    if (profile.open) {
+      if (/%(25|5c|00)/i.test(r) || r.includes('\\') || r.length > 1024) return { ok: false, status: 403, reason: 'encoded path' };
+      let w: string;
+      try { w = decodeURIComponent(r); } catch { return { ok: false, status: 400, reason: 'bad path' }; }
+      if (w === '' && i === raw.length - 1) { segs.push(w); continue; }
+      if (!w || CTRL.test(w) || w === '.' || w === '..' || /[\\]/.test(w)) return { ok: false, status: 403, reason: 'bad path' };
+      segs.push(w); continue;
+    }
     if (/%(2f|2e|25|5c|00)/i.test(r) || r.includes('\\')) return { ok: false, status: 403, reason: 'encoded path' };
     let d: string;
     try { d = decodeURIComponent(r); } catch { return { ok: false, status: 400, reason: 'bad path' }; }
-    if (profile.open && d === '' && i === raw.length - 1) { segs.push(d); continue; }   // G2: "/" and a trailing slash
     if (!SEG.test(d) || d === '.' || d === '..') return { ok: false, status: 403, reason: 'bad path' };
     segs.push(d);
   }

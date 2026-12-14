@@ -49,7 +49,8 @@
 #       SPEC-1.20 G: the task may bring what it needs, each optional, all checked before anything is installed:
 #         code SHA256   the code bundle (tar.gz, at most 512 KB, 16 MB unpacked) the helper sent ahead in $WV_CODE; unpacked
 #                       root-owned and read-only to the jobs account in $LIB/code/NAME
-#         python PIN... exact pins (name==version, at most 20), wheels only, into $LIB/venv/NAME
+#         python PIN... exact pins (name==version, at most 20), wheels only, no unlisted dependencies
+#                       (installed --no-deps, then pip check): the card shows the whole environment
 #         writes FOLDER an absolute folder at least two deep, outside the system's folders, that the jobs
 #                       account may write (an ACL; a new folder without ACLs gets the jobs group instead)
 #       The task script is installed last, so a task never runs without its pieces.
@@ -494,7 +495,8 @@ install_venv() {
   # Wheels only (no package runs code while it installs), no pip config read, readable by the jobs account.
   # shellcheck disable=SC2086
   if ! ( umask 022; python3 -m venv -- "$_v" && PIP_CONFIG_FILE=/dev/null "$_v/bin/python" -m pip install --isolated --no-input \
-        --disable-pip-version-check --no-cache-dir --only-binary :all: -- $pins ) > "$STATE/.pip-$name.log" 2>&1; then
+        --disable-pip-version-check --no-cache-dir --only-binary :all: --no-deps -- $pins \
+        && "$_v/bin/python" -m pip check --disable-pip-version-check ) > "$STATE/.pip-$name.log" 2>&1; then
     tail -n 3 "$STATE/.pip-$name.log" | tr -cd '\11\12\40-\176' | cut -c1-150 | sed 's/^/NOTE pip: /'
     rm -rf -- "${_v:?}" "$STATE/.pip-$name.log"
     die "the Python packages didn't install; nothing more was installed"
@@ -537,12 +539,18 @@ grant_writes() {
 revoke_writes() {
   name=$1; [ -f "$STATE/writes/$name" ] || return 0
   folder=$(sed -n 1p "$STATE/writes/$name"); _mode=$(sed -n 2p "$STATE/writes/$name")
-  if [ -d "$folder" ] && [ ! -L "$folder" ]; then
-    if [ "$_mode" = acl ]; then setfacl -R -P -x "u:$JOBS" -x "d:u:$JOBS" -- "$folder" 2>/dev/null || true
-    else chgrp root -- "$folder" && chmod 755 -- "$folder" || true; fi
-  fi
   rm -f -- "$STATE/writes/$name"
-  ok "$JOBS can no longer write in $folder (the files stay)"
+  # Review G r1 B1: another step that writes the same folder keeps it.
+  for _o in "$STATE"/writes/*; do
+    [ -f "$_o" ] && [ "$(sed -n 1p "$_o")" = "$folder" ] && { ok "$folder stays writable: step $(basename "$_o") writes there too"; return 0; }
+  done
+  if [ -d "$folder" ] && [ ! -L "$folder" ]; then
+    # Review G r1 F7: what the jobs account made there becomes root's, so it can't change it any more.
+    find "$folder" -xdev -user "$JOBS" -exec chown -h root -- {} + 2>/dev/null || true
+    if [ "$_mode" = acl ]; then setfacl -R -P -x "u:$JOBS" -x "d:u:$JOBS" -- "$folder" 2>/dev/null || true
+    else find "$folder" -xdev -group "$JOBS" -exec chgrp -h root -- {} + 2>/dev/null; chmod 755 -- "$folder" || true; fi
+  fi
+  ok "$JOBS can no longer write in $folder (the files stay, now the administrator's)"
 }
 add_task() {
   name=$1; sum=$2; b64=$3; code=${4:-}; pins=${5:-}; writes=${6:-}

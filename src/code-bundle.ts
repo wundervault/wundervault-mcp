@@ -42,17 +42,18 @@ function header(name: string, size: number, dir: boolean, exec: boolean): Buffer
 }
 
 /** Pack folder `root`. Throws a plain sentence on anything the server would refuse. */
-export function packCode(root: string): { bundle: Buffer; info: CodeInfo } {
+export function packCode(root: string): { bundle: Buffer; info: CodeInfo; skipped: string[] } {
   if (!path.isAbsolute(root)) throw new Error('code: the folder must be an absolute path');
   const st = fs.lstatSync(root);
   if (!st.isDirectory()) throw new Error('code: that is not a folder');
   const parts: Buffer[] = [];
   const files: CodeFile[] = [];
   let raw = 0; let count = 0;
+  const skipped: string[] = [];
   const walk = (rel: string) => {
     const abs = rel ? path.join(root, rel) : root;
     for (const n of fs.readdirSync(abs).sort()) {
-      if (SKIP(n)) continue;
+      if (SKIP(n)) { skipped.push(rel ? `${rel}/${n}` : n); continue; }
       if (!NAME.test(n)) throw new Error(`code: ${path.posix.join(rel, n)} has a name the server won't take (letters, digits, . _ - only)`);
       const r = rel ? `${rel}/${n}` : n;
       const s = fs.lstatSync(path.join(abs, n));
@@ -73,7 +74,7 @@ export function packCode(root: string): { bundle: Buffer; info: CodeInfo } {
   // gzip header mtime is 0 by default in zlib; level fixed so the bytes are the same each time.
   const bundle = gzipSync(Buffer.concat(parts), { level: 9 });
   if (bundle.length > CODE_MAX) throw new Error('code: the packed folder is over 512 KB');
-  return { bundle, info: { sha256: createHash('sha256').update(bundle).digest('hex'), files } };
+  return { bundle, info: { sha256: createHash('sha256').update(bundle).digest('hex'), files }, skipped };
 }
 
 /**

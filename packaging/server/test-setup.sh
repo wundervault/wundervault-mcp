@@ -438,6 +438,7 @@ out=$(admin "sudo sh -s -- add-step task wtask $TH $TB writes /srv/jobdata/other
 expect "G8: the same step can't switch to another folder" '[[ $out == *"already writes to another folder"* ]]'
 out=$(admin "sudo sh -s -- remove-step task wtask" < "$B" 2>&1)
 expect "G8: taking the step out ends the writing, keeps the files" '[[ $out == *"can no longer write in /srv/jobdata/lse"* ]] && ! podman exec "$CT" runuser -u wv-jobs -- sh -c "echo d > /srv/jobdata/lse/g" 2>/dev/null && podman exec "$CT" test -f /srv/jobdata/lse/f'
+expect "G r1 F7: a file the jobs account made there can't be changed by it any more" '! podman exec "$CT" runuser -u wv-jobs -- sh -c "echo x >> /srv/jobdata/lse/f" 2>/dev/null && [[ $(podman exec "$CT" stat -c %U /srv/jobdata/lse/f) == root ]]'
 # G7: Python packages (wheels only, exact pins)
 podman exec "$CT" sh -c 'mv /usr/bin/python3 /root/py3-hidden 2>/dev/null; true'
 out=$(admin "sudo sh -s -- add-step task ptask $TH $TB python six==1.16.0" < "$B" 2>&1)
@@ -451,11 +452,17 @@ if [ "$CT" = wv-admin-test-ol9 ]; then podman exec "$CT" sh -c 'dnf -y -q instal
 else podman exec "$CT" sh -c 'apt-get update -qq >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-venv acl >/dev/null 2>&1'; fi
 out=$(admin "sudo sh -s -- add-step task ptask $TH $TB python six==1.16.0" < "$B" 2>&1)
 expect "G7: exact pins install as wheels; the jobs account can use them, not change them" '[[ $out == *"PASS Python packages for ptask installed: six==1.16.0"* ]] && podman exec "$CT" runuser -u wv-jobs -- /usr/local/lib/wundervault/venv/ptask/bin/python -c "import six" && ! podman exec "$CT" runuser -u wv-jobs -- touch /usr/local/lib/wundervault/venv/ptask/x 2>/dev/null'
+out=$(admin "sudo sh -s -- add-step task dtask $TH $TB python requests==2.32.3" < "$B" 2>&1)
+expect "G r1 B3: a package whose dependencies aren't all listed is refused, nothing installed" '[[ $out == *"didn'"'"'t install"* ]] && ! podman exec "$CT" test -e /usr/local/lib/wundervault/venv/dtask && ! podman exec "$CT" test -e /etc/wundervault/tasks/wv-jobs/dtask'
 out=$(admin "sudo sh -s -- add-step task ptask $TH $TB python six==1.15.0" < "$B" 2>&1)
 expect "G7: other packages under a name in use are refused" '[[ $out == *"different Python packages named ptask"* ]]'
 out=$(admin "sudo sh -s -- add-step task atask $TH $TB writes /srv/jobdata/acl" < "$B" 2>&1)
 expect "G8: with ACLs the jobs account writes there and new files stay writable to it" '[[ $out == *"PASS wv-jobs can write"* ]] && podman exec "$CT" sh -c "mkdir /srv/jobdata/acl/sub" && podman exec "$CT" runuser -u wv-jobs -- sh -c "echo x > /srv/jobdata/acl/sub/f"'
-out=$(admin "sudo sh -s -- remove-step task ptask" < "$B" 2>&1); admin "sudo sh -s -- remove-step task gtask" < "$B" >/dev/null 2>&1; admin "sudo sh -s -- remove-step task atask" < "$B" >/dev/null 2>&1
+out=$(admin "sudo sh -s -- add-step task btask $TH $TB writes /srv/jobdata/acl" < "$B" 2>&1)
+out=$(admin "sudo sh -s -- remove-step task atask" < "$B" 2>&1)
+expect "G r1 B1: a folder another step writes stays writable when one step is taken out" '[[ $out == *"stays writable: step btask"* ]] && podman exec "$CT" runuser -u wv-jobs -- sh -c "echo y > /srv/jobdata/acl/sub/g"'
+admin "sudo sh -s -- remove-step task btask" < "$B" >/dev/null 2>&1
+out=$(admin "sudo sh -s -- remove-step task ptask" < "$B" 2>&1); admin "sudo sh -s -- remove-step task gtask" < "$B" >/dev/null 2>&1
 expect "G: remove-step task takes out its code and Python packages too" '! podman exec "$CT" test -e /usr/local/lib/wundervault/venv/ptask && ! podman exec "$CT" test -e /usr/local/lib/wundervault/code/gtask && ! podman exec "$CT" test -e /usr/local/lib/wundervault/code/.gtask.sha256'
 # C6
 out=$(admin "sudo sh -s -- remove-step export bk" < "$B" 2>&1)
