@@ -27,7 +27,13 @@ export interface DeviceJobProposal {
   why: string;
 }
 
-const FIELDS = ['name', 'what', 'task', 'device', 'run_on', 'schedule', 'timeout_s', 'file', 'backup', 'why'];
+export const FIELDS = ['name', 'what', 'task', 'device', 'run_on', 'schedule', 'timeout_s', 'file', 'backup', 'why'];
+
+/** 2.13.2: the proposal's own fields out of a socket message (which also carries op and the agent's token).
+ *  One list for the tool, the check and the socket: 2.13.1 still dropped backup here, as 2.7.0 dropped file. */
+export function proposalFromMessage(m: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(FIELDS.filter((k) => Object.hasOwn(m, k)).map((k) => [k, m[k]]));
+}
 const REQUIRED = ['name', 'what', 'task', 'schedule', 'why'];
 const ENTRY_ID = /^[A-Za-z0-9_-]{8,64}$/;
 // Fingerprints are opaque identifiers from vault_jobs, not device names or addresses.
