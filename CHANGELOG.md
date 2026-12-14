@@ -4,6 +4,12 @@ Changes to `@wundervault/mcp-server`: the MCP server, the broker (`wundervault-a
 installers. The full history, with the website's changes beside it, is at
 <https://wundervault.com/changelog>.
 
+## [2.13.1] — 2026-12-13
+
+### Fixed
+- **Backup requests can say where the copies go.** 2.13.0 added `backup` to `vault_device_job_request`, but the
+  tool still refused it. It now takes every field it lists.
+
 ## [2.13.0] — 2026-12-13
 
 ### Added
