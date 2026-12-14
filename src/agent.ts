@@ -51,7 +51,7 @@ import {
   type Endpoint, type HelloSigner,
 } from './endpoint.js';
 import { loadOrCreateIdentity, logSignerFromIdentity, brokerPublicKeyObject } from './broker-key.js';
-import { startPolling, updateSpoolDir } from './broker-update.js';
+import { readUpdateStatus, startPolling, updateSpoolDir, writeUpdateRequest } from './broker-update.js';
 import { JobStore, runDue, type JobRoute } from './jobs.js';
 import { ComputerClient, computerRoute, deviceFacts, handleComputerOrders, jobsCaBinding, loadOrCreateJobsCa,
   startComputerLoop, validateStoredComputerJob } from './computer-jobs.js';
@@ -872,7 +872,10 @@ class AgentDaemon {
         try {
           await handleComputerOrders({ client: c.client, store: cjobs, fingerprint, open: c.open,
             now: () => new Date(), handled: handledOrders, log: (m) => console.error(`[wundervault-agent] ${m}`),
-            outputDir: c.route.outputDir, running: jobRunning, root: systemRoot() });
+            outputDir: c.route.outputDir, running: jobRunning, root: systemRoot(),
+            // 1.20 A2: Update now on the device's own route; the same spool and root updater as the agent route.
+            update: { version: VERSION, handOver: (order) => writeUpdateRequest(path.join(spool, 'request.json'), order),
+              status: () => readUpdateStatus(path.join(spool, 'status.json')) } });
         } catch { console.error('[wundervault-agent] Computer job orders could not be fetched this time'); }
       });
     }
