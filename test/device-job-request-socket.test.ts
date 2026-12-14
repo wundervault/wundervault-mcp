@@ -64,3 +64,27 @@ describe('1.20 F1: stand-in keys in a proposal', () => {
     expect(validateDeviceJobProposal({ ...RUN, standins: [{ ...one, value: 'secret' }] }).ok).toBe(false);
   });
 });
+
+describe('1.20 C5: a request may carry the step the job runs', () => {
+  const SRV = { ...BASE } as Record<string, unknown>;
+  const TASK = { ...BASE, what: 'run-task' } as Record<string, unknown>; delete TASK.file;
+  it('an export step on an export-file job on a server survives the socket and the check', () => {
+    const step = { kind: 'export', profile: 'site-wundervault' };
+    const p = proposalFromMessage({ op: 'device_job_request', ...SRV, what: 'export-file', step });
+    const r = validateDeviceJobProposal(p);
+    expect(r.ok && r.proposal.step).toEqual(step);
+  });
+  it('a task step on a run-task job', () => {
+    const step = { kind: 'task', script: '#!/bin/sh\necho hi\n' };
+    const r = validateDeviceJobProposal({ ...TASK, step });
+    expect(r.ok && r.proposal.step).toEqual(step);
+  });
+  it('refuses a step on this device, a mismatched kind, a bad folder, a long or shebang-less script', () => {
+    expect(validateDeviceJobProposal({ ...BASE, run_on: 'this device', step: { kind: 'export', profile: 'site-wundervault' } }).ok).toBe(false);
+    expect(validateDeviceJobProposal({ ...SRV, what: 'export-file', step: { kind: 'task', script: '#!/bin/sh\n' } }).ok).toBe(false);
+    expect(validateDeviceJobProposal({ ...SRV, what: 'export-file', step: { kind: 'export', profile: 'folder', folder: '/srv/../etc' } }).ok).toBe(false);
+    expect(validateDeviceJobProposal({ ...TASK, step: { kind: 'task', script: '#!/bin/sh\n' + 'x'.repeat(9000) } }).ok).toBe(false);
+    expect(validateDeviceJobProposal({ ...TASK, step: { kind: 'task', script: 'echo hi' } }).ok).toBe(false);
+    expect(validateDeviceJobProposal({ ...TASK, step: { kind: 'task', script: '#!/bin/sh\n', sha256: 'x' } }).ok).toBe(false);
+  });
+});

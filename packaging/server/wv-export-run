@@ -1,0 +1,39 @@
+#!/bin/sh
+# wv-export-run NAME: run by root (systemd wv-export@NAME.service) when the jobs account asks for a
+# backup (SPEC-1.20 C2). The jobs account never gets root: it can only drop a request in ask/ and
+# read the finished copy in out/. What root runs is fixed by the admin, in exports/NAME.
+# The request's only content is a token, read AS the jobs account (never as root), echoed back in
+# out/result so the task knows the copy is the one it asked for.
+set -u
+umask 027
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+name=${1:-}
+printf '%s' "$name" | grep -Eqx '[a-z0-9][a-z0-9_-]{0,47}' || { echo "wv-export-run: bad name" >&2; exit 64; }
+LIB=/usr/local/lib/wundervault
+D=/var/lib/wundervault-exports/$name
+prog=$LIB/exports/$name
+req=$D/ask/request
+[ -d "$D/ask" ] && [ -d "$D/out" ] && [ ! -L "$D/ask" ] && [ ! -L "$D/out" ] || { echo "wv-export-run: $name is not set up" >&2; exit 66; }
+[ -f "$prog" ] && [ ! -L "$prog" ] && [ "$(stat -c %u -- "$prog")" = 0 ] || { echo "wv-export-run: no producer for $name" >&2; exit 66; }
+token=
+if [ -e "$req" ] || [ -L "$req" ]; then
+  if command -v runuser >/dev/null 2>&1; then
+    token=$(runuser -u wv-jobs -- head -c 64 -- "$req" 2>/dev/null || true)
+  else
+    token=$(setpriv --reuid=wv-jobs --regid=wv-jobs --init-groups head -c 64 -- "$req" 2>/dev/null || true)
+  fi
+  rm -f -- "${req:?}"
+fi
+printf '%s' "$token" | grep -Eqx '[A-Za-z0-9]{16,64}' || token=none
+# Root writes only in out/, which the jobs account can read but never change.
+tmp=$(mktemp "$D/out/.backup.XXXXXX") || exit 73
+started=$(date +%s)
+if "$prog" > "$tmp" 2>/dev/null; then
+  chgrp wv-jobs -- "$tmp"; chmod 640 -- "$tmp"; mv -f -- "$tmp" "$D/out/backup"
+  r="ok $token $started $(date +%s)"
+else
+  code=$?; rm -f -- "${tmp:?}"; r="failed $token $started $code"
+fi
+w=$(mktemp "$D/out/.result.XXXXXX") || exit 73
+printf '%s\n' "$r" > "$w"; chgrp wv-jobs -- "$w"; chmod 640 -- "$w"; mv -f -- "$w" "$D/out/result"

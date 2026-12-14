@@ -59,7 +59,7 @@ import { sweepTestLeftovers } from './restore.js';
 import { BrokerSigner } from './broker-sign.js';
 import { openBrokerBlob } from './broker-key.js';
 import { allowedOrigins } from './enrol.js';
-import { SetupRecords, bundledScript, runSetup, runRemoveOrAccept, runJobsAccess, runListKeys, runChangeCheck, sealForOwner, resultAad, checkAad, fitLines, adminDestination } from './server-setup.js';
+import { SetupRecords, bundledScript, runSetup, runRemoveOrAccept, runJobsAccess, runStep, runListKeys, runChangeCheck, sealForOwner, resultAad, checkAad, fitLines, adminDestination } from './server-setup.js';
 import type { OrderClient } from './broker-update.js';
 import { load as loadNetworkShape } from './network-store.js';
 import { BrokerOps, type ActivitySink } from './broker-ops.js';
@@ -911,6 +911,8 @@ class AgentDaemon {
                 ? await runListKeys(route.ops, records.get(order.entry_id), order.destination)
                 : order.type === 'allow-jobs' || order.type === 'stop-jobs' || order.type === 'swap-jobs'
                   ? await runJobsAccess(route.ops, order, script)
+                  : order.type === 'add-step' || order.type === 'remove-step'
+                    ? await runStep(route.ops, order, script)
                   : await runRemoveOrAccept(route.ops, order, script);
           } catch (e) {
             outcome = { ok: false, lines: [`FAIL the helper app stopped: ${String((e as Error).message ?? e).split('\n')[0]!.slice(0, 160)}`] };

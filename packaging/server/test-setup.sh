@@ -345,6 +345,50 @@ out=$(admin "sudo sh -s -- allow-jobs ev2 '$JCA' $JFP2" < "$B" 2>&1)
 podman exec "$CT" userdel -r ev2 >/dev/null 2>&1
 out=$(admin "sudo sh -s -- stop-jobs ev2 $JFP2" < "$B" 2>&1)
 expect "r1 F4: stop-jobs still takes the line off wv-jobs when the everyday account is gone" '[[ $out != *FAIL* ]] && ! podman exec "$CT" grep -q "wundervault-jobs-ca:$JFP2" /home/wv-jobs/.ssh/authorized_keys && podman exec "$CT" grep -q "wundervault-jobs-ca:$JFP" /home/wv-jobs/.ssh/authorized_keys'
+# ── SPEC-1.20 C: add-step / remove-step (the step a job runs, installed from the vault) ────────────
+# No systemd in this container: the refusal is checked first, then a stand-in systemctl and a root loop
+# that does what the path unit does, so the request -> root -> copy -> task protocol runs for real.
+cert 900; jcert wv-job 30
+out=$(admin "sudo sh -s -- add-step export bk folder /srv/data" < "$B" 2>&1)
+expect "C2: without systemd, add-step export refuses and installs nothing" '[[ $out == *"doesn'"'"'t run systemd"* ]] && ! podman exec "$CT" test -e /etc/wundervault/tasks/wv-jobs/export-bk && ! podman exec "$CT" test -e /var/lib/wundervault-exports/bk'
+podman exec "$CT" sh -c 'mkdir -p /run/systemd/system /srv/data && printf "#!/bin/sh\nexit 0\n" > /usr/local/bin/systemctl && chmod 755 /usr/local/bin/systemctl && echo root-only > /srv/data/secret && chmod 600 /srv/data/secret && chmod 700 /srv/data'
+for bad in "export bk folder relative" "export bk folder /srv/../etc" "export bk folder /" "export bk folder /nope" "export bk other" "export Bad folder /srv/data" "export bk folder '/srv/data;id'" "export ../x folder /srv/data"; do
+  out=$(admin "sudo sh -s -- add-step $bad" < "$B" 2>&1)
+  expect "C2: add-step refuses '$bad'" '[[ $out == *FAIL* && $out != *PASS\ backup\ step* ]]'
+done
+out=$(admin "sudo sh -s -- add-step export site site-wundervault" < "$B" 2>&1)
+expect "C2: site-wundervault needs the site backup program" '[[ $out == *"has no Wundervault site backup"* ]]'
+out=$(admin "sudo sh -s -- add-step export bk folder /srv/data" < "$B" 2>&1)
+expect "C2: add-step export (folder) installs" '[[ $out == *"PASS backup step bk installed"* && $out != *FAIL* ]]'
+expect "C2: producer, runner, task root 755; ask/ root:wv-jobs 1770; out/ root:wv-jobs 750; units 644" '[[ $(podman exec "$CT" stat -c "%U:%G %a" /usr/local/lib/wundervault/exports/bk /usr/local/lib/wundervault/wv-export-run /etc/wundervault/tasks/wv-jobs/export-bk | sort -u) == "root:root 755" && $(podman exec "$CT" stat -c "%U:%G %a" /var/lib/wundervault-exports/bk/ask) == "root:wv-jobs 1770" && $(podman exec "$CT" stat -c "%U:%G %a" /var/lib/wundervault-exports/bk/out) == "root:wv-jobs 750" && $(podman exec "$CT" stat -c %a /etc/systemd/system/wv-export@.path /etc/systemd/system/wv-export@.service | sort -u) == 644 ]]'
+expect "C2: the jobs account still has no sudo at all" '! podman exec "$CT" sudo -n -l -U wv-jobs 2>/dev/null | grep -qi "may run"'
+expect "C2: the jobs account cannot change the copy folder or the producer" '! podman exec -u wv-jobs "$CT" sh -c "touch /var/lib/wundervault-exports/bk/out/x" 2>/dev/null && ! podman exec -u wv-jobs "$CT" sh -c "echo id >> /usr/local/lib/wundervault/exports/bk" 2>/dev/null'
+# What the .path unit does: when a request appears, root runs wv-export-run.
+podman exec -d "$CT" sh -c 'while :; do [ -e /var/lib/wundervault-exports/bk/ask/request ] && /usr/local/lib/wundervault/wv-export-run bk; sleep 1; done'
+out=$(jobw "export-file bk 60" 2>/dev/null | tar -xzOf - ./secret 2>/dev/null)
+expect "C2: export-file through the step brings back a root-only file, made by root on request" '[[ $out == root-only ]]'
+expect "...and the request is gone, the copy readable by wv-jobs only (640)" '! podman exec "$CT" test -e /var/lib/wundervault-exports/bk/ask/request && [[ $(podman exec "$CT" stat -c "%U:%G %a" /var/lib/wundervault-exports/bk/out/backup) == "root:wv-jobs 640" ]]'
+podman exec "$CT" sh -c 'printf "#!/bin/sh\nexit 3\n" > /usr/local/lib/wundervault/exports/bk'
+out=$(jobw "export-file bk 60" 2>&1); rc=$?
+expect "C2: a failed backup is a failed job (exit 70), never the old copy" '[[ $rc == 70 && $out == *"backup failed on the server (code 3)"* && $out != *root-only* ]]'
+podman exec "$CT" sh -c 'pkill -f "wundervault-exports/bk/ask/request" || true'
+# C3: task steps
+TS=$(printf '#!/bin/sh\necho step-ran-as-$(id -un)\n'); TB=$(printf '%s\n' "$TS" | base64 -w0); TH=$(printf '%s\n' "$TS" | sha256sum | cut -d' ' -f1)
+out=$(admin "sudo sh -s -- add-step task lse-flow 0000000000000000000000000000000000000000000000000000000000000000 $TB" < "$B" 2>&1)
+expect "C3: a script that isn't the approved one (fingerprint differs) is refused" '[[ $out == *"isn'"'"'t the one you approved"* ]] && ! podman exec "$CT" test -e /etc/wundervault/tasks/wv-jobs/lse-flow'
+NB=$(printf 'echo no-shebang\n' | base64 -w0); NH=$(printf 'echo no-shebang\n' | sha256sum | cut -d' ' -f1)
+out=$(admin "sudo sh -s -- add-step task lse-flow $NH $NB" < "$B" 2>&1); expect "C3: a script without #! is refused" '[[ $out == *"must start with #!"* ]]'
+out=$(admin "sudo sh -s -- add-step task lse-flow $TH $TB" < "$B" 2>&1)
+expect "C3: add-step task installs the approved script, root 755" '[[ $out == *"PASS task step lse-flow installed"* && $(podman exec "$CT" stat -c "%U %a" /etc/wundervault/tasks/wv-jobs/lse-flow) == "root 755" ]]'
+expect "C3: it runs as wv-jobs through the dispatcher" '[[ $(jobw "run-task lse-flow 60" 2>/dev/null) == step-ran-as-wv-jobs ]]'
+out=$(admin "sudo sh -s -- allow-jobs wv-agent '$JCA' $JFP" < "$B" 2>&1)
+expect "C: allow-jobs still passes after steps are added (the jobs account has no sudo)" '[[ $out != *FAIL* ]]'
+# C6
+out=$(admin "sudo sh -s -- remove-step bk" < "$B" 2>&1); admin "sudo sh -s -- remove-step lse-flow" < "$B" >/dev/null 2>&1
+expect "C6: remove-step takes out the task, producer and spool, and nothing else" '[[ $out == *"PASS step bk removed"* ]] && ! podman exec "$CT" test -e /etc/wundervault/tasks/wv-jobs/export-bk && ! podman exec "$CT" test -e /usr/local/lib/wundervault/exports/bk && ! podman exec "$CT" test -e /var/lib/wundervault-exports/bk && ! podman exec "$CT" test -e /etc/wundervault/tasks/wv-jobs/lse-flow && podman exec "$CT" test -e /etc/wundervault/tasks/wv-jobs/whoami'
+out=$(admin "sudo sh -s -- remove-step '../whoami'" < "$B" 2>&1); expect "C6: remove-step refuses a path" '[[ $out == "FAIL arguments" ]] && podman exec "$CT" test -e /etc/wundervault/tasks/wv-jobs/whoami'
+podman exec "$CT" sh -c 'rm -f /usr/local/bin/systemctl; rmdir /run/systemd/system 2>/dev/null || true'
+
 # ── SPEC-replace-a-computer: swap-jobs moves one computer's jobs line to another ─────────────
 ssh-keygen -q -t ed25519 -N '' -C jobsca3 -f "$W/jobsca3"; JCA3=$(cut -d' ' -f1,2 "$W/jobsca3.pub"); JFP3=NEWC-EFGH-JKMN-PQRS
 jcert3() { ssh-keygen -q -s "$W/jobsca3" -I "wv-job test" -n wv-job -V "-1m:+5m" -O clear "$W/run.pub"; }

@@ -11,6 +11,8 @@ import { canonicalDestination, sealForOwner } from './server-setup.js';
 import type { JobDefinition } from './jobs.js';
 import { BACKUP_PROFILES, DELIVER } from './backup.js';
 import { MAX_STANDINS, PROFILES } from './standin.js';
+import { validStep } from './server-setup.js';
+import crypto from 'node:crypto';
 
 export type DeviceJobRunOn = 'this device' | { entry_id: string; destination: string } | { device: string };
 
@@ -27,10 +29,12 @@ export interface DeviceJobProposal {
   backup?: { profile: (typeof BACKUP_PROFILES)[number]; deliver_to?: string };
   /** 1.20 F1: vault keys a task on its own device uses through stand-ins; the owner's approval seals them. */
   standins?: { profile: string; entry_id: string }[];
+  /** 1.20 C5: the step the job runs, installed on the server by the owner's same approval. */
+  step?: ProposalStep;
   why: string;
 }
 
-export const FIELDS = ['name', 'what', 'task', 'device', 'run_on', 'schedule', 'timeout_s', 'file', 'backup', 'standins', 'why'];
+export const FIELDS = ['name', 'what', 'task', 'device', 'run_on', 'schedule', 'timeout_s', 'file', 'backup', 'standins', 'step', 'why'];
 
 /** 2.13.2: the proposal's own fields out of a socket message (which also carries op and the agent's token).
  *  One list for the tool, the check and the socket: 2.13.1 still dropped backup here, as 2.7.0 dropped file. */
@@ -52,6 +56,11 @@ const DEFAULT_KEEP = 7;
 const fingerprintSchema = { type: 'string', pattern: FINGERPRINT.source, minLength: 1, maxLength: 256 } as const;
 
 /** The listed tool and its validator share defaults and the order's existing limits. */
+export type ProposalStep =
+  | { kind: 'export'; profile: 'site-wundervault' }
+  | { kind: 'export'; profile: 'folder'; folder: string }
+  | { kind: 'task'; script: string };
+
 export const DEVICE_JOB_PROPOSAL_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -103,6 +112,17 @@ export const DEVICE_JOB_PROPOSAL_SCHEMA = {
         deliver_to: { type: 'string', maxLength: 1024, description: 'Absolute folder path on the device, e.g. /tank/backups/site.' },
       },
       required: ['profile'],
+    },
+    step: {
+      description: 'Optional, run_on a server only: what the vault installs there (with the owner\'s same approval) for this job to run. '
+        + 'export-file: {kind:"export", profile:"site-wundervault"} (this site\'s backup) or {kind:"export", profile:"folder", folder:"/abs/path"} (a tar of that folder, made by root on request). '
+        + 'run-task: {kind:"task", script:"#!/bin/sh ..."} (at most 8 KB; shown to the owner in full; runs as the jobs account, never root).',
+      oneOf: [
+        { type: 'object', additionalProperties: false, properties: { kind: { type: 'string', enum: ['export'] }, profile: { type: 'string', enum: ['site-wundervault'] } }, required: ['kind', 'profile'] },
+        { type: 'object', additionalProperties: false, properties: { kind: { type: 'string', enum: ['export'] }, profile: { type: 'string', enum: ['folder'] },
+          folder: { type: 'string', pattern: '^/[A-Za-z0-9._/-]{1,255}$' } }, required: ['kind', 'profile', 'folder'] },
+        { type: 'object', additionalProperties: false, properties: { kind: { type: 'string', enum: ['task'] }, script: { type: 'string', minLength: 3, maxLength: 8192 } }, required: ['kind', 'script'] },
+      ],
     },
     standins: {
       type: 'array', minItems: 1, maxItems: MAX_STANDINS,
@@ -235,6 +255,21 @@ export function validateDeviceJobProposal(
     }
     standins = out;
   }
+  let step: ProposalStep | undefined;
+  if (Object.hasOwn(o, 'step')) {
+    const v = o.step;
+    if (!record(target) || !Object.hasOwn(target, 'entry_id')) return { ok: false, reason: 'step is only for a job on a server (run_on {entry_id, destination})' };
+    const name = o.task as string;
+    const want = record(v) ? (v.kind === 'task' ? 'kind,script' : v.profile === 'folder' ? 'folder,kind,profile' : 'kind,profile') : '';
+    const checked = record(v) && Object.keys(v).sort().join(',') === want && validStep({ ...v, name, ...(v.kind === 'task' && typeof v.script === 'string'
+      ? { sha256: crypto.createHash('sha256').update(v.script, 'utf8').digest('hex') } : {}) });
+    if (!checked) return { ok: false, reason: 'step must be {kind:"export", profile:"site-wundervault"}, {kind:"export", profile:"folder", folder:"/abs/path"} or {kind:"task", script:"#!..."} (8 KB at most)' };
+    if ((checked.kind === 'export') !== (o.what === 'export-file') || (checked.kind === 'task') !== (o.what === 'run-task')) {
+      return { ok: false, reason: 'an export step goes with export-file, a task step with run-task' };
+    }
+    step = checked.kind === 'task' ? { kind: 'task', script: checked.script }
+      : checked.profile === 'folder' ? { kind: 'export', profile: 'folder', folder: checked.folder } : { kind: 'export', profile: 'site-wundervault' };
+  }
   let file: DeviceJobProposal['file'];
   if (hasFile) {
     const raw = record(o.file) && !Object.hasOwn(o.file, 'keep') ? { ...o.file, keep: DEFAULT_KEEP } : o.file;
@@ -250,7 +285,7 @@ export function validateDeviceJobProposal(
     proposal: {
       name: o.name, what: o.what as DeviceJobProposal['what'], task: o.task,
       device: device as string, run_on: runOn, schedule: schedule.schedule,
-      timeout_s: timeout, ...(file ? { file } : {}), ...(backup ? { backup } : {}), ...(standins ? { standins } : {}), why: o.why,
+      timeout_s: timeout, ...(file ? { file } : {}), ...(backup ? { backup } : {}), ...(standins ? { standins } : {}), ...(step ? { step } : {}), why: o.why,
     },
   };
 }
@@ -279,6 +314,7 @@ export function sealDeviceProposal(
     ...(proposal.file ? { file: proposal.file } : {}),
     ...(proposal.backup ? { backup: proposal.backup } : {}),
     ...(proposal.standins ? { standins: proposal.standins } : {}),
+    ...(proposal.step ? { step: proposal.step } : {}),
     why: proposal.why,
   });
 }

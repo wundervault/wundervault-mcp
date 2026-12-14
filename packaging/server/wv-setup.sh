@@ -37,6 +37,17 @@
 #       this device's own jobs key, then /etc/wundervault/jobs-here records the account and the SSH port.
 #   jobs-here-off EVERYDAY_USER DEVICE_FP
 #       stop-jobs for this device on that account and /etc/wundervault/jobs-here removed. The account stays.
+#   add-step export NAME PROFILE [FOLDER]
+#       SPEC-1.20 C2: a backup the jobs account can ASK for but never runs as root: the producer
+#       exports/NAME (PROFILE site-wundervault = this server's wv-backup; folder = a tar of FOLDER), the
+#       systemd pair wv-export@NAME (.path watches the request, .service runs wv-export-run as root), the
+#       spool /var/lib/wundervault-exports/NAME (ask/ the jobs account may write, out/ it may only read)
+#       and the task export-NAME. Needs systemd and allowed jobs; nothing is installed otherwise.
+#   add-step task NAME SHA256 SCRIPT_BASE64
+#       SPEC-1.20 C3: the owner-approved script as the task NAME (root 755); runs as wv-jobs, no sudo.
+#       Its SHA-256 must match; at most 32 KB; it must start with #!.
+#   remove-step NAME
+#       C6: takes out what add-step made for NAME (task, backup task, producer, spool). Nothing else.
 set -eu
 umask 077
 LIB=/usr/local/lib/wundervault
@@ -315,6 +326,108 @@ jobs_account() {
   sshd_admits "$JOBS" || die "the SSH server's AllowUsers/AllowGroups/DenyUsers/DenyGroups keep $JOBS out; add it there, then run this again"
 }
 
+EXPORTS=/var/lib/wundervault-exports
+step_name_ok() { printf '%s' "$1" | grep -Eqx '[a-z0-9][a-z0-9_-]{0,47}'; }
+# Jobs allowed first: the jobs account and its tasks folder exist and are root's alone (SPEC-1.20 C).
+steps_ready() {
+  getent passwd "$JOBS" >/dev/null || die "jobs aren't allowed on this server yet; allow them first"
+  [ -d "$TASKS" ] && [ ! -L "$TASKS" ] && safe_ancestors "$TASKS" || die "$TASKS is missing or not root's alone; allow jobs first"
+  [ -x "$LIB/wv-job" ] || die "the job dispatcher isn't installed; allow jobs first"
+}
+# Copy file $2 to $1 as root with mode $3, atomically; never through a link.
+put_root() {
+  [ -L "$1" ] && die "$1 is a link; refusing"
+  _t=$(mktemp "$(dirname "$1")/.wvstep.XXXXXX") || die "could not write $1"
+  cat "$2" > "$_t"; chown root:root "$_t"; chmod "$3" "$_t"; mv -f "$_t" "$1"
+}
+add_export() {
+  name=$1; profile=$2; folder=${3:-}
+  command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ] || die "this server doesn't run systemd, which backups ask through; nothing was installed"
+  command -v runuser >/dev/null 2>&1 || command -v setpriv >/dev/null 2>&1 || die "this server has neither runuser nor setpriv; nothing was installed"
+  install -d -o root -g root -m 700 "$STATE"
+  w=$(mktemp "$STATE/.prod.XXXXXX")
+  case $profile in
+    site-wundervault)
+      [ -z "$folder" ] || { rm -f -- "${w:?}"; die "arguments"; }
+      [ -f "$LIB/wv-backup" ] && [ ! -L "$LIB/wv-backup" ] && [ "$(stat -c %u -- "$LIB/wv-backup")" = 0 ] \
+        || { rm -f -- "${w:?}"; die "this server has no Wundervault site backup ($LIB/wv-backup); nothing was installed"; }
+      printf '#!/bin/sh\n# Wundervault site backup (add-step export %s site-wundervault)\nexec %s\n' "$name" "$LIB/wv-backup" > "$w";;
+    folder)
+      # Absolute, plain characters, no "..", an existing folder that isn't a link, not / itself: tarred as root.
+      if ! printf '%s' "$folder" | grep -Eqx '/[A-Za-z0-9._/-]{1,255}' || printf '%s' "$folder" | grep -Eq '(^|/)\.\.(/|$)' \
+          || [ ! -d "$folder" ] || [ -L "$folder" ] || [ "$folder" = / ]; then
+        rm -f -- "${w:?}"; die "the folder must be an existing absolute folder path (not / itself)"
+      fi
+      printf "#!/bin/sh\n# Wundervault folder backup (add-step export %s folder)\nexec tar -C '%s' -czf - .\n" "$name" "$folder" > "$w";;
+    *) rm -f -- "${w:?}"; die "unknown backup kind";;
+  esac
+  for _p in "$LIB/exports" "$EXPORTS" "$EXPORTS/$name" "$EXPORTS/$name/ask" "$EXPORTS/$name/out"; do
+    [ -L "$_p" ] && { rm -f -- "${w:?}"; die "$_p is a link; refusing"; }
+  done
+  install -d -o root -g root -m 755 "$LIB/exports"
+  put_root "$LIB/exports/$name" "$w" 755
+  cat > "$w" <<'WVEXPORTRUN'
+@@WV_EXPORT_RUN@@
+WVEXPORTRUN
+  put_root "$LIB/wv-export-run" "$w" 755
+  install -d -o root -g root -m 755 "$EXPORTS" "$EXPORTS/$name"
+  # ask/: the jobs account drops a request (sticky). out/: root writes, the jobs account only reads.
+  install -d -o root -g "$JOBS" -m 1770 "$EXPORTS/$name/ask"
+  install -d -o root -g "$JOBS" -m 750 "$EXPORTS/$name/out"
+  printf '[Unit]\nDescription=Wundervault backup request %%i\n\n[Path]\nPathExists=%s/%%i/ask/request\nUnit=wv-export@%%i.service\n\n[Install]\nWantedBy=multi-user.target\n' "$EXPORTS" > "$w"
+  put_root /etc/systemd/system/wv-export@.path "$w" 644
+  printf '[Unit]\nDescription=Wundervault backup %%i (asked for by the jobs account)\n\n[Service]\nType=oneshot\nExecStart=%s/wv-export-run %%i\n' "$LIB" > "$w"
+  put_root /etc/systemd/system/wv-export@.service "$w" 644
+  cat > "$w" <<WVEXPORTTASK
+#!/bin/sh
+# Wundervault backup step $name (add-step export): asks root for the copy, waits, streams it.
+# The job's own time limit ends the wait.
+set -u
+D=$EXPORTS/$name
+token=\$(tr -dc A-Za-z0-9 < /dev/urandom | head -c 32)
+printf '%s' "\$token" > "\$D/ask/request" || { echo "could not ask for the backup" >&2; exit 73; }
+while :; do
+  if [ -r "\$D/out/result" ]; then
+    set -- \$(cat "\$D/out/result")
+    if [ "\${2:-}" = "\$token" ]; then
+      [ "\$1" = ok ] || { echo "the backup failed on the server (code \${4:-?})" >&2; exit 70; }
+      exec cat "\$D/out/backup"
+    fi
+  fi
+  sleep 2
+done
+WVEXPORTTASK
+  put_root "$TASKS/export-$name" "$w" 755
+  rm -f -- "${w:?}"
+  systemctl daemon-reload
+  systemctl enable --now "wv-export@$name.path" >/dev/null 2>&1 || die "could not start wv-export@$name.path"
+  ok "backup step $name installed: the jobs account can ask for it, never run it as root"
+}
+add_task() {
+  name=$1; sum=$2; b64=$3
+  printf '%s' "$sum" | grep -Eqx '[0-9a-f]{64}' || die "arguments"
+  [ "${#b64}" -le 44000 ] || die "the script is over 32 KB"
+  install -d -o root -g root -m 700 "$STATE"
+  w=$(mktemp "$STATE/.task.XXXXXX")
+  printf '%s' "$b64" | base64 -d > "$w" 2>/dev/null || { rm -f -- "${w:?}"; die "the script didn't decode"; }
+  [ "$(sha256sum "$w" | cut -d' ' -f1)" = "$sum" ] || { rm -f -- "${w:?}"; die "the script isn't the one you approved (its fingerprint differs)"; }
+  [ "$(wc -c < "$w")" -le 32768 ] || { rm -f -- "${w:?}"; die "the script is over 32 KB"; }
+  [ "$(head -c 2 "$w")" = '#!' ] || { rm -f -- "${w:?}"; die "the script must start with #!"; }
+  put_root "$TASKS/$name" "$w" 755
+  rm -f -- "${w:?}"
+  ok "task step $name installed ($(printf '%s' "$sum" | cut -c1-12)); it runs as $JOBS, with no admin rights"
+}
+remove_step() {
+  name=$1
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    systemctl disable --now "wv-export@$name.path" >/dev/null 2>&1 || true
+  fi
+  rm -f -- "${TASKS:?}/${name:?}" "${TASKS:?}/export-${name:?}" "${LIB:?}/exports/${name:?}"
+  if [ -L "${EXPORTS:?}/${name:?}" ]; then rm -f -- "${EXPORTS:?}/${name:?}"
+  elif [ -d "${EXPORTS:?}/${name:?}" ]; then rm -r -f -- "${EXPORTS:?}/${name:?}"; fi
+  ok "step $name removed"
+}
+
 # The allow-jobs work, shared by allow-jobs (admin window) and jobs-here (the device itself).
 allow_jobs() {
   everyday=$1; ca=$2; fp=$3
@@ -566,5 +679,22 @@ stop-jobs)
   if [ "$gone" -gt 0 ]; then ok "jobs from computer $fp stopped on $everyday"; else ok "jobs from computer $fp were not allowed on $everyday"; fi
   report_then_baseline
   ;;
-*) die "unknown step (prepare | finalize | status | remove-key | accept | allow-jobs | swap-jobs | stop-jobs | jobs-here | jobs-here-off)";;
+add-step)
+  kind=${1:-}; name=${2:-}
+  step_name_ok "$name" || die "arguments"
+  steps_ready
+  case $kind in
+    export) [ $# -ge 3 ] && [ $# -le 4 ] || die "arguments"; add_export "$name" "$3" "${4:-}";;
+    task) [ $# -eq 4 ] || die "arguments"; add_task "$name" "$3" "$4";;
+    *) die "arguments";;
+  esac
+  report_then_baseline
+  ;;
+remove-step)
+  name=${1:-}
+  step_name_ok "$name" || die "arguments"
+  remove_step "$name"
+  report_then_baseline
+  ;;
+*) die "unknown step (prepare | finalize | status | remove-key | accept | allow-jobs | swap-jobs | stop-jobs | jobs-here | jobs-here-off | add-step | remove-step)";;
 esac

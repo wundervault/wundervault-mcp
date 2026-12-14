@@ -10,13 +10,13 @@
  * Results go back SEALED with the same agent vault key, so PASS/FAIL lines, account names and
  * key comments never reach our server in the clear; the plain detail is only a count.
  */
-import { createCipheriv, randomBytes } from 'node:crypto';
+import { createCipheriv, createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { normalizeSshTarget } from './ssh-pin.js';
 
-export const SERVER_ORDER_TYPES = ['setup', 'remove-key', 'accept', 'list-keys', 'allow-jobs', 'stop-jobs', 'swap-jobs'] as const;
+export const SERVER_ORDER_TYPES = ['setup', 'remove-key', 'accept', 'list-keys', 'allow-jobs', 'stop-jobs', 'swap-jobs', 'add-step', 'remove-step'] as const;
 export type ServerOrderType = typeof SERVER_ORDER_TYPES[number];
 
 interface Base { order_id: string; entry_id: string; destination: string }
@@ -30,7 +30,42 @@ export type ServerOrder =
   | Base & { type: 'allow-jobs'; everyday_user: string; jobs_ca: string; computer: string }
   | Base & { type: 'stop-jobs'; everyday_user: string; computer: string }
   // SPEC-replace-a-computer: `computer`'s line goes in and `replaces`' line comes off, in one run.
-  | Base & { type: 'swap-jobs'; everyday_user: string; jobs_ca: string; computer: string; replaces: string };
+  | Base & { type: 'swap-jobs'; everyday_user: string; jobs_ca: string; computer: string; replaces: string }
+  // SPEC-1.20 C: the step a job runs, installed (or taken out) by the owner's approval, never by hand.
+  // export: a backup root makes on the jobs account's request (profile site-wundervault, or folder + path).
+  // task: the owner-approved script; its SHA-256 is signed into the order and checked again on the server.
+  | Base & { type: 'add-step'; step: AddStep }
+  | Base & { type: 'remove-step'; name: string };
+
+export type AddStep =
+  | { kind: 'export'; name: string; profile: 'site-wundervault' }
+  | { kind: 'export'; name: string; profile: 'folder'; folder: string }
+  | { kind: 'task'; name: string; sha256: string; script: string };
+const STEP_NAME = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+const STEP_FOLDER = /^\/[A-Za-z0-9._/-]{1,255}$/;
+// The sealed order is capped at 16 KB of base64; 8 KB of script leaves room for escaping and the rest.
+export const STEP_SCRIPT_MAX = 8 * 1024;
+
+/** A step as the order carries it, checked exactly; the same rules wv-setup.sh applies again. */
+export function validStep(v: unknown): AddStep | null {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const o = v as Record<string, unknown>;
+  const keys = Object.keys(o).sort().join(',');
+  if (typeof o.name !== 'string' || !STEP_NAME.test(o.name)) return null;
+  if (o.kind === 'export' && o.profile === 'site-wundervault' && keys === 'kind,name,profile') {
+    return { kind: 'export', name: o.name, profile: 'site-wundervault' };
+  }
+  if (o.kind === 'export' && o.profile === 'folder' && keys === 'folder,kind,name,profile' && typeof o.folder === 'string' &&
+      STEP_FOLDER.test(o.folder) && !/(^|\/)\.\.(\/|$)/.test(o.folder) && o.folder !== '/') {
+    return { kind: 'export', name: o.name, profile: 'folder', folder: o.folder };
+  }
+  if (o.kind === 'task' && keys === 'kind,name,script,sha256' && typeof o.script === 'string' && typeof o.sha256 === 'string' &&
+      /^[0-9a-f]{64}$/.test(o.sha256) && o.script.startsWith('#!') && Buffer.byteLength(o.script, 'utf8') <= STEP_SCRIPT_MAX &&
+      createHash('sha256').update(o.script, 'utf8').digest('hex') === o.sha256) {
+    return { kind: 'task', name: o.name, sha256: o.sha256, script: o.script };
+  }
+  return null;
+}
 
 const ID = /^[A-Za-z0-9_-]{8,64}$/;
 const USER = /^[a-z_][a-z0-9_-]{0,31}$/;
@@ -47,6 +82,8 @@ const FIELDS: Record<ServerOrderType, string[]> = {
   'allow-jobs': ['everyday_user', 'jobs_ca', 'computer'],
   'stop-jobs': ['everyday_user', 'computer'],
   'swap-jobs': ['everyday_user', 'jobs_ca', 'computer', 'replaces'],
+  'add-step': ['step'],
+  'remove-step': ['name'],
 };
 
 function isoMs(v: unknown): number {
@@ -114,6 +151,15 @@ export function validateServerOrder(
     if (type === 'stop-jobs') return { ok: true, order: { ...base, type, everyday_user: o.everyday_user, computer: o.computer } };
     if (typeof o.jobs_ca !== 'string' || !PUB.test(o.jobs_ca)) return { ok: false, reason: 'malformed' };
     return { ok: true, order: { ...base, type, everyday_user: o.everyday_user, jobs_ca: o.jobs_ca, computer: o.computer } };
+  }
+  if (type === 'add-step') {
+    const step = validStep(o.step);
+    if (!step) return { ok: false, reason: 'malformed' };
+    return { ok: true, order: { ...base, type, step } };
+  }
+  if (type === 'remove-step') {
+    if (typeof o.name !== 'string' || !STEP_NAME.test(o.name)) return { ok: false, reason: 'malformed' };
+    return { ok: true, order: { ...base, type, name: o.name } };
   }
   if (type === 'remove-key') {
     if (typeof o.user !== 'string' || !USER.test(o.user) || typeof o.fp !== 'string' || !FP.test(o.fp)) {
@@ -300,6 +346,24 @@ export async function runJobsAccess(ops: ServerRunner, o: Extract<ServerOrder, {
         : `Stop jobs from computer ${o.computer}`,
     argv: () => [...sudo, 'sh', '-s', '--', ...argv], input: script });
   if ('error' in r || r.exitCode !== 0) return { ok: false, lines: [...('error' in r ? [] : verdictLines(r.stdout)), failOf(r, o.type)] };
+  return { ok: true, lines: verdictLines(r.stdout) };
+}
+
+/** SPEC-1.20 C: add or take out a job's step (root, inside admin access). */
+export async function runStep(ops: ServerRunner, o: Extract<ServerOrder, { type: 'add-step' | 'remove-step' }>, script: string):
+  Promise<{ ok: boolean; lines: string[] }> {
+  const admin = canonicalDestination(o.destination)!.user;
+  const sudo = admin === 'root' ? [] : ['sudo', '-n'];
+  let argv: string[];
+  if (o.type === 'remove-step') argv = ['remove-step', o.name];
+  else if (o.step.kind === 'task') argv = ['add-step', 'task', o.step.name, o.step.sha256, Buffer.from(o.step.script, 'utf8').toString('base64')];
+  else if (o.step.profile === 'folder') argv = ['add-step', 'export', o.step.name, 'folder', o.step.folder];
+  else argv = ['add-step', 'export', o.step.name, 'site-wundervault'];
+  const r = await ops.serverRun({ entryId: o.entry_id, destination: o.destination,
+    purpose: o.type === 'remove-step' ? `Take out the job step ${o.name}` : `Add the job step ${o.step.name}`,
+    argv: () => [...sudo, 'sh', '-s', '--', ...argv], input: script });
+  const label = o.type;
+  if ('error' in r || r.exitCode !== 0) return { ok: false, lines: [...('error' in r ? [] : verdictLines(r.stdout)), failOf(r, label)] };
   return { ok: true, lines: verdictLines(r.stdout) };
 }
 
