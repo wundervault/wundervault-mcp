@@ -364,7 +364,7 @@ expect "C2: producer, runner, task root 755; ask/ root:wv-jobs 1770; out/ root:w
 expect "C2: the jobs account still has no sudo at all" '! podman exec "$CT" sudo -n -l -U wv-jobs 2>/dev/null | grep -qi "may run"'
 expect "C2: the jobs account cannot change the copy folder or the producer" '! podman exec -u wv-jobs "$CT" sh -c "touch /var/lib/wundervault-exports/bk/out/x" 2>/dev/null && ! podman exec -u wv-jobs "$CT" sh -c "echo id >> /usr/local/lib/wundervault/exports/bk" 2>/dev/null'
 # What the .path unit does: when a request appears, root runs wv-export-run.
-podman exec -d "$CT" sh -c 'while :; do [ -e /var/lib/wundervault-exports/bk/ask/request ] && /usr/local/lib/wundervault/wv-export-run bk; sleep 1; done'
+podman exec -d "$CT" sh -c 'while :; do { [ -e /var/lib/wundervault-exports/bk/ask/request ] || [ -e /var/lib/wundervault-exports/bk/ask/done ]; } && /usr/local/lib/wundervault/wv-export-run bk; sleep 1; done'
 out=$(jobw "export-file bk 60" 2>/dev/null | tar -xzOf - ./secret 2>/dev/null)
 expect "C2: export-file through the step brings back a root-only file, made by root on request" '[[ $out == root-only ]]'
 sleep 3
@@ -384,6 +384,8 @@ out=$(admin "sudo sh -s -- add-step task lse-flow 000000000000000000000000000000
 expect "C3: a script that isn't the approved one (fingerprint differs) is refused" '[[ $out == *"isn'"'"'t the one you approved"* ]] && ! podman exec "$CT" test -e /etc/wundervault/tasks/wv-jobs/lse-flow'
 NB=$(printf 'echo no-shebang\n' | base64 -w0); NH=$(printf 'echo no-shebang\n' | sha256sum | cut -d' ' -f1)
 out=$(admin "sudo sh -s -- add-step task lse-flow $NH $NB" < "$B" 2>&1); expect "C3: a script without #! is refused" '[[ $out == *"must start with #!"* ]]'
+out=$(admin "sudo sh -s -- add-step task export-bk $TH $TB" < "$B" 2>&1); expect "r2 F4: a task can't take a backup's task name" '[[ $out == *"can'"'"'t start with export-"* ]]'
+out=$(admin "sudo sh -s -- remove-step task export-bk" < "$B" 2>&1); expect "r2 F4: remove-step task export-NAME is refused" '[[ $out == "FAIL arguments" ]]'
 out=$(admin "sudo sh -s -- add-step task lse-flow $TH $TB" < "$B" 2>&1)
 expect "C3: add-step task installs the approved script, root 755" '[[ $out == *"PASS task step lse-flow installed"* && $(podman exec "$CT" stat -c "%U %a" /etc/wundervault/tasks/wv-jobs/lse-flow) == "root 755" ]]'
 expect "C3: it runs as wv-jobs through the dispatcher" '[[ $(jobw "run-task lse-flow 60" 2>/dev/null) == step-ran-as-wv-jobs ]]'

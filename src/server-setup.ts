@@ -45,6 +45,8 @@ const STEP_NAME = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const STEP_FOLDER = /^\/[A-Za-z0-9._/-]{1,255}$/;
 // The sealed order is capped at 16 KB of base64; 8 KB of script leaves room for escaping and the rest.
 export const STEP_SCRIPT_MAX = 8 * 1024;
+// Review 1.20 r2 F1: escaping can double a script in the order's JSON; this keeps the sealed order under 16 KB.
+export const STEP_SCRIPT_JSON_MAX = 11_000;
 
 /** A step as the order carries it, checked exactly; the same rules wv-setup.sh applies again. */
 export function validStep(v: unknown): AddStep | null {
@@ -60,6 +62,7 @@ export function validStep(v: unknown): AddStep | null {
     return { kind: 'export', name: o.name, profile: 'folder', folder: o.folder };
   }
   if (o.kind === 'task' && keys === 'kind,name,script,sha256' && typeof o.script === 'string' && typeof o.sha256 === 'string' &&
+      !o.name.startsWith('export-') && Buffer.byteLength(JSON.stringify(o.script), 'utf8') <= STEP_SCRIPT_JSON_MAX &&
       /^[0-9a-f]{64}$/.test(o.sha256) && o.script.startsWith('#!') && Buffer.byteLength(o.script, 'utf8') <= STEP_SCRIPT_MAX &&
       createHash('sha256').update(o.script, 'utf8').digest('hex') === o.sha256) {
     return { kind: 'task', name: o.name, sha256: o.sha256, script: o.script };
@@ -158,7 +161,8 @@ export function validateServerOrder(
     return { ok: true, order: { ...base, type, step } };
   }
   if (type === 'remove-step') {
-    if (typeof o.name !== 'string' || !STEP_NAME.test(o.name) || (o.kind !== 'task' && o.kind !== 'export')) return { ok: false, reason: 'malformed' };
+    if (typeof o.name !== 'string' || !STEP_NAME.test(o.name) || (o.kind !== 'task' && o.kind !== 'export') ||
+        (o.kind === 'task' && o.name.startsWith('export-'))) return { ok: false, reason: 'malformed' };
     return { ok: true, order: { ...base, type, kind: o.kind, name: o.name } };
   }
   if (type === 'remove-key') {

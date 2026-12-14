@@ -819,8 +819,14 @@ prog=$LIB/exports/$name
 req=$D/ask/request
 [ -d "$D/ask" ] && [ -d "$D/out" ] && [ ! -L "$D/ask" ] && [ ! -L "$D/out" ] || { echo "wv-export-run: $name is not set up" >&2; exit 66; }
 [ -f "$prog" ] && [ ! -L "$prog" ] && [ "$(stat -c %u -- "$prog")" = 0 ] || { echo "wv-export-run: no producer for $name" >&2; exit 66; }
-token=
+# The task collected its copy (it left ask/done): delete it. A separate file from the request, so a new
+# run's request is never taken for this (review 1.20 r2 F2).
+if [ -e "$D/ask/done" ] || [ -L "$D/ask/done" ]; then
+  rm -f -- "${D:?}/ask/done" "${D:?}/out/backup" "${D:?}/out/result"
+fi
+token=; asked=
 if [ -e "$req" ] || [ -L "$req" ]; then
+  asked=1
   if command -v runuser >/dev/null 2>&1; then
     token=$(runuser -u wv-jobs -- head -c 64 -- "$req" 2>/dev/null || true)
   else
@@ -828,11 +834,7 @@ if [ -e "$req" ] || [ -L "$req" ]; then
   fi
   rm -f -- "${req:?}"
 fi
-# "done": the task has its copy; root deletes it and makes nothing (review 1.20 r1 B2).
-if [ "$token" = done ]; then
-  rm -f -- "${D:?}/out/backup" "${D:?}/out/result"
-  exit 0
-fi
+[ -n "$asked" ] || exit 0   # no request: only a collected copy to delete
 printf '%s' "$token" | grep -Eqx '[A-Za-z0-9]{16,64}' || token=none
 # A copy nobody collected (its job was ended) is not kept for the next one either.
 rm -f -- "${D:?}/out/backup"
@@ -853,10 +855,13 @@ WVEXPORTRUN
   # ask/: the jobs account drops a request (sticky). out/: root writes, the jobs account only reads.
   install -d -o root -g "$JOBS" -m 1770 "$EXPORTS/$name/ask"
   install -d -o root -g "$JOBS" -m 750 "$EXPORTS/$name/out"
-  printf '[Unit]\nDescription=Wundervault backup request %%i\n\n[Path]\nPathExists=%s/%%i/ask/request\nUnit=wv-export@%%i.service\n\n[Install]\nWantedBy=multi-user.target\n' "$EXPORTS" > "$w"
+  printf '[Unit]\nDescription=Wundervault backup request %%i\n\n[Path]\nPathExists=%s/%%i/ask/request\nPathExists=%s/%%i/ask/done\nUnit=wv-export@%%i.service\n\n[Install]\nWantedBy=multi-user.target\n' "$EXPORTS" "$EXPORTS" > "$w"
   put_root /etc/systemd/system/wv-export@.path "$w" 644
   printf '[Unit]\nDescription=Wundervault backup %%i (asked for by the jobs account)\n\n[Service]\nType=oneshot\nTimeoutStartSec=21600\nExecStart=%s/wv-export-run %%i\n' "$LIB" > "$w"
   put_root /etc/systemd/system/wv-export@.service "$w" 644
+  # The path unit first (review 1.20 r2 B3): if it can't run, no task is installed that would wait forever.
+  systemctl daemon-reload
+  systemctl enable --now "wv-export@$name.path" >/dev/null 2>&1 || { rm -f -- "${w:?}"; die "could not start wv-export@$name.path; the job's task was not installed"; }
   cat > "$w" <<WVEXPORTTASK
 #!/bin/sh
 # Wundervault backup step $name (add-step export): asks root for the copy, waits, streams it.
@@ -872,7 +877,7 @@ while :; do
       [ "\$1" = ok ] || { echo "the backup failed on the server (code \${4:-?})" >&2; exit 70; }
       cat "\$D/out/backup"; rc=\$?
       # Collected: root deletes the copy now, so it never waits on the server for anyone else (review 1.20 r1 B2).
-      printf done > "\$D/ask/request" 2>/dev/null
+      : > "\$D/ask/done" 2>/dev/null
       exit \$rc
     fi
   fi
@@ -881,12 +886,12 @@ done
 WVEXPORTTASK
   put_root "$TASKS/export-$name" "$w" 755
   rm -f -- "${w:?}"
-  systemctl daemon-reload
-  systemctl enable --now "wv-export@$name.path" >/dev/null 2>&1 || die "could not start wv-export@$name.path"
   ok "backup step $name installed: the jobs account can ask for it, never run it as root"
 }
 add_task() {
   name=$1; sum=$2; b64=$3
+  # Review 1.20 r2 F4: export-NAME is where backup NAME's task lives; a task may never take that name.
+  case $name in export-*) die "a task's name can't start with export- (that is where backups live)";; esac
   printf '%s' "$sum" | grep -Eqx '[0-9a-f]{64}' || die "arguments"
   [ "${#b64}" -le 44000 ] || die "the script is over 32 KB"
   install -d -o root -g root -m 700 "$STATE"
@@ -910,6 +915,7 @@ add_task() {
 remove_step() {
   kind=$1; name=$2
   if [ "$kind" = task ]; then
+    case $name in export-*) die "arguments";; esac
     rm -f -- "${TASKS:?}/${name:?}"
     ok "task step $name removed"; return 0
   fi

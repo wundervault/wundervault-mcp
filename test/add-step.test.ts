@@ -42,6 +42,11 @@ describe('add-step orders', () => {
       'task',
     ];
     for (const step of bad) expect(ok(order('add-step', { step })), JSON.stringify(step)).toBe(false);
+    // r2 F1: within 8 KB but doubled by escaping; r2 F4: a task named like a backup's task.
+    const quotes = '#!/bin/sh\n#' + '"'.repeat(7000) + '\n';
+    expect(ok(order('add-step', { step: { kind: 'task', name: 'x', sha256: sha(quotes), script: quotes } }))).toBe(false);
+    expect(ok(order('add-step', { step: { kind: 'task', name: 'export-bk', sha256: sha(SCRIPT), script: SCRIPT } }))).toBe(false);
+    expect(ok(order('remove-step', { kind: 'task', name: 'export-bk' }))).toBe(false);
     const big = '#!/bin/sh\n' + 'x'.repeat(STEP_SCRIPT_MAX);
     expect(ok(order('add-step', { step: { kind: 'task', name: 'x', sha256: sha(big), script: big } }))).toBe(false);
     expect(ok(order('remove-step', { kind: 'task', name: '../whoami' }))).toBe(false);
