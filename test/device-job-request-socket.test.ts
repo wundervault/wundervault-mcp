@@ -43,3 +43,24 @@ describe('the socket handler keeps every field the tool takes', () => {
     expect(block).not.toMatch(/\[\s*'name',\s*'what'/);
   });
 });
+
+describe('1.20 F1: stand-in keys in a proposal', () => {
+  const RUN = { ...BASE, what: 'run-task', run_on: 'this device', file: undefined } as Record<string, unknown>;
+  delete RUN.file;
+  it('a run-task on this device keeps its stand-ins through the socket and the check', () => {
+    const standins = [{ profile: 'lse', entry_id: 'q2dpkzPDLF3jD_ZEgAmEsKLm66Per34b' }];
+    const p = proposalFromMessage({ op: 'device_job_request', ...RUN, standins });
+    const checked = validateDeviceJobProposal(p);
+    expect(checked.ok).toBe(true);
+    expect(checked.ok && checked.proposal.standins).toEqual(standins);
+  });
+  it('refuses stand-ins on another server, an unknown profile, a duplicate, or more than 4', () => {
+    const one = { profile: 'lse', entry_id: 'q2dpkzPDLF3jD_ZEgAmEsKLm66Per34b' };
+    expect(validateDeviceJobProposal({ ...RUN, run_on: { device: 'ABCD-EFGH-JKMN-PQRS' }, standins: [one] }).ok).toBe(false);
+    expect(validateDeviceJobProposal({ ...BASE, standins: [one] }).ok).toBe(false);
+    expect(validateDeviceJobProposal({ ...RUN, standins: [{ ...one, profile: 'stripe' }] }).ok).toBe(false);
+    expect(validateDeviceJobProposal({ ...RUN, standins: [one, one] }).ok).toBe(false);
+    expect(validateDeviceJobProposal({ ...RUN, standins: [1, 2, 3, 4, 5].map((i) => ({ profile: 'lse', entry_id: `entry_id_000${i}` })) }).ok).toBe(false);
+    expect(validateDeviceJobProposal({ ...RUN, standins: [{ ...one, value: 'secret' }] }).ok).toBe(false);
+  });
+});

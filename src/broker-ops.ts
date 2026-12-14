@@ -1570,6 +1570,13 @@ export class BrokerOps {
         const known = await this.proposalDestinationKnown(runOn.entry_id, runOn.destination);
         if (!known.ok) { rec.detail = known.reason; return { error: known.reason }; }
       }
+      // 1.20 F1: each stand-in names one of the owner's entries this agent can see (the owner's page checks again).
+      for (const x of proposal.standins ?? []) {
+        try { await this.api.getSecretMeta(x.entry_id); } catch {
+          const reason = `standins: ${x.entry_id} is not one of your vault entries (see vault_entries_list).`;
+          rec.detail = reason; return { error: reason };
+        }
+      }
       const vaultKey = await this.api.ensureVaultKey();
       requestId = newRequestId();
       const sealed = sealDeviceProposal(vaultKey, requestId, proposal, this.agentName, new Date().toISOString(), deviceFp);

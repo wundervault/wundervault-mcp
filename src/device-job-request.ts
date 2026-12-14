@@ -10,6 +10,7 @@ import {
 import { canonicalDestination, sealForOwner } from './server-setup.js';
 import type { JobDefinition } from './jobs.js';
 import { BACKUP_PROFILES, DELIVER } from './backup.js';
+import { MAX_STANDINS, PROFILES } from './standin.js';
 
 export type DeviceJobRunOn = 'this device' | { entry_id: string; destination: string } | { device: string };
 
@@ -24,10 +25,12 @@ export interface DeviceJobProposal {
   file?: NonNullable<JobDefinition['file']>;
   /** SPEC-1.19: a backup (export-file) may say what is checked and where sealed copies go, so the owner only approves. */
   backup?: { profile: (typeof BACKUP_PROFILES)[number]; deliver_to?: string };
+  /** 1.20 F1: vault keys a task on its own device uses through stand-ins; the owner's approval seals them. */
+  standins?: { profile: string; entry_id: string }[];
   why: string;
 }
 
-export const FIELDS = ['name', 'what', 'task', 'device', 'run_on', 'schedule', 'timeout_s', 'file', 'backup', 'why'];
+export const FIELDS = ['name', 'what', 'task', 'device', 'run_on', 'schedule', 'timeout_s', 'file', 'backup', 'standins', 'why'];
 
 /** 2.13.2: the proposal's own fields out of a socket message (which also carries op and the agent's token).
  *  One list for the tool, the check and the socket: 2.13.1 still dropped backup here, as 2.7.0 dropped file. */
@@ -100,6 +103,16 @@ export const DEVICE_JOB_PROPOSAL_SCHEMA = {
         deliver_to: { type: 'string', maxLength: 1024, description: 'Absolute folder path on the device, e.g. /tank/backups/site.' },
       },
       required: ['profile'],
+    },
+    standins: {
+      type: 'array', minItems: 1, maxItems: MAX_STANDINS,
+      description: 'run-task on "this device" only: vault keys (web-service entries from vault_entries_list) the task uses ' +
+        'through stand-in keys; the task never holds them. Profile "lse" = London Strategic Edge.',
+      items: {
+        type: 'object', additionalProperties: false,
+        properties: { profile: { type: 'string', enum: Object.keys(PROFILES) }, entry_id: { type: 'string', pattern: ENTRY_ID.source } },
+        required: ['profile', 'entry_id'],
+      },
     },
     why: {
       type: 'string', minLength: 1, maxLength: 300,
@@ -203,6 +216,25 @@ export function validateDeviceJobProposal(
       backup = { profile: b.profile as (typeof BACKUP_PROFILES)[number], deliver_to: d };
     } else backup = { profile: b.profile as (typeof BACKUP_PROFILES)[number] };
   }
+  let standins: DeviceJobProposal['standins'];
+  if (Object.hasOwn(o, 'standins')) {
+    const v = o.standins;
+    if (o.what !== 'run-task' || target !== 'this device') {
+      return { ok: false, reason: 'standins are only for run-task on "this device" (the stand-in listens on the device itself)' };
+    }
+    if (!Array.isArray(v) || v.length < 1 || v.length > MAX_STANDINS) return { ok: false, reason: `standins must list 1 to ${MAX_STANDINS} keys` };
+    const out: { profile: string; entry_id: string }[] = [];
+    for (const x of v) {
+      if (!record(x) || !exact(x, ['profile', 'entry_id']) || typeof x.profile !== 'string' || !Object.hasOwn(PROFILES, x.profile) ||
+          typeof x.entry_id !== 'string' || !ENTRY_ID.test(x.entry_id)) {
+        return { ok: false, reason: `each stand-in must be {profile: one of ${Object.keys(PROFILES).join(', ')}, entry_id}` };
+      }
+      if (out.some((y) => y.entry_id === x.entry_id)) return { ok: false, reason: 'a key is listed twice in standins' };
+      if (out.some((y) => y.profile !== x.profile)) return { ok: false, reason: 'all standins in one job must use the same profile' };
+      out.push({ profile: x.profile, entry_id: x.entry_id });
+    }
+    standins = out;
+  }
   let file: DeviceJobProposal['file'];
   if (hasFile) {
     const raw = record(o.file) && !Object.hasOwn(o.file, 'keep') ? { ...o.file, keep: DEFAULT_KEEP } : o.file;
@@ -218,7 +250,7 @@ export function validateDeviceJobProposal(
     proposal: {
       name: o.name, what: o.what as DeviceJobProposal['what'], task: o.task,
       device: device as string, run_on: runOn, schedule: schedule.schedule,
-      timeout_s: timeout, ...(file ? { file } : {}), ...(backup ? { backup } : {}), why: o.why,
+      timeout_s: timeout, ...(file ? { file } : {}), ...(backup ? { backup } : {}), ...(standins ? { standins } : {}), why: o.why,
     },
   };
 }
@@ -246,6 +278,7 @@ export function sealDeviceProposal(
     timeout_s: proposal.timeout_s,
     ...(proposal.file ? { file: proposal.file } : {}),
     ...(proposal.backup ? { backup: proposal.backup } : {}),
+    ...(proposal.standins ? { standins: proposal.standins } : {}),
     why: proposal.why,
   });
 }
