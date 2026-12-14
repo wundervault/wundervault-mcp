@@ -28,7 +28,7 @@ export interface JobBackup {
 
 /** The hybrid ML-KEM-768 + X25519 recipient (age v1.3 `age1pq1…`, bech32). Nothing weaker is taken. */
 const RECIPIENT = /^age1pq1[02-9ac-hj-np-z]{1000,3000}$/;
-const DELIVER = /^\/(?:[A-Za-z0-9._ -]+\/)*[A-Za-z0-9._ -]+$/;
+export const DELIVER = /^\/(?:[A-Za-z0-9._ -]+\/)*[A-Za-z0-9._ -]+$/;
 
 export function validJobBackup(v: unknown): JobBackup | null {
   if (typeof v !== 'object' || v === null || Array.isArray(v)) return null;
