@@ -355,7 +355,7 @@ add_export() {
       printf '#!/bin/sh\n# Wundervault site backup (add-step export %s site-wundervault)\nexec %s\n' "$name" "$LIB/wv-backup" > "$w";;
     folder)
       # Absolute, plain characters, no "..", an existing folder that isn't a link, not / itself: tarred as root.
-      if ! printf '%s' "$folder" | grep -Eqx '/[A-Za-z0-9._/-]{1,255}' || printf '%s' "$folder" | grep -Eq '(^|/)\.\.(/|$)' \
+      if ! printf '%s' "$folder" | grep -Eqx '/[A-Za-z0-9._/-]{1,255}' || printf '%s' "$folder" | grep -Eq '(^|/)\.{1,2}(/|$)' || printf '%s' "$folder" | grep -q '//' \
           || [ ! -d "$folder" ] || [ -L "$folder" ] || [ "$folder" = / ]; then
         rm -f -- "${w:?}"; die "the folder must be an existing absolute folder path (not / itself)"
       fi

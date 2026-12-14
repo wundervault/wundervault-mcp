@@ -352,7 +352,7 @@ cert 900; jcert wv-job 30
 out=$(admin "sudo sh -s -- add-step export bk folder /srv/data" < "$B" 2>&1)
 expect "C2: without systemd, add-step export refuses and installs nothing" '[[ $out == *"doesn'"'"'t run systemd"* ]] && ! podman exec "$CT" test -e /etc/wundervault/tasks/wv-jobs/export-bk && ! podman exec "$CT" test -e /var/lib/wundervault-exports/bk'
 podman exec "$CT" sh -c 'mkdir -p /run/systemd/system /srv/data && printf "#!/bin/sh\nexit 0\n" > /usr/local/bin/systemctl && chmod 755 /usr/local/bin/systemctl && echo root-only > /srv/data/secret && chmod 600 /srv/data/secret && chmod 700 /srv/data'
-for bad in "export bk folder relative" "export bk folder /srv/../etc" "export bk folder /" "export bk folder /nope" "export bk other" "export Bad folder /srv/data" "export bk folder '/srv/data;id'" "export ../x folder /srv/data"; do
+for bad in "export bk folder relative" "export bk folder /srv/../etc" "export bk folder /" "export bk folder /." "export bk folder //" "export bk folder /srv/./data" "export bk folder /nope" "export bk other" "export Bad folder /srv/data" "export bk folder '/srv/data;id'" "export ../x folder /srv/data"; do
   out=$(admin "sudo sh -s -- add-step $bad" < "$B" 2>&1)
   expect "C2: add-step refuses '$bad'" '[[ $out == *FAIL* && $out != *PASS\ backup\ step* ]]'
 done

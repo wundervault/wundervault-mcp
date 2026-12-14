@@ -34,6 +34,9 @@ describe('add-step orders', () => {
       { kind: 'export', name: 'bk', profile: 'folder', folder: 'relative' },
       { kind: 'export', name: 'bk', profile: 'folder', folder: '/srv/../etc' },
       { kind: 'export', name: 'bk', profile: 'folder', folder: '/' },
+      { kind: 'export', name: 'bk', profile: 'folder', folder: '/.' },             // r3 F3: the root by another name
+      { kind: 'export', name: 'bk', profile: 'folder', folder: '/srv/./data' },
+      { kind: 'export', name: 'bk', profile: 'folder', folder: '//' },
       { kind: 'export', name: 'bk', profile: 'folder', folder: "/srv/a'b" },
       { kind: 'export', name: 'bk', profile: 'folder' },
       { kind: 'export', name: 'bk', profile: 'site-wundervault', folder: '/x' },

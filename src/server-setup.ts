@@ -58,7 +58,7 @@ export function validStep(v: unknown): AddStep | null {
     return { kind: 'export', name: o.name, profile: 'site-wundervault' };
   }
   if (o.kind === 'export' && o.profile === 'folder' && keys === 'folder,kind,name,profile' && typeof o.folder === 'string' &&
-      STEP_FOLDER.test(o.folder) && !/(^|\/)\.\.(\/|$)/.test(o.folder) && o.folder !== '/') {
+      STEP_FOLDER.test(o.folder) && !/(^|\/)\.{1,2}(\/|$)/.test(o.folder) && !o.folder.includes('//') && o.folder !== '/') {
     return { kind: 'export', name: o.name, profile: 'folder', folder: o.folder };
   }
   if (o.kind === 'task' && keys === 'kind,name,script,sha256' && typeof o.script === 'string' && typeof o.sha256 === 'string' &&
