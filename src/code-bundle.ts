@@ -18,6 +18,8 @@ export const CODE_RAW_MAX = 16 * 1024 * 1024;  // unpacked; wv-setup.sh
 export const CODE_FILES_MAX = 2000;
 // The file list rides in the sealed order (16 KB): at most 200 entries of a short path.
 export const CODE_LIST_MAX = 200;
+// With an 8 KB script the whole step still fits the order (STEP_JSON_MAX 11 000 with the script escaped).
+export const CODE_LIST_JSON_MAX = 6000;
 const NAME = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$/;
 const SKIP = (n: string) => n.startsWith('.') || n === '__pycache__';
 
@@ -70,6 +72,10 @@ export function packCode(root: string): { bundle: Buffer; info: CodeInfo; skippe
   walk('');
   if (!files.length) throw new Error('code: the folder has no files');
   if (files.length > CODE_LIST_MAX) throw new Error(`code: over ${CODE_LIST_MAX} files (the owner's card lists each one)`);
+  // Review G r2 F7: the list rides in the owner's signed order with the script; refused here, by name, not later.
+  if (Buffer.byteLength(JSON.stringify(files), 'utf8') > CODE_LIST_JSON_MAX) {
+    throw new Error(`code: the file list is too long for the approval card (${files.length} files); put fewer or shorter-named files in the folder`);
+  }
   parts.push(Buffer.alloc(1024));
   // gzip header mtime is 0 by default in zlib; level fixed so the bytes are the same each time.
   const bundle = gzipSync(Buffer.concat(parts), { level: 9 });

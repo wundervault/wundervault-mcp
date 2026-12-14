@@ -969,10 +969,13 @@ install_venv() {
   install -d -o root -g root -m 755 "$LIB/venv"
   _v=$LIB/venv/$name
   # Wheels only (no package runs code while it installs), no pip config read, readable by the jobs account.
+  # Review G r2 F1: the check after it starts the new environment (a package's .pth runs then), so it runs as
+  # the jobs account, never as root.
   # shellcheck disable=SC2086
   if ! ( umask 022; python3 -m venv -- "$_v" && PIP_CONFIG_FILE=/dev/null "$_v/bin/python" -m pip install --isolated --no-input \
-        --disable-pip-version-check --no-cache-dir --only-binary :all: --no-deps -- $pins \
-        && "$_v/bin/python" -m pip check --disable-pip-version-check ) > "$STATE/.pip-$name.log" 2>&1; then
+        --disable-pip-version-check --no-cache-dir --only-binary :all: --no-deps -- $pins ) > "$STATE/.pip-$name.log" 2>&1 \
+      || ! { chown -R root:root "$_v" && chmod -R go-w "$_v"; } \
+      || ! as_user "$JOBS" env -i PATH=/usr/bin:/bin HOME=/ "$_v/bin/python" -m pip check --disable-pip-version-check >> "$STATE/.pip-$name.log" 2>&1; then
     tail -n 3 "$STATE/.pip-$name.log" | tr -cd '\11\12\40-\176' | cut -c1-150 | sed 's/^/NOTE pip: /'
     rm -rf -- "${_v:?}" "$STATE/.pip-$name.log"
     die "the Python packages didn't install; nothing more was installed"
@@ -1015,17 +1018,26 @@ grant_writes() {
 revoke_writes() {
   name=$1; [ -f "$STATE/writes/$name" ] || return 0
   folder=$(sed -n 1p "$STATE/writes/$name"); _mode=$(sed -n 2p "$STATE/writes/$name")
-  rm -f -- "$STATE/writes/$name"
-  # Review G r1 B1: another step that writes the same folder keeps it.
+  # Review G r1 B1 / r2 B3: another step writing this folder, one inside it or one above it keeps it.
   for _o in "$STATE"/writes/*; do
-    [ -f "$_o" ] && [ "$(sed -n 1p "$_o")" = "$folder" ] && { ok "$folder stays writable: step $(basename "$_o") writes there too"; return 0; }
+    [ -f "$_o" ] && [ "$_o" != "$STATE/writes/$name" ] || continue
+    _f=$(sed -n 1p "$_o")
+    case "$_f/" in "$folder/"*) _keep=1;; *) case "$folder/" in "$_f/"*) _keep=1;; *) _keep=0;; esac;; esac
+    if [ "$_keep" = 1 ]; then rm -f -- "$STATE/writes/$name"; ok "$folder stays writable: step $(basename "$_o") writes $_f"; return 0; fi
   done
   if [ -d "$folder" ] && [ ! -L "$folder" ]; then
     # Review G r1 F7: what the jobs account made there becomes root's, so it can't change it any more.
     find "$folder" -xdev -user "$JOBS" -exec chown -h root -- {} + 2>/dev/null || true
-    if [ "$_mode" = acl ]; then setfacl -R -P -x "u:$JOBS" -x "d:u:$JOBS" -- "$folder" 2>/dev/null || true
-    else find "$folder" -xdev -group "$JOBS" -exec chgrp -h root -- {} + 2>/dev/null; chmod 755 -- "$folder" || true; fi
+    # Review G r2 F6: a take-back that can't be done is said, and the record stays for the next try.
+    if [ "$_mode" = acl ]; then
+      command -v setfacl >/dev/null 2>&1 && setfacl -R -P -x "u:$JOBS" -x "d:u:$JOBS" -- "$folder" \
+        || die "could not take back $JOBS's access to $folder (setfacl); the step's record is kept, try again"
+    else
+      find "$folder" -xdev -group "$JOBS" -exec chgrp -h root -- {} + && chmod 755 -- "$folder" \
+        || die "could not take back $JOBS's access to $folder; the step's record is kept, try again"
+    fi
   fi
+  rm -f -- "$STATE/writes/$name"
   ok "$JOBS can no longer write in $folder (the files stay, now the administrator's)"
 }
 add_task() {

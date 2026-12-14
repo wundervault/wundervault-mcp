@@ -461,7 +461,19 @@ expect "G8: with ACLs the jobs account writes there and new files stay writable 
 out=$(admin "sudo sh -s -- add-step task btask $TH $TB writes /srv/jobdata/acl" < "$B" 2>&1)
 out=$(admin "sudo sh -s -- remove-step task atask" < "$B" 2>&1)
 expect "G r1 B1: a folder another step writes stays writable when one step is taken out" '[[ $out == *"stays writable: step btask"* ]] && podman exec "$CT" runuser -u wv-jobs -- sh -c "echo y > /srv/jobdata/acl/sub/g"'
+out=$(admin "sudo sh -s -- add-step task ctask $TH $TB writes /srv/jobdata/acl/inner" < "$B" 2>&1)
+expect "G r2: a folder inside one the jobs account can write is refused (it could swap it)" '[[ $out == *"can be changed by someone other than root"* ]] && ! podman exec "$CT" test -e /srv/jobdata/acl/inner'
 admin "sudo sh -s -- remove-step task btask" < "$B" >/dev/null 2>&1
+out=$(admin "sudo sh -s -- add-step task ctask $TH $TB writes /srv/jobdata/nest/inner" < "$B" 2>&1)
+out=$(admin "sudo sh -s -- add-step task etask $TH $TB writes /srv/jobdata/nest" < "$B" 2>&1)
+out=$(admin "sudo sh -s -- remove-step task etask" < "$B" 2>&1)
+expect "G r2 B3: a folder with another step's folder inside it stays writable" '[[ $out == *"stays writable: step ctask"* ]] && podman exec "$CT" runuser -u wv-jobs -- sh -c "echo z > /srv/jobdata/nest/inner/h"'
+podman exec "$CT" sh -c 'mv "$(command -v setfacl)" /root/setfacl-hidden'
+out=$(admin "sudo sh -s -- remove-step task ctask" < "$B" 2>&1)
+expect "G r2 F6: a take-back that can't be done fails and keeps the record" '[[ $out == *"could not take back"* ]] && podman exec "$CT" test -f /var/lib/wundervault/writes/ctask -o -f /var/lib/wundervault-server/writes/ctask'
+podman exec "$CT" sh -c 'mv /root/setfacl-hidden /usr/bin/setfacl'
+out=$(admin "sudo sh -s -- remove-step task ctask" < "$B" 2>&1)
+expect "G r2 F6: ...and the next try takes it back" '[[ $out == *"can no longer write in /srv/jobdata/nest/inner"* ]] && ! podman exec "$CT" runuser -u wv-jobs -- sh -c "echo z > /srv/jobdata/nest/inner/k" 2>/dev/null'
 out=$(admin "sudo sh -s -- remove-step task ptask" < "$B" 2>&1); admin "sudo sh -s -- remove-step task gtask" < "$B" >/dev/null 2>&1
 expect "G: remove-step task takes out its code and Python packages too" '! podman exec "$CT" test -e /usr/local/lib/wundervault/venv/ptask && ! podman exec "$CT" test -e /usr/local/lib/wundervault/code/gtask && ! podman exec "$CT" test -e /usr/local/lib/wundervault/code/.gtask.sha256'
 # C6

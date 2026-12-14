@@ -92,7 +92,8 @@ export function webProfile(host: string, header: string): Profile {
     id: 'web', name: host, hosts: { web: { host, port: 443 } }, open: true,
     keyHeader: header === 'bearer' ? 'authorization' : header, bearer: header === 'bearer',
     operations: [{ id: 'web/GET', api: 'web', method: 'GET', segs: [] }, { id: 'web/POST', api: 'web', method: 'POST', segs: [] }],
-    query: new Set(), requestHeaders: new Set(['accept', 'range', 'if-none-match', 'user-agent', 'content-type']),
+    query: new Set(), requestHeaders: new Set(['accept', 'accept-language', 'range', 'if-none-match', 'if-match', 'if-modified-since',
+      'if-unmodified-since', 'idempotency-key', 'user-agent', 'content-type']),
     postFields: new Set(), limits: { requests: 100_000, bytes: 50 * 2 ** 30, concurrent: 16 },
     keyEnv: ['WV_API_KEY', 'WV_API_KEY_2', 'WV_API_KEY_3', 'WV_API_KEY_4'],
   };
