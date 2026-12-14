@@ -66,8 +66,8 @@ function validCode(v: unknown): CodeInfo | null {
   }
   return { sha256: c.sha256, files };
 }
-// The whole step rides in the sealed order (16 KB of base64 ≈ 12 KB of JSON with the rest).
-export const STEP_JSON_MAX = 11_500;
+// The whole step rides in the sealed order: the same bound the script alone had (r2 F1), so it still fits 16 KB.
+export const STEP_JSON_MAX = 11_000;
 const STEP_NAME = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const STEP_FOLDER = /^\/[A-Za-z0-9._/-]{1,255}$/;
 // The sealed order is capped at 16 KB of base64; 8 KB of script leaves room for escaping and the rest.
