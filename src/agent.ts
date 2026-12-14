@@ -1334,9 +1334,8 @@ class AgentDaemon {
 
       case 'device_job_request': {
         // SPEC-d19: only the proposal's own fields; the message also carries op and the agent's token.
-        const m = msg as Record<string, unknown>;
-        const proposal = Object.fromEntries(['name', 'what', 'task', 'device', 'run_on', 'schedule', 'timeout_s', 'file', 'why']
-          .filter((k) => Object.hasOwn(m, k)).map((k) => [k, m[k]]));
+        const { proposalFromMessage } = await import('./device-job-request.js');
+        const proposal = proposalFromMessage(msg as Record<string, unknown>);
         const { readPaired } = await import('./pair.js');
         return await ops.deviceJobRequest(proposal, readPaired()?.fingerprint ?? null) as unknown as Record<string, unknown>;
       }
