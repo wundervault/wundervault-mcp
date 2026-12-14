@@ -13,7 +13,7 @@
 #   export-file NAME LIMIT  as wv-jobs only (SPEC-s4): /etc/wundervault/tasks/wv-jobs/export-NAME (root-owned)
 #                           runs in ~/wv-work/export-NAME/ and its stdout IS the backup, streamed back.
 #   run-task-keys NAME LIMIT  the same, with stand-in keys (SPEC-stand-in-keys): ONE line is read from
-#                           stdin, `WV1 lse PORT SK [SK…]`, and becomes the task's LSE_* variables. The
+#                           stdin, `WV1 lse|web PORT SK [SK…]`, and becomes the task's LSE_* (or WV_API_KEY*) variables. The
 #                           stand-ins never appear on a command line (ps is world-readable). A missing or
 #                           malformed line: exit 65, the task does not start.
 #
@@ -119,19 +119,21 @@ run-task|run-task-keys)
     nl='
 '
     case $line in *"$nl"*) refuse "bad stand-in keys" 65;; esac
-    printf '%s' "$line" | grep -Eqx 'WV1 lse [1-9][0-9]{3,4}( wvsk_[A-Za-z0-9_-]{43}){1,4}' || refuse "bad stand-in keys" 65
+    printf '%s' "$line" | grep -Eqx 'WV1 (lse|web) [1-9][0-9]{3,4}( wvsk_[A-Za-z0-9_-]{43}){1,4}' || refuse "bad stand-in keys" 65
     set -f
     # shellcheck disable=SC2086
     set -- $line
     set +f
-    port=$3
+    prof=$2; port=$3
     [ "$port" -ge 1024 ] && [ "$port" -le 65535 ] || refuse "bad stand-in keys" 65
     url=http://127.0.0.1:$port
     shift 3
-    kvs="WV_STANDIN_URL=$url${nl}LSE_DATA_URL=$url${nl}LSE_VAULT_URL=$url/vault"
+    # SPEC-1.20 G2: web = one website the owner approved; its keys are WV_API_KEY, WV_API_KEY_2…
+    if [ "$prof" = web ]; then kvs="WV_STANDIN_URL=$url"; kn=WV_API_KEY
+    else kvs="WV_STANDIN_URL=$url${nl}LSE_DATA_URL=$url${nl}LSE_VAULT_URL=$url/vault"; kn=LSE_API_KEY; fi
     n=1
     for sk in "$@"; do
-      if [ "$n" = 1 ]; then kvs="$kvs${nl}LSE_API_KEY=$sk"; else kvs="$kvs${nl}LSE_API_KEY_$n=$sk"; fi
+      if [ "$n" = 1 ]; then kvs="$kvs${nl}$kn=$sk"; else kvs="$kvs${nl}${kn}_$n=$sk"; fi
       n=$((n + 1))
     done
   fi

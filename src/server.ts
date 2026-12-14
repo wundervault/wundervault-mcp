@@ -427,7 +427,20 @@ export function createServer(args: { url?: string; secretRequests?: SecretReques
           const allowed = Object.keys(DEVICE_JOB_PROPOSAL_SCHEMA.properties);
           const extra = Object.keys(a).filter((k) => !allowed.includes(k));
           if (extra.length) return fail(`vault_device_job_request does not take: ${extra.join(', ')}.`);
-          r = await broker.send('device_job_request', { ...a });
+          // SPEC-1.20 G1: the job's code is packed here, where the agent's files are readable; the helper keeps it.
+          let send: Record<string, unknown> = { ...a };
+          const st = a.step as Record<string, unknown> | undefined;
+          if (st && typeof st === 'object' && Object.hasOwn(st, 'code')) {
+            const c = st.code as Record<string, unknown> | null;
+            if (!c || typeof c !== 'object' || Object.keys(c).join(',') !== 'folder' || typeof c.folder !== 'string') {
+              return fail('step.code must be {folder: "/absolute/path"}.');
+            }
+            try {
+              const { packCode } = await import('./code-bundle.js');
+              send = { ...a, step: { ...st, code: { bundle_b64: packCode(c.folder).bundle.toString('base64') } } };
+            } catch (e) { return fail((e as Error).message); }
+          }
+          r = await broker.send('device_job_request', send);
           if (!r.error) {
             text = `Request ${r.request_id}: ${r.state}.\n${r.notice}\nExpires: ${r.expires_at}.`;
           }

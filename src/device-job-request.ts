@@ -10,8 +10,9 @@ import {
 import { canonicalDestination, sealForOwner } from './server-setup.js';
 import type { JobDefinition } from './jobs.js';
 import { BACKUP_PROFILES, DELIVER } from './backup.js';
-import { MAX_STANDINS, PROFILES } from './standin.js';
+import { MAX_STANDINS, STANDIN_PROFILES, WEB_HOST, webHeaderOk } from './standin.js';
 import { validStep } from './server-setup.js';
+import type { CodeInfo } from './code-bundle.js';
 import crypto from 'node:crypto';
 
 export type DeviceJobRunOn = 'this device' | { entry_id: string; destination: string } | { device: string };
@@ -28,7 +29,7 @@ export interface DeviceJobProposal {
   /** SPEC-1.19: a backup (export-file) may say what is checked and where sealed copies go, so the owner only approves. */
   backup?: { profile: (typeof BACKUP_PROFILES)[number]; deliver_to?: string };
   /** 1.20 F1: vault keys a task on its own device uses through stand-ins; the owner's approval seals them. */
-  standins?: { profile: string; entry_id: string }[];
+  standins?: { profile: string; entry_id: string; host?: string; header?: string }[];
   /** 1.20 C5: the step the job runs, installed on the server by the owner's same approval. */
   step?: ProposalStep;
   why: string;
@@ -59,7 +60,7 @@ const fingerprintSchema = { type: 'string', pattern: FINGERPRINT.source, minLeng
 export type ProposalStep =
   | { kind: 'export'; profile: 'site-wundervault' }
   | { kind: 'export'; profile: 'folder'; folder: string }
-  | { kind: 'task'; script: string };
+  | { kind: 'task'; script: string; code?: CodeInfo; python?: string[]; writes?: string };
 
 export const DEVICE_JOB_PROPOSAL_SCHEMA = {
   type: 'object',
@@ -119,15 +120,22 @@ export const DEVICE_JOB_PROPOSAL_SCHEMA = {
         { type: 'object', additionalProperties: false, properties: { kind: { type: 'string', enum: ['export'] }, profile: { type: 'string', enum: ['site-wundervault'] } }, required: ['kind', 'profile'] },
         { type: 'object', additionalProperties: false, properties: { kind: { type: 'string', enum: ['export'] }, profile: { type: 'string', enum: ['folder'] },
           folder: { type: 'string', pattern: '^/[A-Za-z0-9._/-]{1,255}$' } }, required: ['kind', 'profile', 'folder'] },
-        { type: 'object', additionalProperties: false, properties: { kind: { type: 'string', enum: ['task'] }, script: { type: 'string', minLength: 3, maxLength: 8192 } }, required: ['kind', 'script'] },
+        { type: 'object', additionalProperties: false, properties: { kind: { type: 'string', enum: ['task'] }, script: { type: 'string', minLength: 3, maxLength: 8192 },
+          code: { type: 'object', additionalProperties: false, description: 'A folder on this computer, packed and installed read-only in /usr/local/lib/wundervault/code/<task>/ (512 KB packed; hidden files and __pycache__ left out).',
+            properties: { folder: { type: 'string', maxLength: 1024 } }, required: ['folder'] },
+          python: { type: 'array', minItems: 1, maxItems: 20, description: 'Exact pins, wheels only, into /usr/local/lib/wundervault/venv/<task>/.',
+            items: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,99}==[A-Za-z0-9][A-Za-z0-9.+!-]{0,49}$' } },
+          writes: { type: 'string', maxLength: 255, description: 'A folder the jobs account may write, e.g. /tank/data/lse (not a system folder or a home).' } },
+          required: ['kind', 'script'] },
       ],
     },
     standins: {
       type: 'array', minItems: 1, maxItems: MAX_STANDINS,
-      description: 'run-task on "this device" only: vault keys the task uses through stand-ins (profile lse = London Strategic Edge).',
+      description: 'run-task on "this device" only: vault keys the task uses through stand-ins. profile lse = London Strategic Edge (LSE_API_KEY…); profile web = any web API on ONE website: give host (e.g. api.example.com) and header ("bearer" for Authorization: Bearer, or a header name such as x-api-key); the task gets WV_STANDIN_URL and WV_API_KEY, WV_API_KEY_2….',
       items: {
         type: 'object', additionalProperties: false,
-        properties: { profile: { type: 'string', enum: Object.keys(PROFILES) }, entry_id: { type: 'string', pattern: ENTRY_ID.source } },
+        properties: { profile: { type: 'string', enum: [...STANDIN_PROFILES] }, entry_id: { type: 'string', pattern: ENTRY_ID.source },
+          host: { type: 'string', maxLength: 253 }, header: { type: 'string', maxLength: 41 } },
         required: ['profile', 'entry_id'],
       },
     },
@@ -240,31 +248,39 @@ export function validateDeviceJobProposal(
       return { ok: false, reason: 'standins are only for run-task on "this device" (the stand-in listens on the device itself)' };
     }
     if (!Array.isArray(v) || v.length < 1 || v.length > MAX_STANDINS) return { ok: false, reason: `standins must list 1 to ${MAX_STANDINS} keys` };
-    const out: { profile: string; entry_id: string }[] = [];
+    const out: { profile: string; entry_id: string; host?: string; header?: string }[] = [];
     for (const x of v) {
-      if (!record(x) || !exact(x, ['profile', 'entry_id']) || typeof x.profile !== 'string' || !Object.hasOwn(PROFILES, x.profile) ||
-          typeof x.entry_id !== 'string' || !ENTRY_ID.test(x.entry_id)) {
-        return { ok: false, reason: `each stand-in must be {profile: one of ${Object.keys(PROFILES).join(', ')}, entry_id}` };
+      const web = record(x) && x.profile === 'web';
+      if (!record(x) || !exact(x, web ? ['profile', 'entry_id', 'host', 'header'] : ['profile', 'entry_id']) || typeof x.profile !== 'string' ||
+          !(STANDIN_PROFILES as readonly string[]).includes(x.profile) || typeof x.entry_id !== 'string' || !ENTRY_ID.test(x.entry_id)) {
+        return { ok: false, reason: 'each stand-in must be {profile: "lse", entry_id} or {profile: "web", entry_id, host, header}' };
       }
+      if (web && (typeof x.host !== 'string' || !WEB_HOST.test(x.host))) return { ok: false, reason: 'a web stand-in needs host: the website name, e.g. api.example.com (no https://, no path, no port)' };
+      if (web && !webHeaderOk(x.header)) return { ok: false, reason: 'a web stand-in needs header: "bearer", or a header name such as x-api-key' };
       if (out.some((y) => y.entry_id === x.entry_id)) return { ok: false, reason: 'a key is listed twice in standins' };
-      if (out.some((y) => y.profile !== x.profile)) return { ok: false, reason: 'all standins in one job must use the same profile' };
-      out.push({ profile: x.profile, entry_id: x.entry_id });
+      if (out.some((y) => y.profile !== x.profile || y.host !== x.host || y.header !== x.header)) return { ok: false, reason: 'all standins in one job must use the same profile (and, for web, the same website and header)' };
+      out.push({ profile: x.profile, entry_id: x.entry_id, ...(web ? { host: x.host as string, header: x.header as string } : {}) });
     }
     standins = out;
   }
   let step: ProposalStep | undefined;
   if (Object.hasOwn(o, 'step')) {
     const v = o.step;
-    if (!record(target) || !Object.hasOwn(target, 'entry_id')) return { ok: false, reason: 'step is only for a job on a server (run_on {entry_id, destination})' };
+    // G3: a task on "this device" may bring a step too; the owner's card installs it through the server card
+    // for the same machine (its admin key).
+    const here = target === 'this device' && record(v) && v.kind === 'task';
+    if (!here && (!record(target) || !Object.hasOwn(target, 'entry_id'))) return { ok: false, reason: 'step is only for a job on a server (run_on {entry_id, destination}), or a task on "this device"' };
     const name = o.task as string;
-    const want = record(v) ? (v.kind === 'task' ? 'kind,script' : v.profile === 'folder' ? 'folder,kind,profile' : 'kind,profile') : '';
+    const want = record(v) ? (v.kind === 'task' ? ['kind', 'script', ...['code', 'python', 'writes'].filter((k) => Object.hasOwn(v, k))].sort().join(',')
+      : v.profile === 'folder' ? 'folder,kind,profile' : 'kind,profile') : '';
     const checked = record(v) && Object.keys(v).sort().join(',') === want && validStep({ ...v, name, ...(v.kind === 'task' && typeof v.script === 'string'
       ? { sha256: crypto.createHash('sha256').update(v.script, 'utf8').digest('hex') } : {}) });
-    if (!checked) return { ok: false, reason: 'step must be {kind:"export", profile:"site-wundervault"}, {kind:"export", profile:"folder", folder:"/abs/path"} or {kind:"task", script:"#!..."} (8 KB at most)' };
+    if (!checked) return { ok: false, reason: 'step must be {kind:"export", profile:"site-wundervault"}, {kind:"export", profile:"folder", folder:"/abs/path"} or {kind:"task", script:"#!..."} (8 KB at most), which may add code {folder}, python ["name==version", …] (1 to 20 exact pins) and writes "/abs/folder" (two deep at least, not a system folder or a home)' };
     if ((checked.kind === 'export') !== (o.what === 'export-file') || (checked.kind === 'task') !== (o.what === 'run-task')) {
       return { ok: false, reason: 'an export step goes with export-file, a task step with run-task' };
     }
-    step = checked.kind === 'task' ? { kind: 'task', script: checked.script }
+    step = checked.kind === 'task' ? { kind: 'task', script: checked.script, ...(checked.code ? { code: checked.code } : {}),
+      ...(checked.python ? { python: checked.python } : {}), ...(checked.writes ? { writes: checked.writes } : {}) }
       : checked.profile === 'folder' ? { kind: 'export', profile: 'folder', folder: checked.folder } : { kind: 'export', profile: 'site-wundervault' };
   }
   let file: DeviceJobProposal['file'];

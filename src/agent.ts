@@ -912,7 +912,7 @@ class AgentDaemon {
                 : order.type === 'allow-jobs' || order.type === 'stop-jobs' || order.type === 'swap-jobs'
                   ? await runJobsAccess(route.ops, order, script)
                   : order.type === 'add-step' || order.type === 'remove-step'
-                    ? await runStep(route.ops, order, script)
+                    ? await runStep(route.ops, order, script, systemRoot())
                   : await runRemoveOrAccept(route.ops, order, script);
           } catch (e) {
             outcome = { ok: false, lines: [`FAIL the helper app stopped: ${String((e as Error).message ?? e).split('\n')[0]!.slice(0, 160)}`] };
@@ -1341,6 +1341,18 @@ class AgentDaemon {
         // SPEC-d19: only the proposal's own fields; the message also carries op and the agent's token.
         const { proposalFromMessage } = await import('./device-job-request.js');
         const proposal = proposalFromMessage(msg as Record<string, unknown>);
+        // SPEC-1.20 G1: the agent tool packed the job's code; it is kept here until the owner's order names it.
+        const st = proposal.step as Record<string, unknown> | undefined;
+        if (st && typeof st === 'object' && Object.hasOwn(st, 'code')) {
+          const c = st.code as Record<string, unknown> | null;
+          if (!c || typeof c !== 'object' || Object.keys(c).join(',') !== 'bundle_b64' || typeof c.bundle_b64 !== 'string') {
+            return { error: 'step.code must be {folder: "/absolute/path"}; the agent tool packs it.' };
+          }
+          try {
+            const { storeCode } = await import('./code-bundle.js');
+            proposal.step = { ...st, code: storeCode(systemRoot(), Buffer.from(c.bundle_b64, 'base64')) };
+          } catch (e) { return { error: (e as Error).message }; }
+        }
         const { readPaired } = await import('./pair.js');
         return await ops.deviceJobRequest(proposal, readPaired()?.fingerprint ?? null) as unknown as Record<string, unknown>;
       }

@@ -46,6 +46,13 @@
 #   add-step task NAME SHA256 SCRIPT_BASE64
 #       SPEC-1.20 C3: the owner-approved script as the task NAME (root 755); runs as wv-jobs, no sudo.
 #       Its SHA-256 must match; at most 32 KB; it must start with #!.
+#       SPEC-1.20 G: the task may bring what it needs, each optional, all checked before anything is installed:
+#         code SHA256   the code bundle (tar.gz, at most 512 KB, 16 MB unpacked) the helper sent ahead in $WV_CODE; unpacked
+#                       root-owned and read-only to the jobs account in $LIB/code/NAME
+#         python PIN... exact pins (name==version, at most 20), wheels only, into $LIB/venv/NAME
+#         writes FOLDER an absolute folder at least two deep, outside the system's folders, that the jobs
+#                       account may write (an ACL; a new folder without ACLs gets the jobs group instead)
+#       The task script is installed last, so a task never runs without its pieces.
 #   remove-step task|export NAME
 #       C6: takes out what add-step made for that kind and NAME only (a task, or a backup's task, producer
 #       and spool). Nothing else. add-step never replaces a different step of the same name: it refuses.
@@ -378,7 +385,7 @@ install_job_program() {
 #   export-file NAME LIMIT  as wv-jobs only (SPEC-s4): /etc/wundervault/tasks/wv-jobs/export-NAME (root-owned)
 #                           runs in ~/wv-work/export-NAME/ and its stdout IS the backup, streamed back.
 #   run-task-keys NAME LIMIT  the same, with stand-in keys (SPEC-stand-in-keys): ONE line is read from
-#                           stdin, `WV1 lse PORT SK [SK…]`, and becomes the task's LSE_* variables. The
+#                           stdin, `WV1 lse|web PORT SK [SK…]`, and becomes the task's LSE_* (or WV_API_KEY*) variables. The
 #                           stand-ins never appear on a command line (ps is world-readable). A missing or
 #                           malformed line: exit 65, the task does not start.
 #
@@ -484,19 +491,21 @@ run-task|run-task-keys)
     nl='
 '
     case $line in *"$nl"*) refuse "bad stand-in keys" 65;; esac
-    printf '%s' "$line" | grep -Eqx 'WV1 lse [1-9][0-9]{3,4}( wvsk_[A-Za-z0-9_-]{43}){1,4}' || refuse "bad stand-in keys" 65
+    printf '%s' "$line" | grep -Eqx 'WV1 (lse|web) [1-9][0-9]{3,4}( wvsk_[A-Za-z0-9_-]{43}){1,4}' || refuse "bad stand-in keys" 65
     set -f
     # shellcheck disable=SC2086
     set -- $line
     set +f
-    port=$3
+    prof=$2; port=$3
     [ "$port" -ge 1024 ] && [ "$port" -le 65535 ] || refuse "bad stand-in keys" 65
     url=http://127.0.0.1:$port
     shift 3
-    kvs="WV_STANDIN_URL=$url${nl}LSE_DATA_URL=$url${nl}LSE_VAULT_URL=$url/vault"
+    # SPEC-1.20 G2: web = one website the owner approved; its keys are WV_API_KEY, WV_API_KEY_2…
+    if [ "$prof" = web ]; then kvs="WV_STANDIN_URL=$url"; kn=WV_API_KEY
+    else kvs="WV_STANDIN_URL=$url${nl}LSE_DATA_URL=$url${nl}LSE_VAULT_URL=$url/vault"; kn=LSE_API_KEY; fi
     n=1
     for sk in "$@"; do
-      if [ "$n" = 1 ]; then kvs="$kvs${nl}LSE_API_KEY=$sk"; else kvs="$kvs${nl}LSE_API_KEY_$n=$sk"; fi
+      if [ "$n" = 1 ]; then kvs="$kvs${nl}$kn=$sk"; else kvs="$kvs${nl}${kn}_$n=$sk"; fi
       n=$((n + 1))
     done
   fi
@@ -888,8 +897,131 @@ WVEXPORTTASK
   rm -f -- "${w:?}"
   ok "backup step $name installed: the jobs account can ask for it, never run it as root"
 }
+CODE_MAX=524288
+pin_ok() { printf '%s' "$1" | grep -Eqx '[A-Za-z0-9][A-Za-z0-9._-]{0,99}==[A-Za-z0-9][A-Za-z0-9.+!-]{0,49}'; }
+# SPEC-1.20 G8: a folder the jobs account may write. Never a system folder, a home, the vault's own, or a link.
+writes_ok() {
+  printf '%s' "$1" | grep -Eqx '/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+' || return 1
+  printf '%s' "$1" | grep -Eq '(^|/)\.{1,2}(/|$)' && return 1
+  case $1 in
+    /bin/*|/boot/*|/dev/*|/etc/*|/home/*|/lib/*|/lib32/*|/lib64/*|/libx32/*|/proc/*|/root/*|/run/*|/sbin/*|/sys/*|/usr/*|/var/*|/snap/*) return 1;;
+  esac
+  return 0
+}
+code_sum() { [ -f "$LIB/code/.$1.sha256" ] && cat "$LIB/code/.$1.sha256"; }
+# Checks only: the bundle is the approved one and holds only plain files and folders with plain names.
+check_code() {
+  name=$1; sum=$2; f=${WV_CODE:-}
+  [ -n "$f" ] && [ -f "$f" ] && [ ! -L "$f" ] || die "the code bundle didn't arrive; nothing was installed"
+  [ "$(wc -c < "$f")" -le "$CODE_MAX" ] || die "the code bundle is over 512 KB; nothing was installed"
+  [ "$(sha256sum "$f" | cut -d' ' -f1)" = "$sum" ] || die "the code bundle isn't the one you approved (its fingerprint differs); nothing was installed"
+  if [ -e "$LIB/code/$name" ] || [ -L "$LIB/code/$name" ]; then
+    [ -d "$LIB/code/$name" ] && [ ! -L "$LIB/code/$name" ] && [ "$(code_sum "$name")" = "$sum" ] && return 0
+    die "different code named $name is already on this server; take the step out first"
+  fi
+  tar --version 2>/dev/null | head -1 | grep -q 'GNU tar' || die "this server's tar isn't GNU tar, which code bundles need; nothing was installed"
+  _l=$(tar -tvzf "$f" 2>/dev/null) || die "the code bundle isn't a readable tar.gz; nothing was installed"
+  [ "$(printf '%s\n' "$_l" | wc -l)" -le 2000 ] || die "the code bundle has over 2000 files; nothing was installed"
+  printf '%s\n' "$_l" | grep -Eqv '^[-d]' && die "the code bundle holds a link or a special file; nothing was installed"
+  printf '%s\n' "$_l" | grep -Eq ' (->|link to) ' && die "the code bundle holds a link; nothing was installed"
+  [ "$(printf '%s\n' "$_l" | awk '{t += $3} END {print t + 0}')" -le 16777216 ] || die "the code bundle unpacks to over 16 MB; nothing was installed"
+  # Each name printed when it is bad (a loop's status would be its last test's, not a verdict).
+  _bad=$(tar -tzf "$f" | while IFS= read -r _n; do
+    _n=${_n#./}; _n=${_n%/}
+    [ -z "$_n" ] && continue
+    if ! printf '%s' "$_n" | grep -Eqx '[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*' || printf '%s' "$_n" | grep -Eq '(^|/)\.{1,2}(/|$)'; then echo bad; fi
+  done)
+  [ -z "$_bad" ] || die "the code bundle holds a name that isn't a plain relative path; nothing was installed"
+  return 0
+}
+install_code() {
+  name=$1; sum=$2; f=$WV_CODE
+  if [ -d "$LIB/code/$name" ] && [ "$(code_sum "$name")" = "$sum" ]; then ok "code $name is already installed (the same bundle)"; return 0; fi
+  [ -L "$LIB/code" ] && die "$LIB/code is a link; refusing"
+  install -d -o root -g root -m 755 "$LIB/code"
+  _d=$(mktemp -d "$LIB/code/.new.XXXXXX") || die "could not unpack the code"
+  tar -xzf "$f" -C "$_d" --no-same-owner --no-same-permissions --no-overwrite-dir 2>/dev/null || { rm -rf -- "${_d:?}"; die "the code didn't unpack; nothing was installed"; }
+  # Checked again after unpacking: anything but plain files and folders and nothing is installed.
+  [ -z "$(find "$_d" ! -type f ! -type d | head -1)" ] || { rm -rf -- "${_d:?}"; die "the code bundle held a link or a special file; nothing was installed"; }
+  chown -R root:root "$_d"
+  find "$_d" -type d -exec chmod 755 {} +
+  find "$_d" -type f -perm /111 -exec chmod 755 {} +
+  find "$_d" -type f ! -perm /111 -exec chmod 644 {} +
+  mv -T -- "$_d" "$LIB/code/$name" || { rm -rf -- "${_d:?}"; die "could not install the code"; }
+  printf '%s\n' "$sum" > "$LIB/code/.$name.sha256"; chmod 644 "$LIB/code/.$name.sha256"
+  ok "code $name installed ($(printf '%s' "$sum" | cut -c1-12)) in $LIB/code/$name, read-only to $JOBS"
+}
+venv_pins() { [ -f "$LIB/venv/.$1.pins" ] && cat "$LIB/venv/.$1.pins"; }
+check_venv() {
+  name=$1; pins=$2
+  if [ -e "$LIB/venv/$name" ] || [ -L "$LIB/venv/$name" ]; then
+    [ -d "$LIB/venv/$name" ] && [ ! -L "$LIB/venv/$name" ] && [ "$(venv_pins "$name")" = "$pins" ] && return 0
+    die "different Python packages named $name are already on this server; take the step out first"
+  fi
+  command -v python3 >/dev/null 2>&1 || die "this server has no python3; nothing was installed"
+  python3 -c 'import venv, ensurepip' 2>/dev/null || die "this server's Python can't make a virtual environment (install python3-venv); nothing was installed"
+}
+install_venv() {
+  name=$1; pins=$2
+  if [ -d "$LIB/venv/$name" ] && [ "$(venv_pins "$name")" = "$pins" ]; then ok "Python packages for $name are already installed"; return 0; fi
+  [ -L "$LIB/venv" ] && die "$LIB/venv is a link; refusing"
+  install -d -o root -g root -m 755 "$LIB/venv"
+  _v=$LIB/venv/$name
+  # Wheels only (no package runs code while it installs), no pip config read, readable by the jobs account.
+  # shellcheck disable=SC2086
+  if ! ( umask 022; python3 -m venv -- "$_v" && PIP_CONFIG_FILE=/dev/null "$_v/bin/python" -m pip install --isolated --no-input \
+        --disable-pip-version-check --no-cache-dir --only-binary :all: -- $pins ) > "$STATE/.pip-$name.log" 2>&1; then
+    tail -n 3 "$STATE/.pip-$name.log" | tr -cd '\11\12\40-\176' | cut -c1-150 | sed 's/^/NOTE pip: /'
+    rm -rf -- "${_v:?}" "$STATE/.pip-$name.log"
+    die "the Python packages didn't install; nothing more was installed"
+  fi
+  rm -f -- "$STATE/.pip-$name.log"
+  chown -R root:root "$_v"
+  printf '%s\n' "$pins" > "$LIB/venv/.$name.pins"; chmod 644 "$LIB/venv/.$name.pins"
+  ok "Python packages for $name installed: $pins"
+}
+check_writes() {
+  name=$1; folder=$2
+  writes_ok "$folder" || die "the folder a job writes must be absolute, at least two folders deep, and outside the system's folders and homes"
+  if [ -f "$STATE/writes/$name" ]; then
+    [ "$(head -1 "$STATE/writes/$name")" = "$folder" ] || die "step $name already writes to another folder; take it out first"
+  fi
+  # The nearest folder that exists, and every folder above it, must be root's and closed to others.
+  _a=$folder; while [ ! -e "$_a" ] && [ ! -L "$_a" ]; do _a=$(dirname "$_a"); done
+  [ -L "$_a" ] && die "$_a is a link; refusing"
+  [ -d "$_a" ] || die "$_a isn't a folder; refusing"
+  if [ "$_a" = "$folder" ]; then safe_ancestors "$(dirname "$folder")" || die "a folder above $folder can be changed by someone other than root; refusing"
+  else safe_ancestors "$_a" || die "a folder above $folder can be changed by someone other than root; refusing"; fi
+}
+grant_writes() {
+  name=$1; folder=$2; _new=0
+  if [ ! -e "$folder" ]; then ( umask 022; mkdir -p -- "$folder" ) || die "could not make $folder"; _new=1; fi
+  [ -d "$folder" ] && [ ! -L "$folder" ] || die "$folder isn't a folder; refusing"
+  _mode=acl
+  if command -v setfacl >/dev/null 2>&1 && setfacl -m "u:$JOBS:rwx" -- "$folder" 2>/dev/null; then
+    setfacl -R -P -m "u:$JOBS:rwX" -m "d:u:$JOBS:rwX" -- "$folder" || die "could not let $JOBS write in $folder"
+  elif [ "$_new" = 1 ]; then
+    chgrp "$JOBS" -- "$folder" && chmod 2770 -- "$folder" || die "could not let $JOBS write in $folder"; _mode=group
+  else
+    die "$folder's filesystem doesn't take ACLs and the folder already exists; choose a new folder"
+  fi
+  as_user "$JOBS" test -w "$folder" || die "$JOBS still can't write in $folder (a folder above it is closed to it)"
+  install -d -o root -g root -m 700 "$STATE/writes"
+  printf '%s\n%s\n' "$folder" "$_mode" > "$STATE/writes/$name"
+  ok "$JOBS can write in $folder (for step $name)"
+}
+revoke_writes() {
+  name=$1; [ -f "$STATE/writes/$name" ] || return 0
+  folder=$(sed -n 1p "$STATE/writes/$name"); _mode=$(sed -n 2p "$STATE/writes/$name")
+  if [ -d "$folder" ] && [ ! -L "$folder" ]; then
+    if [ "$_mode" = acl ]; then setfacl -R -P -x "u:$JOBS" -x "d:u:$JOBS" -- "$folder" 2>/dev/null || true
+    else chgrp root -- "$folder" && chmod 755 -- "$folder" || true; fi
+  fi
+  rm -f -- "$STATE/writes/$name"
+  ok "$JOBS can no longer write in $folder (the files stay)"
+}
 add_task() {
-  name=$1; sum=$2; b64=$3
+  name=$1; sum=$2; b64=$3; code=${4:-}; pins=${5:-}; writes=${6:-}
   # Review 1.20 r2 F4: export-NAME is where backup NAME's task lives; a task may never take that name.
   case $name in export-*) die "a task's name can't start with export- (that is where backups live)";; esac
   printf '%s' "$sum" | grep -Eqx '[0-9a-f]{64}' || die "arguments"
@@ -901,12 +1033,19 @@ add_task() {
   [ "$(wc -c < "$w")" -le 32768 ] || { rm -f -- "${w:?}"; die "the script is over 32 KB"; }
   [ "$(head -c 2 "$w")" = '#!' ] || { rm -f -- "${w:?}"; die "the script must start with #!"; }
   # Review 1.20 r1 F6: another job may run a step of this name; it is never replaced unseen.
+  same=0
   if [ -e "$TASKS/$name" ] || [ -L "$TASKS/$name" ]; then
-    if [ -f "$TASKS/$name" ] && [ ! -L "$TASKS/$name" ] && [ "$(sha256sum "$TASKS/$name" | cut -d' ' -f1)" = "$sum" ]; then
-      rm -f -- "${w:?}"; ok "task step $name is already installed (the same script)"; return 0
-    fi
-    rm -f -- "${w:?}"; die "a different task named $name is already on this server; take it out first"
+    if [ -f "$TASKS/$name" ] && [ ! -L "$TASKS/$name" ] && [ "$(sha256sum "$TASKS/$name" | cut -d' ' -f1)" = "$sum" ]; then same=1
+    else rm -f -- "${w:?}"; die "a different task named $name is already on this server; take it out first"; fi
   fi
+  # G: every piece is checked before any is installed; the task script goes in last.
+  [ -z "$code" ] || check_code "$name" "$code"
+  [ -z "$pins" ] || check_venv "$name" "$pins"
+  [ -z "$writes" ] || check_writes "$name" "$writes"
+  [ -z "$code" ] || install_code "$name" "$code"
+  [ -z "$pins" ] || install_venv "$name" "$pins"
+  [ -z "$writes" ] || grant_writes "$name" "$writes"
+  if [ "$same" = 1 ]; then rm -f -- "${w:?}"; ok "task step $name is already installed (the same script)"; return 0; fi
   put_root "$TASKS/$name" "$w" 755
   rm -f -- "${w:?}"
   ok "task step $name installed ($(printf '%s' "$sum" | cut -c1-12)); it runs as $JOBS, with no admin rights"
@@ -917,6 +1056,12 @@ remove_step() {
   if [ "$kind" = task ]; then
     case $name in export-*) die "arguments";; esac
     rm -f -- "${TASKS:?}/${name:?}"
+    # G: and what the task brought: its code, its Python packages, its right to write a folder.
+    if [ -d "$LIB/code/$name" ] && [ ! -L "$LIB/code/$name" ]; then rm -rf -- "${LIB:?}/code/${name:?}"; fi
+    rm -f -- "${LIB:?}/code/.${name:?}.sha256"
+    if [ -d "$LIB/venv/$name" ] && [ ! -L "$LIB/venv/$name" ]; then rm -rf -- "${LIB:?}/venv/${name:?}"; fi
+    rm -f -- "${LIB:?}/venv/.${name:?}.pins"
+    revoke_writes "$name"
     ok "task step $name removed"; return 0
   fi
   if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
@@ -1185,7 +1330,25 @@ add-step)
   steps_ready
   case $kind in
     export) [ $# -ge 3 ] && [ $# -le 4 ] || die "arguments"; add_export "$name" "$3" "${4:-}";;
-    task) [ $# -eq 4 ] || die "arguments"; add_task "$name" "$3" "$4";;
+    task)
+      [ $# -ge 4 ] || die "arguments"
+      t_sum=$3; t_b64=$4; shift 4; t_code=; t_pins=; t_writes=; seen=
+      while [ $# -gt 0 ]; do
+        case $1 in
+          code) case $seen in *c*) die "arguments";; esac; seen="${seen}c"
+            [ $# -ge 2 ] && printf '%s' "$2" | grep -Eqx '[0-9a-f]{64}' || die "arguments"; t_code=$2; shift 2;;
+          writes) case $seen in *w*) die "arguments";; esac; seen="${seen}w"
+            [ $# -ge 2 ] || die "arguments"; t_writes=$2; shift 2;;
+          python) case $seen in *p*) die "arguments";; esac; seen="${seen}p"; shift; n=0
+            while [ $# -gt 0 ] && [ "$1" != code ] && [ "$1" != writes ]; do
+              pin_ok "$1" || die "a Python package must be pinned exactly (name==version)"; t_pins="$t_pins $1"; n=$((n + 1)); shift
+            done
+            [ "$n" -ge 1 ] && [ "$n" -le 20 ] || die "between 1 and 20 Python packages";;
+          *) die "arguments";;
+        esac
+      done
+      t_pins=$(printf '%s\n' $t_pins | sort | tr '\n' ' '); t_pins=${t_pins% }
+      add_task "$name" "$t_sum" "$t_b64" "$t_code" "$t_pins" "$t_writes";;
     *) die "arguments";;
   esac
   report_then_baseline

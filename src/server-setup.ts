@@ -11,6 +11,8 @@
  * key comments never reach our server in the clear; the plain detail is only a count.
  */
 import { createCipheriv, createHash, randomBytes } from 'node:crypto';
+import { CODE_LIST_MAX, CODE_RAW_MAX, codePrelude, loadCode } from './code-bundle.js';
+import type { CodeFile, CodeInfo } from './code-bundle.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -40,7 +42,32 @@ export type ServerOrder =
 export type AddStep =
   | { kind: 'export'; name: string; profile: 'site-wundervault' }
   | { kind: 'export'; name: string; profile: 'folder'; folder: string }
-  | { kind: 'task'; name: string; sha256: string; script: string };
+  | { kind: 'task'; name: string; sha256: string; script: string; code?: CodeInfo; python?: string[]; writes?: string };
+// SPEC-1.20 G: what a task may bring. The same rules wv-setup.sh applies again on the server.
+export const PIN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}==[A-Za-z0-9][A-Za-z0-9.+!-]{0,49}$/;
+const WRITES = /^\/[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)+$/;
+const WRITES_DENY = /^\/(bin|boot|dev|etc|home|lib|lib32|lib64|libx32|proc|root|run|sbin|sys|usr|var|snap)\//;
+export function writesOk(f: unknown): f is string {
+  return typeof f === 'string' && WRITES.test(f) && !/(^|\/)\.{1,2}(\/|$)/.test(f) && !WRITES_DENY.test(f) && f.length <= 255;
+}
+const CODE_PART = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$/;
+function validCode(v: unknown): CodeInfo | null {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const c = v as Record<string, unknown>;
+  if (Object.keys(c).sort().join(',') !== 'files,sha256' || typeof c.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(c.sha256)) return null;
+  if (!Array.isArray(c.files) || c.files.length < 1 || c.files.length > CODE_LIST_MAX) return null;
+  const files: CodeFile[] = [];
+  for (const f of c.files) {
+    if (!f || typeof f !== 'object' || Object.keys(f).sort().join(',') !== 'path,size') return null;
+    const { path: p, size } = f as Record<string, unknown>;
+    if (typeof p !== 'string' || p.length > 200 || !p.split('/').every((x) => CODE_PART.test(x))) return null;
+    if (typeof size !== 'number' || !Number.isSafeInteger(size) || size < 0 || size > CODE_RAW_MAX) return null;
+    files.push({ path: p, size });
+  }
+  return { sha256: c.sha256, files };
+}
+// The whole step rides in the sealed order (16 KB of base64 ≈ 12 KB of JSON with the rest).
+export const STEP_JSON_MAX = 11_500;
 const STEP_NAME = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const STEP_FOLDER = /^\/[A-Za-z0-9._/-]{1,255}$/;
 // The sealed order is capped at 16 KB of base64; 8 KB of script leaves room for escaping and the rest.
@@ -61,11 +88,21 @@ export function validStep(v: unknown): AddStep | null {
       STEP_FOLDER.test(o.folder) && !/(^|\/)\.{1,2}(\/|$)/.test(o.folder) && !o.folder.includes('//') && o.folder !== '/') {
     return { kind: 'export', name: o.name, profile: 'folder', folder: o.folder };
   }
-  if (o.kind === 'task' && keys === 'kind,name,script,sha256' && typeof o.script === 'string' && typeof o.sha256 === 'string' &&
+  const extras = ['code', 'python', 'writes'].filter((k) => Object.hasOwn(o, k));
+  if (o.kind === 'task' && keys === ['kind', 'name', 'script', 'sha256', ...extras].sort().join(',') && typeof o.script === 'string' && typeof o.sha256 === 'string' &&
       !o.name.startsWith('export-') && Buffer.byteLength(JSON.stringify(o.script), 'utf8') <= STEP_SCRIPT_JSON_MAX &&
       /^[0-9a-f]{64}$/.test(o.sha256) && o.script.startsWith('#!') && Buffer.byteLength(o.script, 'utf8') <= STEP_SCRIPT_MAX &&
       createHash('sha256').update(o.script, 'utf8').digest('hex') === o.sha256) {
-    return { kind: 'task', name: o.name, sha256: o.sha256, script: o.script };
+    const out: AddStep = { kind: 'task', name: o.name, sha256: o.sha256, script: o.script };
+    if (Object.hasOwn(o, 'code')) { const c = validCode(o.code); if (!c) return null; out.code = c; }
+    if (Object.hasOwn(o, 'python')) {
+      const p = o.python;
+      if (!Array.isArray(p) || p.length < 1 || p.length > 20 || !p.every((x) => typeof x === 'string' && PIN.test(x)) || new Set(p).size !== p.length) return null;
+      out.python = [...p as string[]];
+    }
+    if (Object.hasOwn(o, 'writes')) { if (!writesOk(o.writes)) return null; out.writes = o.writes; }
+    if (Buffer.byteLength(JSON.stringify(out), 'utf8') > STEP_JSON_MAX) return null;
+    return out;
   }
   return null;
 }
@@ -354,18 +391,31 @@ export async function runJobsAccess(ops: ServerRunner, o: Extract<ServerOrder, {
 }
 
 /** SPEC-1.20 C: add or take out a job's step (root, inside admin access). */
-export async function runStep(ops: ServerRunner, o: Extract<ServerOrder, { type: 'add-step' | 'remove-step' }>, script: string):
-  Promise<{ ok: boolean; lines: string[] }> {
+export async function runStep(ops: ServerRunner, o: Extract<ServerOrder, { type: 'add-step' | 'remove-step' }>, script: string,
+  codeDir?: string): Promise<{ ok: boolean; lines: string[] }> {
   const admin = canonicalDestination(o.destination)!.user;
   const sudo = admin === 'root' ? [] : ['sudo', '-n'];
   let argv: string[];
   if (o.type === 'remove-step') argv = ['remove-step', o.kind, o.name];
-  else if (o.step.kind === 'task') argv = ['add-step', 'task', o.step.name, o.step.sha256, Buffer.from(o.step.script, 'utf8').toString('base64')];
+  else if (o.step.kind === 'task') {
+    argv = ['add-step', 'task', o.step.name, o.step.sha256, Buffer.from(o.step.script, 'utf8').toString('base64'),
+      ...(o.step.code ? ['code', o.step.code.sha256] : []), ...(o.step.python ? ['python', ...o.step.python] : []),
+      ...(o.step.writes ? ['writes', o.step.writes] : [])];
+  }
   else if (o.step.profile === 'folder') argv = ['add-step', 'export', o.step.name, 'folder', o.step.folder];
   else argv = ['add-step', 'export', o.step.name, 'site-wundervault'];
+  // G1: the code goes ahead of the script, checked here against the order's fingerprint and file list.
+  let input = script;
+  if (o.type === 'add-step' && o.step.kind === 'task' && o.step.code) {
+    try { input = codePrelude(loadCode(codeDir ?? '', o.step.code)) + script; } catch (e) {
+      return { ok: false, lines: [`FAIL add-step: ${(e as Error).message}`] };
+    }
+  }
   const r = await ops.serverRun({ entryId: o.entry_id, destination: o.destination,
     purpose: o.type === 'remove-step' ? `Take out the job step ${o.name}` : `Add the job step ${o.step.name}`,
-    argv: () => [...sudo, 'sh', '-s', '--', ...argv], input: script });
+    argv: () => [...sudo, 'sh', '-s', '--', ...argv], input,
+    // Python packages are downloaded and installed on the server: up to 15 minutes.
+    ...(o.type === 'add-step' && o.step.kind === 'task' && o.step.python ? { timeoutMs: 900_000 } : {}) });
   const label = o.type;
   if ('error' in r || r.exitCode !== 0) return { ok: false, lines: [...('error' in r ? [] : verdictLines(r.stdout)), failOf(r, label)] };
   return { ok: true, lines: verdictLines(r.stdout) };

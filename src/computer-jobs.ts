@@ -28,7 +28,13 @@ import { jobCertificate } from './ssh-cert.js';
 import { isSshHostKey, knownHostsLine, normalizeSshTarget } from './ssh-pin.js';
 import { JOBS_ACCOUNT, isLoopback, loopbackGuard, ownHostKeys, readJobsHere, type JobsHere } from './jobs-here.js';
 import { IDENTITY, testNewestCopy } from './restore.js';
-import { MAX_STANDINS, PROFILES, dispatcherLine, startGate, type Gate, type Upstream } from './standin.js';
+import { MAX_STANDINS, PROFILES, WEB_HOST, dispatcherLine, startGate, webHeaderOk, webProfile, type Gate, type Profile, type Upstream } from './standin.js';
+/** The profile a job's stand-ins use: a fixed one, or web for the one website the owner approved (SPEC-1.20 G2). */
+function profileFor(standins: StandinRef[]): Profile | null {
+  const f = standins[0]!;
+  if (f.profile !== 'web') return PROFILES[f.profile] ?? null;
+  try { return webProfile(f.host ?? '', f.header ?? ''); } catch { return null; }
+}
 export { JOBS_ACCOUNT };
 
 export const COMPUTER_ROUTE_ID = 'computer-jobs';
@@ -217,14 +223,17 @@ export function validStandins(v: unknown): StandinRef[] | null {
   if (!Array.isArray(v) || v.length < 1 || v.length > MAX_STANDINS) return null;
   const out: StandinRef[] = [];
   for (const x of v) {
-    if (!record(x) || !exact(x, STANDIN_KEYS) || typeof x.profile !== 'string' || !Object.hasOwn(PROFILES, x.profile) ||
+    const web = record(x) && x.profile === 'web';
+    if (!record(x) || !exact(x, web ? [...STANDIN_KEYS, 'host', 'header'] : STANDIN_KEYS) || typeof x.profile !== 'string' ||
+        (!web && !Object.hasOwn(PROFILES, x.profile)) || (web && (typeof x.host !== 'string' || !WEB_HOST.test(x.host) || !webHeaderOk(x.header))) ||
         typeof x.entry_id !== 'string' || !ID.test(x.entry_id) || typeof x.name !== 'string' || !STANDIN_NAME.test(x.name) ||
         !Number.isInteger(x.generation) || (x.generation as number) < 1 || (x.generation as number) > 1e9 ||
         typeof x.value !== 'string' || x.value.length < 1 || x.value.length > 4096 || /[\u0000-\u001f\u007f]/.test(x.value)) {
       return null;
     }
-    if (out.some((y) => y.entry_id === x.entry_id) || out.some((y) => y.profile !== x.profile)) return null;
-    out.push({ profile: x.profile, entry_id: x.entry_id, name: x.name, generation: x.generation as number, value: x.value });
+    if (out.some((y) => y.entry_id === x.entry_id) || out.some((y) => y.profile !== x.profile || y.host !== x.host || y.header !== x.header)) return null;
+    out.push({ profile: x.profile, entry_id: x.entry_id, name: x.name, generation: x.generation as number, value: x.value,
+      ...(web ? { host: x.host as string, header: x.header as string } : {}) });
   }
   return out;
 }
@@ -606,7 +615,7 @@ export function passRunner(store: JobStore, deps: PassDeps): ServerRunner {
       // Stand-ins: checked again here (the stored job is re-read, never trusted), only on this device.
       const standins = def.computer.standins;
       if (standins && (def.computer.recipe !== 'run-task' || !isLoopback(dest.host) || def.argv[0] !== 'run-task-keys' ||
-          standins.length < 1 || standins.length > MAX_STANDINS || !PROFILES[standins[0]!.profile])) {
+          standins.length < 1 || standins.length > MAX_STANDINS || !profileFor(standins))) {
         return { error: 'stand-in keys are only for a task on this device' };
       }
       if (!standins && def.argv[0] === 'run-task-keys') return { error: 'the job does not match what the owner approved' };
@@ -622,7 +631,7 @@ export function passRunner(store: JobStore, deps: PassDeps): ServerRunner {
       const handle = startAgent({ ...runKey, certBlob, certOnly: true }, undefined, dest.host,
         { dir, pinnedHostKey: def.computer.host_key, pinnedUser: dest.user });
       try {
-        const profile = standins ? PROFILES[standins[0]!.profile]! : null;
+        const profile = standins ? profileFor(standins) : null;
         if (standins && profile) {
           gate = await startGate({ profile, values: standins.map((x) => x.value),
             deadlineMs: (deps.now ?? Date.now)() + def.timeout_s * 1000 + 45_000,
